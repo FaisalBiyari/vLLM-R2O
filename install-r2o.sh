@@ -183,8 +183,10 @@ elif "$VP" -c "import alu_attn" 2>/dev/null; then
 else
   echo "──────────────────────────────────────────────────────────────"
   echo " alu_attn wheel NOT installed — the R2O build itself is done."
-  echo " For FULL optimizations download alu_attn (cp312) from the ALU"
-  echo " repository releases and re-run:"
+  echo " For FULL optimizations download alu_attn (cp312):"
+  echo "   • attached as an asset on THIS repo's Releases page, or"
+  echo "   • from the ALU repository releases"
+  echo " then re-run:"
   echo "   $VP -m pip install --no-deps /path/to/alu_attn-<ver>-cp312-cp312-linux_x86_64.whl"
   echo "──────────────────────────────────────────────────────────────"
 fi

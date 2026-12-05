@@ -17,7 +17,7 @@ MODEL=/path/to/your-model bash serve.sh     # env-overridable: MODEL PORT TP GMU
 
 ⚠️ **Hardware reality:** every R2O kernel targets **gfx1030 / Navi 21** (RX 6800/6800 XT/6900 XT/6900 XTX, Radeon Pro V620/W6800X/W6900X). The build works on any Linux x86_64 PC; the *optimizations* engage only on gfx1030 — elsewhere you run stock vLLM. Full matrix + every optimization: **`docs/OPTIMIZATIONS.md`**.
 
-The full optimization set (all 8 switches from 0.11.1 production) is active by default via `serve.sh`. `alu_attn` (attention/GDN kernels + platform plugin) is a **required companion wheel** — see step 12 of the installer.
+The full optimization set (all 8 switches from 0.11.1 production) is active by default via `serve.sh`. `alu_attn` (attention/GDN kernels + platform plugin) is a **required companion wheel — attached on the Releases page**; the installer consumes it via `--alu-wheel` (see step 12).
 
 ## Versions (read this first)
 
@@ -76,7 +76,7 @@ Build-time: `VLLM_ROCM_GFX1030_WVSPLITK=1` at compile enables the C++ path too.
   AMD fork `triton==3.8.0+git669b31ac.rocm10.0.0` (prebuilt wheel picked automatically).
 - ~15 GB disk for the venv + build, 1–2 CPU-hours for the HIP compile.
 - 4× gfx1030 GPU for the reference config (W6800X / V620 / W6900X).
-- **`alu_attn` 0.13.1** wheel (pip install; from the ALU repository releases) — the attention kernels live there, not in this tree.
+- **`alu_attn` 0.13.1** wheel — **attached as an asset on this repo's Releases page** (also in the ALU repository releases). The attention kernels live there, not in this tree.
 
 ## Build (manual path — what `install-r2o.sh` automates)
 

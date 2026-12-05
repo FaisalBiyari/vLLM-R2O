@@ -41,9 +41,14 @@ Verified in-lab: 4× W6800X (XGMI TP4) and 4× V620 (TP4). Reference model: Qwen
 - **MTP speculative decoding**: `serve.sh MTP=K` (`MTP=0` off) — works with the full set above
 - **quick-reduce sources + provenance**: `experimental/gfx1030/quickreduce/`
 
+## Getting the `alu_attn` companion wheel
+
+Attached as an asset on **this repo's Releases page** (cp312 · rocm 10.1 stack),
+also published in the ALU repository releases.
+
 ## Proof of engagement (do this — don't trust boot lines)
 
-1. **Build gate**: `bash verify-r2o.sh` → nm symbols (`wvSplitK`, `gptq_gemm_rdna2`, `rdna2_set_graph_capturing`, `layernorm_gemma`)
+1. **Build gate**: `bash verify-r2o.sh` → nm symbols (`wvSplitK`, `gptq_gemm_rdna2`, `rdna2_set_graph_capturing`, `gemma_rms_norm`)
 2. **Runtime gate**: server log shows the ALU capability report, all lines `ON [source: wheel]`, QR router active on every rank
 3. **Correctness gate**: temp=0 known-answer probe (e.g. `17*23` → `391`) — throughput numbers on garbage output mean nothing
 4. Lab reference (2026-12-05, 4× W6800X XGMI, fp16, MTP:2): **51.5 t/s @ 1K**, 240K+ context decode OK, tool-calling OK
