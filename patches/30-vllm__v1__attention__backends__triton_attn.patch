@@ -1,0 +1,11 @@
+--- a/vllm/v1/attention/backends/triton_attn.py
++++ b/vllm/v1/attention/backends/triton_attn.py
+@@ -51,7 +51,7 @@
+ 
+ # constants
+ MIN_LAUNCH_GRID_SIZE_2D = 128  # Minimum launch grid size of 2D kernel
+-NUM_PAR_SOFTMAX_SEGMENTS = 16  # Number of parallel tiled softmax segments
++NUM_PAR_SOFTMAX_SEGMENTS = 256  # gfx1030 tuned parallel softmax segments
+ 
+ 
+ @dataclass

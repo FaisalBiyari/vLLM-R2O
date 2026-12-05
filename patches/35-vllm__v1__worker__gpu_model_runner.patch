@@ -1,0 +1,32 @@
+--- a/vllm/v1/worker/gpu_model_runner.py
++++ b/vllm/v1/worker/gpu_model_runner.py
+@@ -6809,6 +6809,14 @@
+                 "Rank %d: Torch profiler disabled for CUDA graph capture", local_rank
+             )
+ 
++        try:
++            if hasattr(torch.ops._rocm_C, "rdna2_set_graph_capturing"):
++                torch.ops._rocm_C.rdna2_set_graph_capturing(True)
++                import os as _os
++                _os.write(2, b"[RDNA2HOOK] MAIN-LOOP set(True) FIRED\n")
++        except Exception:
++            import os as _os
++            _os.write(2, b"[RDNA2HOOK] MAIN-LOOP set FAILED\n")
+         with self._freeze_gc(), graph_capture(device=self.device):
+             torch.accelerator.synchronize()
+             torch.accelerator.empty_cache()
+@@ -6832,6 +6840,14 @@
+ 
+             torch.accelerator.synchronize()
+             end_free_gpu_memory = torch.accelerator.get_memory_info()[0]
++
++        try:
++            if hasattr(torch.ops._rocm_C, "rdna2_freeze_capture_persist"):
++                torch.ops._rocm_C.rdna2_freeze_capture_persist()
++                import os as _os
++                _os.write(2, b"[RDNA2HOOK] MAIN-LOOP freeze FIRED\n")
++        except Exception:
++            pass
+ 
+         # Disable cudagraph capturing globally, so any unexpected cudagraph
+         # capturing will be detected and raise an error after here.

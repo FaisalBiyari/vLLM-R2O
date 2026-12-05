@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from contextlib import contextmanager
 from typing import Literal, cast
 
@@ -554,6 +555,25 @@ class CustomAllreduce:
             return None
         if self._IS_CAPTURING:
             if torch.cuda.is_current_stream_capturing():
+                # gfx1030 / RDNA2 ROCm graph workaround (R2O):
+                # direct peer reads from graph-registered model intermediates
+                # can observe stale data through GPU L2. Use CUSTOM's existing
+                # pre-registered staging buffer when explicitly opted in.
+                if (
+                    os.getenv(
+                        "VLLM_ROCM_GFX1030_CUSTOM_AR", "0"
+                    )
+                    == "1"
+                    and current_platform.is_rocm()
+                    and "gfx1030"
+                    in getattr(
+                        torch.cuda.get_device_properties(input.device),
+                        "gcnArchName",
+                        "",
+                    )
+                ):
+                    return self.all_reduce(input, registered=False)
+
                 return self.all_reduce(input, registered=self._capture_registered)
             else:
                 # If warm up, mimic the allocation pattern since custom

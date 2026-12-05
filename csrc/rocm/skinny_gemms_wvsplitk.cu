@@ -33,6 +33,24 @@ torch::Tensor wvSplitK(const at::Tensor& in_a, const at::Tensor& in_b,
       {N_in, M_in},
       torch::TensorOptions().dtype(in_b.dtype()).device(in_b.device()));
 
+  // gfx1030 (RDNA2, wave32) safety (R2O): the wave32 wvSplitK kernels exist in
+  // this build, but gfx1030 may only dispatch to them when the build was
+  // configured with VLLM_ROCM_GFX1030_WVSPLITK=1 (which also compiles them
+  // under __HIP__GFX1X__). Without the opt-in, gfx1030 would otherwise fall
+  // into the GFX9 wave64 path and hit a device-side assertion (GPU hang).
+  {
+    const auto* dprops = at::cuda::getCurrentDeviceProperties();
+    const std::string guard_arch = dprops->gcnArchName;
+    const bool is_gfx1030 = guard_arch.find("gfx1030") != std::string::npos;
+    if (is_gfx1030 && !on_gfx1x()) {
+      throw std::runtime_error(
+          "wvSplitK: gfx1030 dispatch requires _rocm_C to be built with "
+          "VLLM_ROCM_GFX1030_WVSPLITK=1 (wave32 RDNA2 path). Rebuild the "
+          "_rocm_C extension with that environment variable set, or keep the "
+          "M=1 LLMM1 decode path.");
+    }
+  }
+
   dim3 grid(CuCount);
 
   const at::cuda::OptionalCUDAGuard device_guard(device_of(in_a));
@@ -150,6 +168,72 @@ torch::Tensor wvSplitK(const at::Tensor& in_a, const at::Tensor& in_b,
       case 5:
         WVSPLIT_TILE(sYT, 5)
         break;
+      case 6:
+        WVSPLIT_TILE(sYT, 6)
+        break;
+      case 7:
+        WVSPLIT_TILE(sYT, 7)
+        break;
+      case 8:
+        WVSPLIT_TILE(sYT, 8)
+        break;
+      case 9:
+        WVSPLIT_TILE(sYT, 9)
+        break;
+      case 10:
+        WVSPLIT_TILE(sYT, 10)
+        break;
+      case 11:
+        WVSPLIT_TILE(sYT, 11)
+        break;
+      case 12:
+        WVSPLIT_TILE(sYT, 12)
+        break;
+      case 13:
+        WVSPLIT_TILE(sYT, 13)
+        break;
+      case 14:
+        WVSPLIT_TILE(sYT, 14)
+        break;
+      case 15:
+        WVSPLIT_TILE(sYT, 15)
+        break;
+      case 16:
+        WVSPLIT_TILE(sYT, 16)
+        break;
+      case 17:
+        WVSPLIT_TILE(sYT, 17)
+        break;
+      case 18:
+        WVSPLIT_TILE(sYT, 18)
+        break;
+      case 19:
+        WVSPLIT_TILE(sYT, 19)
+        break;
+      case 20:
+        WVSPLIT_TILE(sYT, 20)
+        break;
+      case 21:
+        WVSPLIT_TILE(sYT, 21)
+        break;
+      case 22:
+        WVSPLIT_TILE(sYT, 22)
+        break;
+      case 23:
+        WVSPLIT_TILE(sYT, 23)
+        break;
+      case 24:
+        WVSPLIT_TILE(sYT, 24)
+        break;
+      case 25:
+        WVSPLIT_TILE(sYT, 25)
+        break;
+      // opt-1b (2026-10-09, R2O): n=6..25 = MTP verify batches n = C x (1+K).
+      // The kernel is batch-generic (weight-stationary: one launch reads the
+      // weight once and streams all n rows; the runtime fit_lds check in
+      // WVSPLITK_CFG picks the _sml/_big variant). Single launch at n>=6 was
+      // previously impossible because this switch threw -> rocBLAS fallback
+      // (3.7x slower per weight-byte).
       default:
         throw std::runtime_error(
             "Unsupported N value: " + std::to_string(M_in) + "," +

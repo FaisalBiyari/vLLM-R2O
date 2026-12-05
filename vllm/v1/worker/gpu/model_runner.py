@@ -1156,6 +1156,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         compilation_counter.num_gpu_runner_capture_triggers += 1
 
         start_time = time.perf_counter()
+        # R2O (gfx1030 RDNA2 persistent-buffer protocol, from 0.31
+        # gpu_model_runner.py; relocated onto the 0.34 split worker module):
+        try:
+            if hasattr(torch.ops._rocm_C, "rdna2_set_graph_capturing"):
+                torch.ops._rocm_C.rdna2_set_graph_capturing(True)
+                import os as _os
+                _os.write(2, b"[RDNA2HOOK] MAIN-LOOP set(True) FIRED\n")
+        except Exception:
+            import os as _os
+            _os.write(2, b"[RDNA2HOOK] MAIN-LOOP set FAILED\n")
         with freeze_gc_for_cudagraph_capture():
             torch.accelerator.empty_cache()
             start_free_gpu_memory = torch.accelerator.get_memory_info()[0]
@@ -1203,6 +1213,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # nothing allocates from after capture; release them.
             torch.accelerator.empty_cache()
             end_free_gpu_memory = torch.accelerator.get_memory_info()[0]
+
+            # R2O: freeze the persistent-buffer capture slot at capture end.
+            try:
+                if hasattr(torch.ops._rocm_C, "rdna2_freeze_capture_persist"):
+                    torch.ops._rocm_C.rdna2_freeze_capture_persist()
+                    import os as _os
+                    _os.write(2, b"[RDNA2HOOK] MAIN-LOOP freeze FIRED\n")
+            except Exception:
+                pass
 
         if not profile_only:
             # Lock workspace to prevent resizing during execution. A resize after

@@ -16,6 +16,21 @@ from .index import prepare_chunk_indices, prepare_chunk_offsets
 from .op import exp, exp2
 from .utils import FLA_CHUNK_SIZE, use_cuda_graph
 
+# R2O 0.11.1: ALU Attention GDN PREFILL backend (gfx1030 chunk_h port, v3).
+# Drop-in for the Triton chunk_gated_delta_rule_fwd_h kernel (packed-B, fp16,
+# natural-log g). Enabled via VLLM_ROCM_GFX1030_GDN_PREFILL_ALU=1. Separate
+# from the decode gate (VLLM_ROCM_GFX1030_GDN_ALU) on purpose.
+import os as _os
+_ALU_GDN_PREFILL = None
+try:
+    import alu_attn as _alu_attn_pkg
+    _ALU_GDN_PREFILL = _alu_attn_pkg._C.gdn_prefill
+except Exception as _e:
+    _ALU_GDN_PREFILL = None
+    print(f"[R2O-GDN-PREFILL-ALU] gdn_prefill import FAILED: {type(_e).__name__}: {_e}", flush=True)
+_ALU_GDN_PREFILL_CALL_N = 0
+_ALU_GDN_PREFILL = _ALU_GDN_PREFILL if _os.environ.get("VLLM_ROCM_GFX1030_GDN_PREFILL_ALU", "0") == "1" else None
+
 NUM_WARPS = [2, 4, 8, 16]
 # Triton's AMD backend fails to lower this kernel with num_stages=4.
 _CHUNK_DELTA_H_NUM_STAGES = [2, 3] if torch.version.hip else [2, 3, 4]
@@ -298,6 +313,35 @@ def chunk_gated_delta_rule_fwd_h(
     B, T, Hg, K, V = *k.shape, u.shape[-1]
     H = u.shape[-2]
     BT = chunk_size
+
+    # R2O: ALU gdn_prefill drop-in (packed-B, fp16, K=V=128, BT=64, natural-log).
+    global _ALU_GDN_PREFILL_CALL_N
+    _alu_prefill_ok = (
+        _ALU_GDN_PREFILL is not None and gk is None
+        and not use_exp2 and K == 128 and V == 128 and BT == 64
+        and k.dtype == torch.float16 and g is not None and g.dtype == torch.float32
+        and B == 1 and (cu_seqlens is None or cu_seqlens.numel() == 2)
+    )
+    if _alu_prefill_ok and _ALU_GDN_PREFILL_CALL_N == 0 and cu_seqlens is not None:
+        # one-time invariant check (sync): [0, T] packed single-sequence
+        _cs1 = int(cu_seqlens[1])
+        if _cs1 != T or int(cu_seqlens[0]) != 0:
+            _alu_prefill_ok = False
+            print(f"[R2O-GDN-PREFILL-ALU] invariant fail: cu_seqlens[1]={_cs1} T={T} -> Triton fallback", flush=True)
+    if _alu_prefill_ok:
+        if _ALU_GDN_PREFILL_CALL_N == 0:
+            print(f"[R2O-GDN-PREFILL-ALU] ACTIVE: first call B={B} T={T} H={H} Hg={Hg} K={K} V={V} "
+                  f"cu_seqlens={'None' if cu_seqlens is None else '2-entry'}", flush=True)
+        import triton as _triton
+        _NT = _triton.cdiv(T, BT)
+        _h = k.new_empty(B, _NT, H, V, K)
+        _vn = torch.empty_like(u)   # ALU kernel writes v_new unconditionally (ABI)
+        _fs = k.new_empty(B, H, V, K, dtype=torch.float32) if output_final_state else None
+        _h0 = initial_state.to(torch.float32) if (initial_state is not None and initial_state.dtype != torch.float32) else initial_state
+        _ALU_GDN_PREFILL(k, w, u, g, _h0, _h, _vn, _fs)
+        _ALU_GDN_PREFILL_CALL_N += 1
+        return _h, (_vn if save_new_value else None), _fs
+
 
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)

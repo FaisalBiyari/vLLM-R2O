@@ -214,6 +214,9 @@ def _get_gcn_arch() -> str:
 # These are plain Python bools — fully torch.compile/Dynamo safe.
 _GCN_ARCH = _get_gcn_arch()
 
+
+_ON_GFX1030 = "gfx1030" in _GCN_ARCH
+
 _ON_GFX1X = any(arch in _GCN_ARCH for arch in ["gfx11", "gfx12"])
 _ON_GFX11 = "gfx11" in _GCN_ARCH
 _ON_GFX1100 = "gfx1100" in _GCN_ARCH
@@ -303,6 +306,10 @@ def _capability_from_gcn_arch(gcn_arch: str) -> tuple[int, int] | None:
         )
 
     return (major, minor)
+
+
+def on_gfx1030() -> bool:
+    return _ON_GFX1030
 
 
 def on_gfx1x() -> bool:
@@ -748,6 +755,29 @@ class RocmPlatform(Platform):
             attn_selector_config.use_sparse,
             attn_selector_config.use_kv_connector,
         )
+
+        # gfx1030 (RDNA2) uses ALU Attention as the default MHA backend. The
+        # normal vLLM validation/selection machinery still decides whether the
+        # backend is valid for the requested configuration. MLA, sparse and
+        # KV-connector configs keep their existing ROCm backend ordering.
+        if (
+            on_gfx1030()
+            and not attn_selector_config.use_mla
+            and not attn_selector_config.use_sparse
+            and not getattr(
+                attn_selector_config,
+                "use_kv_connector",
+                False,
+            )
+        ):
+            backend_priorities = [
+                AttentionBackendEnum.ALU_ATTN,
+                *(
+                    backend
+                    for backend in backend_priorities
+                    if backend != AttentionBackendEnum.ALU_ATTN
+                ),
+            ]
         from vllm.config import get_current_vllm_config_or_none
 
         vllm_config = get_current_vllm_config_or_none()
@@ -1306,7 +1336,18 @@ class RocmPlatform(Platform):
 
     @classmethod
     def use_custom_allreduce(cls) -> bool:
-        # We only enable custom allreduce for MI300 series
+        # Opt-in for the validated RDNA2/gfx1030 (XGMI) custom all-reduce path.
+        if (
+            "gfx1030" in _GCN_ARCH
+            and os.getenv("VLLM_ROCM_GFX1030_CUSTOM_AR", "0") == "1"
+        ):
+            logger.warning_once(
+                "Custom all-reduce enabled on gfx1030 via "
+                "VLLM_ROCM_GFX1030_CUSTOM_AR=1."
+            )
+            return True
+
+        # Upstream default: MI300 series only.
         return any(gfx in _GCN_ARCH for gfx in ["gfx94", "gfx95"])
 
     @classmethod

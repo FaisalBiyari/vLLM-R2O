@@ -1,111 +1,157 @@
-<!-- markdownlint-disable MD001 MD041 -->
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/vllm-project/vllm/main/docs/assets/logos/vllm-logo-text-dark.png">
-    <img alt="vLLM" src="https://raw.githubusercontent.com/vllm-project/vllm/main/docs/assets/logos/vllm-logo-text-light.png" width=55%>
-  </picture>
-</p>
+# R2O 0.12.0 — RDNA2 (gfx1030) vLLM Optimization
 
-<h3 align="center">
-Easy, fast, and cheap LLM serving for everyone
-</h3>
+**One line:** a buildable vLLM 0.34 fork that makes **AMD RDNA2 / gfx1030** a
+first-class, fast inference target. Upstream vLLM tunes ROCm for datacenter CDNA
+parts; this fork fixes the workstation/pro RDNA2 path.
 
-<p align="center">
-| <a href="https://docs.vllm.ai"><b>Documentation</b></a> | <a href="https://blog.vllm.ai/"><b>Blog</b></a> | <a href="https://arxiv.org/abs/2309.06180"><b>Paper</b></a> | <a href="https://x.com/vllm_project"><b>Twitter/X</b></a> | <a href="https://discuss.vllm.ai"><b>User Forum</b></a> | <a href="https://slack.vllm.ai"><b>Developer Slack</b></a> |
-</p>
+**Author:** Faisal Biyari (vLLM fork + ALU Attention)
 
-🔥 We have built a vLLM website to help you get started with vLLM. Please visit [vllm.ai](https://vllm.ai) to learn more.
-For events, please visit [vllm.ai/events](https://vllm.ai/events) to join us.
+## Versions (read this first)
 
----
+| Component | Version | What it is |
+|---|---|---|
+| **R2O** (this tree) | **0.12.0** | The RDNA2 optimization line (vLLM-side). |
+| **vLLM** | 0.34.0 line (`0.34.1.dev0+g62d4bc3c7`) | The upstream base this is applied to. |
+| **ALU Attention** | 0.13.1 | The `alu_attn` kernel/platform package this tree runs with (pip install). |
 
-## About
+- **R2O** = the optimization work on top of vLLM → this tree.
+- **ALU Attention** = the attention/kernel package + platform plugin → separate repo (`ALU`).
+- **vLLM** = upstream, unchanged version. We never re-version vLLM.
 
-vLLM is a fast and easy-to-use library for LLM inference and serving.
+## What R2O 0.12.0 adds (over stock vLLM 0.34)
 
-Originally developed in the [Sky Computing Lab](https://sky.cs.berkeley.edu) at UC Berkeley, vLLM has grown into one of the most active open-source AI projects built and maintained by a diverse community of many dozens of academic institutions and companies from over 2000 contributors.
+- **ALU Attention backend, auto-activated** — the `alu_attn` platform plugin
+  claims gfx1030 by priority; no `--attention-backend` flag needed. The in-tree
+  `ALU_ATTN` backend (`vllm/v1/attention/backends/alu_attn.py`) supplies the
+  FRESH / SPP / DEC forward paths on HIP kernels.
+- **RDNA2 GPTQ 4-bit W4A16 kernels** — native decode + prefill GEMMs
+  (`csrc/rocm/q_gemm_rdna2*.cu`, `qdq_4_rdna2.cuh`,
+  `vllm/model_executor/kernels/linear/mixed_precision/rdna2_w4a16.py`).
+- **gfx1030 skinny-GEMM wvSplitK** — wave32 split-K GEMM path for decode.
+- **Gemma fused layer-norm** — `csrc/rocm/layernorm_gemma.cu` (Qwen3.8 norm path).
+- **Custom all-reduce / quick-reduce** — fast TP collectives on gfx1030
+  (`--enable-custom-all-reduce` on 0.34; QR `.so` ships inside the `alu_attn` wheel).
+- **CUDA-graph keepalive** for GDN/hybrid models (`rdna2_graph_keepalive.cuh`).
+- **Wide unified attention + split-KV** — attention tuning for RDNA2.
+- **Vendored `triton_kernels`** — shipped in-tree so the build never reaches out to git.
+- **GDN static winners + force-first Triton config** — determinism for
+  Mamba/hybrid models (Qwen3.8).
+- **MTP speculative decoding** works alongside all of the above
+  (`serve.sh` `MTP=K` knob; `MTP=0` = off).
 
-vLLM is fast with:
+## The optimization switches
 
-- State-of-the-art serving throughput
-- Efficient management of attention key and value memory with [**PagedAttention**](https://blog.vllm.ai/2023/06/20/vllm.html)
-- Continuous batching of incoming requests, chunked prefill, prefix caching
-- Fast and flexible model execution with piecewise and full CUDA/HIP graphs
-- Quantization: FP8, MXFP8/MXFP4, NVFP4, INT8, INT4, GPTQ/AWQ, GGUF, compressed-tensors, ModelOpt, TorchAO, and [more](https://docs.vllm.ai/en/latest/features/quantization/index.html)
-- Optimized attention kernels including FlashAttention, FlashInfer, TRTLLM-GEN, FlashMLA, and Triton
-- Optimized GEMM/MoE kernels for various precisions using CUTLASS, TRTLLM-GEN, CuTeDSL
-- Speculative decoding including n-gram, suffix, EAGLE, DFlash
-- Automatic kernel generation and graph-level transformations using torch.compile
-- Disaggregated prefill, decode, and encode
+All are **environment variables** (see `serve.sh` for the full set). Key ones:
 
-vLLM is flexible and easy to use with:
+```
+VLLM_ROCM_GFX1030_WVSPLITK=1        # skinny-GEMM wvSplitK
+VLLM_ROCM_GFX1030_WIDE_UA=1         # wide unified attention
+VLLM_ROCM_GFX1030_SPLITKV=1         # split-KV
+VLLM_ROCM_GFX1030_CUSTOM_AR=1       # custom all-reduce
+VLLM_ROCM_GFX1030_QUICK_REDUCE=1    # quick-reduce (needs the .so from alu_attn)
+VLLM_ROCM_USE_SKINNY_GEMM=1         # skinny GEMM
+VLLM_TRITON_FORCE_FIRST_CONFIG=1    # deterministic Triton config
+```
+Build-time: `VLLM_ROCM_GFX1030_WVSPLITK=1` at compile enables the C++ path too.
 
-- Seamless integration with popular Hugging Face models
-- High-throughput serving with various decoding algorithms, including *parallel sampling*, *beam search*, and more
-- Tensor, pipeline, data, expert, and context parallelism for distributed inference
-- Streaming outputs
-- Generation of structured outputs using xgrammar or guidance
-- Tool calling and reasoning parsers
-- OpenAI-compatible API server, plus Anthropic Messages API and gRPC support
-- Efficient multi-LoRA support for dense and MoE layers
-- Support for NVIDIA GPUs, AMD GPUs, Intel GPUs, and x86/ARM/PowerPC CPUs. Additionally, diverse hardware plugins such as Google TPUs, Intel Gaudi, IBM Spyre, Huawei Ascend, Rebellions NPU, Apple Silicon, MetaX GPU, Iluvatar CoreX GPU, and more.
+## Requirements
 
-vLLM seamlessly supports 200+ model architectures on Hugging Face, including:
+- Linux, Python 3.12, **ROCm PyTorch** for **gfx1030** (ROCm 10.1 stack:
+  torch 2.14.0+rocm10.1.0, triton 3.8.0+git669b31ac.rocm10.1.0,
+  `rocm[libraries,devel,device-gfx1030]==10.1.0`, from the `rocm/whl-next` index).
+- 4× RDNA2 GPU for the reference config (W6800X / V620 / W6900X).
+- **`alu_attn` 0.13.1** installed (pip install) — the attention kernels live
+  there, not in this tree.
 
-- Decoder-only LLMs (e.g., Llama, Qwen, Gemma)
-- Mixture-of-Expert LLMs (e.g., Mixtral, DeepSeek-V3, Qwen-MoE, GPT-OSS)
-- Hybrid attention and state-space models (e.g., Mamba, Qwen3.5)
-- Multi-modal models (e.g., LLaVA, Qwen-VL, Pixtral)
-- Embedding and retrieval models (e.g., E5-Mistral, GTE, ColBERT)
-- Reward and classification models (e.g., Qwen-Math)
+## Build (venv, from source)
 
-Find the full list of supported models [here](https://docs.vllm.ai/en/latest/models/supported_models.html).
-
-## Getting Started
-
-Install vLLM with [`uv`](https://docs.astral.sh/uv/) (recommended) or `pip`:
+⚠️ Always `source <venv>/bin/activate` before building or running — a bare
+venv-python without activation mixes system/host ROCm with the venv SDK and
+aborts (MLIR double-register).
 
 ```bash
-uv pip install vllm
-vllm download-kernels  # precompiled kernels for faster startup
+cd <this-tree>
+# 1) rust components (before the pip install)
+bash tools/build_rust.sh
+
+# 2) build install -- build env is MANDATORY:
+#    WVSPLITK=1  -> compiles the R2O skinny-GEMM decode kernels (default OFF = plain vLLM)
+#    TRITON_KERNELS_SRC_DIR -> the VENDORED kernels (build never reaches git)
+export VLLM_ROCM_GFX1030_WVSPLITK=1
+export TRITON_KERNELS_SRC_DIR=$(pwd)/vllm/third_party/triton_kernels
+CCACHE_NOHASHDIR=true \
+  python -m pip install --no-build-isolation --no-deps .
+
+# 3) ALU Attention 0.13.1 (separate repo, wheel install into the same venv)
+python -m pip install alu_attn-0.13.1-*.whl
+
+# 4) quick-reduce .so — on 0.12.0 the QR .so ships inside the alu_attn wheel
+#    (qr_gfx1030_vllm034.so); experimental/gfx1030/quickreduce/ keeps the source
+#    + build recipe for the from-scratch path.
+
+# 5) verify the R2O kernels actually compiled in (must print > 0, not 0):
+python - <<'PY'
+import subprocess, vllm._rocm_C as c
+n = subprocess.run(["nm", "-D", c.__file__], capture_output=True, text=True).stdout
+print("wvSplitK symbols:", n.count("wvSplitK"))
+assert n.count("wvSplitK") > 0, "R2O kernels MISSING - rebuild with VLLM_ROCM_GFX1030_WVSPLITK=1"
+PY
+python -c "import alu_attn; print('alu_attn', alu_attn.__version__)"
 ```
 
-Or [build from source](https://docs.vllm.ai/en/latest/getting_started/installation/gpu/index.html#build-wheel-from-source) for development.
+## Run (reference: Qwen3.8-27B fp16, TP4, XGMI hive)
 
-Visit our [documentation](https://docs.vllm.ai/en/latest/) to learn more.
+```bash
+export VENV=/path/to/your/venv
+export MODEL=/path/to/Qwen3.8-27B            # or -GPTQ-4bit
+bash serve.sh            # starts the server, prints log + pidfile paths
+# knobs: PORT(8000) TP(4) GU(0,1,2,3) GMU(0.92) MTP(2|0) NOYARN(1=262K plain)
+```
+Then: `curl http://localhost:8000/v1/chat/completions` (OpenAI-compatible).
+Stop: `kill $(cat <pidfile>)` (path printed at start).
 
-- [Installation](https://docs.vllm.ai/en/latest/getting_started/installation.html)
-- [Quickstart](https://docs.vllm.ai/en/latest/getting_started/quickstart.html)
-- [List of Supported Models](https://docs.vllm.ai/en/latest/models/supported_models.html)
+## Reproducible port: `patches/`
 
-## Contributing
+`patches/` contains the full R2O delta as numbered `.patch` files plus
+`00-added-files.txt`, and the port-kit scripts (`R2O-0.12.0-Apply.sh`,
+MakeVenv, Relocate/Repoint) used to re-apply this delta onto a fresh upstream
+checkout — the proven path from 0.11.1 → 0.34.0.
 
-We welcome and value any contributions and collaborations.
-Please check out [Contributing to vLLM](https://docs.vllm.ai/en/latest/contributing/index.html) for how to get involved.
+## Layout
 
-## Citation
-
-If you use vLLM for your research, please cite our [paper](https://arxiv.org/abs/2309.06180):
-
-```bibtex
-@inproceedings{kwon2023efficient,
-  title={Efficient Memory Management for Large Language Model Serving with PagedAttention},
-  author={Woosuk Kwon and Zhuohan Li and Siyuan Zhuang and Ying Sheng and Lianmin Zheng and Cody Hao Yu and Joseph E. Gonzalez and Hao Zhang and Ion Stoica},
-  booktitle={Proceedings of the ACM SIGOPS 29th Symposium on Operating Systems Principles},
-  year={2023}
-}
+```
+.                        # full vLLM 0.34 source (upstream base)
+csrc/rocm/               # + 6 new RDNA2 kernel files, 3 modified
+vllm/v1/attention/backends/alu_attn.py   # the ALU_ATTN backend
+vllm/model_executor/kernels/linear/mixed_precision/rdna2_w4a16.py  # W4A16 dispatch
+vllm/third_party/triton_kernels/         # vendored Triton kernels
+serve.sh                 # canonical 0.12.0 serve script (fp16, xgmi, MTP knob)
+experimental/gfx1030/    # quick-reduce (src + build.sh) + provenance
+docker-r2o/              # ⚠ 0.11.0-generation image recipe (NOT re-validated on 0.34)
+patches/                 # every R2O change as a .patch + apply/kit scripts
+scripts/                 # per-host lab launch helpers (historical)
 ```
 
-## Contact Us
+## Validate
 
-<!-- --8<-- [start:contact-us] -->
-- For technical questions and feature requests, please use GitHub [Issues](https://github.com/vllm-project/vllm/issues)
-- For discussing with fellow users, please use the [vLLM Forum](https://discuss.vllm.ai)
-- For coordinating contributions and development, please use [Slack](https://slack.vllm.ai)
-- For security disclosures, please use GitHub's [Security Advisories](https://github.com/vllm-project/vllm/security/advisories) feature
-- For collaborations and partnerships, please contact us at [collaboration@vllm.ai](mailto:collaboration@vllm.ai)
-<!-- --8<-- [end:contact-us] -->
+- Server comes up and ALU engagement is confirmed by **kernel names** in a
+  trace/metrics (e.g. `gdn_dec_v4` / `m1_ksplit` present), not just boot lines.
+- A temp=0 text smoke (deterministic known answer) before trusting any t/s number.
+- A 240K-context decode runs (the RDNA2 long-context target).
+- Tool-calling + reasoning work (`qwen3_coder` / `qwen3` parsers).
 
-## Media Kit
+Smoke-validated 2026-12-05 on 4× W6800X XGMI: temp=0 correctness (391 / Paris /
+13), tools pass, 51.5 t/s @ MTP:2.
 
-- If you wish to use vLLM's logo, please refer to [our media kit repo](https://github.com/vllm-project/media-kit)
+## Docker (legacy recipe)
+
+`docker-r2o/` is the **0.11.0-generation** self-sufficient image recipe. It has
+not been re-validated against this 0.34 tree; use the venv path above, or
+contribute the port.
+
+## Lineage
+
+- Base: vLLM 0.34.0 line (Apache-2.0, see `LICENSE`).
+- Consumes: ALU Attention 0.13.1 (Apache-2.0, separate repo).
+- Vendored `triton_kernels`: from the upstream Triton project (see its own
+  license in `vllm/third_party/triton_kernels/`).

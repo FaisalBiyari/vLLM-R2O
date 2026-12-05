@@ -5,6 +5,7 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from vllm.platforms import current_platform
 
 # Import kernels
 import vllm.kernels  # noqa: F401
@@ -141,6 +142,31 @@ class RMSNorm(CustomOp):
 
 
 # --8<-- [start:gemma_rms_norm]
+# 0.10.1: fused Gemma RMSNorm AOT HIP ops (csrc/rocm/layernorm_gemma.cu).
+# On ROCm the custom extension registers under `_rocm_C` (TORCH_EXTENSION_NAME)
+# and is loaded lazily during engine init; fall back to `_C` for other builds.
+# Resolution is lazy and only the POSITIVE result is cached, so the per-token
+# forward path is a plain attribute lookup after first success, and the import
+# order of this module vs. the extension load does not matter.
+_GEMMA_OPS_CACHE: tuple | None = None
+
+
+def _resolve_gemma_norm_ops() -> tuple:
+    global _GEMMA_OPS_CACHE
+    if _GEMMA_OPS_CACHE is not None:
+        return _GEMMA_OPS_CACHE
+    for _ns in ("_rocm_C", "_C"):
+        _o = getattr(torch.ops, _ns, None)
+        if _o is None:
+            continue
+        _g = getattr(_o, "gemma_rms_norm", None)
+        _f = getattr(_o, "fused_add_gemma_rms_norm", None)
+        if _g is not None or _f is not None:
+            _GEMMA_OPS_CACHE = (_g, _f)
+            return _GEMMA_OPS_CACHE
+    return (None, None)
+
+
 @CustomOp.register("gemma_rms_norm")
 class GemmaRMSNorm(CustomOp):
     """RMS normalization for Gemma.
@@ -178,7 +204,57 @@ class GemmaRMSNorm(CustomOp):
         x: torch.Tensor,
         residual: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        return self.forward_native(x, residual)
+        """Fused Gemma RMSNorm via the AOT HIP op (csrc/rocm/layernorm_gemma.cu).
+
+        Falls back to the native (unfused) path when the op is unavailable
+        (non-ROCm, or a ROCm build without the fused norm), so this is a safe
+        no-op elsewhere.
+        """
+        weight = self.weight
+        eps = self.variance_epsilon
+        if current_platform.is_fp8_fnuz():
+            return self.forward_native(x, residual)
+        _gemma_op, _fused_op = _resolve_gemma_norm_ops()
+        # The fused HIP op is strictly 2D [M, N]; reshape (view, no copy for
+        # contiguous tensors) any higher-rank input and restore the shape
+        # on the way out. In-place contract is preserved (views share storage).
+        hidden = weight.numel()
+        if residual is None:
+            if _gemma_op is None:
+                return self.forward_native(x, residual)
+            orig = x.shape
+            x2 = x.reshape(-1, hidden)
+            if not x2.is_contiguous():
+                x2 = x2.contiguous()
+            out2 = torch.empty_like(x2)
+            _gemma_op(out2, x2, weight, eps)
+            return out2.reshape(orig)
+        if _fused_op is None:
+            return self.forward_native(x, residual)
+        # In-place: x <- normalized, residual <- x + residual (vLLM contract).
+        orig = x.shape
+        x2 = x.reshape(-1, hidden)
+        r2 = residual.reshape(-1, hidden)
+        if not x2.is_contiguous():
+            x2 = x2.contiguous()
+        if not r2.is_contiguous():
+            r2 = r2.contiguous()
+        _fused_op(x2, r2, weight, eps)
+        return x2.reshape(orig), r2.reshape(orig)
+
+    def forward_xpu(
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        weight = self.weight + 1
+        if current_platform.is_fp8_fnuz():
+            return self.forward_native(x, residual)
+        if residual is None:
+            return torch.ops._C.rms_norm(x, x, weight, self.variance_epsilon)
+        return torch.ops._C.fused_add_rms_norm(
+            x, residual, weight, self.variance_epsilon
+        )
 
     def forward_xpu(
         self,

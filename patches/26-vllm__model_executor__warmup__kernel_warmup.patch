@@ -1,0 +1,15 @@
+--- a/vllm/model_executor/warmup/kernel_warmup.py
++++ b/vllm/model_executor/warmup/kernel_warmup.py
+@@ -200,7 +200,11 @@
+         watermark_sample_warmup(worker)
+         qwen4_exp_qsa_triton_warmup(worker)
+ 
+-    if enable_jit_warmup and current_platform.is_device_capability_family(100):
++    if (
++        enable_jit_warmup
++        and current_platform.is_cuda()
++        and current_platform.is_device_capability_family(100)
++    ):
+         _warmup_bf16x3_router_gemm(
+             worker.get_model(),
+             worker.scheduler_config.max_num_batched_tokens,

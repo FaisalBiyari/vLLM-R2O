@@ -162,6 +162,12 @@ if TYPE_CHECKING:
     VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS: bool = False
     VLLM_ROCM_USE_AITER_TRITON_GEMM: bool = True
     VLLM_ROCM_USE_SKINNY_GEMM: bool = True
+    VLLM_ROCM_GFX1030_WVSPLITK: bool = False
+    VLLM_ROCM_GFX1030_WVSPLITK_EXT: str = "1"
+    VLLM_ROCM_GFX1030_WVSPLITK_EXT_MAX: str = "25"
+    VLLM_ROCM_GFX1030_WVSPLITK_SINGLE: str = "1"
+    VLLM_ROCM_GFX1030_WVSPLITK_SINGLE_MAX: str = "23"
+    VLLM_ROCM_GFX1030_WVSPLITK_CHUNK: str = "12"
     VLLM_ROCM_FP8_PADDING: bool = True
     VLLM_ROCM_MOE_PADDING: bool = True
     VLLM_ROCM_SHUFFLE_KV_CACHE_LAYOUT: bool = False
@@ -660,6 +666,17 @@ removed_environment_variables: dict[str, str] = {
 }
 
 environment_variables: dict[str, Callable[[], Any]] = {
+    # GFX1030 reduction environment variables
+    "VLLM_ROCM_GFX1030_CUSTOM_AR": lambda: (
+        os.getenv("VLLM_ROCM_GFX1030_CUSTOM_AR", "0") == "1"
+    ),
+    "VLLM_ROCM_GFX1030_QUICK_REDUCE": lambda: (
+        os.getenv("VLLM_ROCM_GFX1030_QUICK_REDUCE", "0") == "1"
+    ),
+    "VLLM_ROCM_GFX1030_QUICK_REDUCE_SO": lambda: (
+        os.getenv("VLLM_ROCM_GFX1030_QUICK_REDUCE_SO")
+    ),
+
     # ================== Installation Time Env Vars ==================
     # Target device of vLLM, supporting [cuda (by default),
     # rocm, cpu]
@@ -2412,6 +2429,46 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Each op additionally checks its own shape / dtype constraints and falls
     # back to the eager path when they do not hold.
     "VLLM_ENABLE_HPC_OPS": lambda: bool(int(os.getenv("VLLM_ENABLE_HPC_OPS", "0"))),
+    # ================= gfx1030 / RDNA2 Runtime Env Vars =================
+    # gfx1030 / RDNA2: opt-in Triton Unified Attention
+    # long-prefill tuning. Retained for explicit Triton backend use.
+    "VLLM_ROCM_GFX1030_WIDE_UA": lambda: bool(
+        int(os.getenv("VLLM_ROCM_GFX1030_WIDE_UA", "0"))
+    ),
+    # gfx1030 / RDNA2: opt-in Triton split-KV paged decode.
+    # Retained for explicit Triton backend use.
+    "VLLM_ROCM_GFX1030_SPLITKV": lambda: bool(
+        int(os.getenv("VLLM_ROCM_GFX1030_SPLITKV", "0"))
+    ),
+    # gfx1030 / RDNA2: opt-in weight-stationary wvSplitK skinny GEMM for
+    # small-M decode (M=2..5). Requires a _rocm_C built with the matching
+    # VLLM_ROCM_GFX1030_WVSPLITK=1 compile definition; the C++ dispatcher
+    # refuses gfx1030 otherwise (clean error, not a GPU hang). Default OFF.
+    "VLLM_ROCM_GFX1030_WVSPLITK": lambda: bool(
+        int(os.getenv("VLLM_ROCM_GFX1030_WVSPLITK", "0"))
+    ),
+    # gfx1030 / RDNA2: opt-1a n-extension switch for the wvSplitK gate.
+    # "1" (default) extends the gate to n<=EXT_MAX (chunked for n>5) to cover
+    # MTP verify batches; "0" restores the original 2..5 gate for A/B.
+    "VLLM_ROCM_GFX1030_WVSPLITK_EXT": lambda: os.getenv(
+        "VLLM_ROCM_GFX1030_WVSPLITK_EXT", "1"
+    ),
+    "VLLM_ROCM_GFX1030_WVSPLITK_EXT_MAX": lambda: os.getenv(
+        "VLLM_ROCM_GFX1030_WVSPLITK_EXT_MAX", "25"
+    ),
+    "VLLM_ROCM_GFX1030_WVSPLITK_SINGLE": lambda: os.getenv(
+        "VLLM_ROCM_GFX1030_WVSPLITK_SINGLE", "1"
+    ),
+    "VLLM_ROCM_GFX1030_WVSPLITK_SINGLE_MAX": lambda: os.getenv(
+        "VLLM_ROCM_GFX1030_WVSPLITK_SINGLE_MAX", "23"
+    ),
+    "VLLM_ROCM_GFX1030_WVSPLITK_CHUNK": lambda: os.getenv(
+        "VLLM_ROCM_GFX1030_WVSPLITK_CHUNK", "12"
+    ),
+    # gfx1030 / RDNA2: validated Qwen GDN Triton static winners.
+    "VLLM_ROCM_GFX1030_GDN_STATIC_WINNERS": lambda: bool(
+        int(os.getenv("VLLM_ROCM_GFX1030_GDN_STATIC_WINNERS", "0"))
+    ),
     # Whether to skip version suffix when building package
     "VLLM_SKIP_VERSION_SUFFIX": lambda: bool(
         int(os.getenv("VLLM_SKIP_VERSION_SUFFIX", "0"))
@@ -2420,6 +2477,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_REQUEST_BODY_LOG_LEVEL": lambda: os.getenv(
         "VLLM_REQUEST_BODY_LOG_LEVEL", "DEBUG"
     ).upper(),
+
 }
 
 

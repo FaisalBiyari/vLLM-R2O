@@ -207,6 +207,24 @@ def rms_norm(
     torch.ops._C.rms_norm(out, input, weight, epsilon)
 
 
+def gemma_rms_norm(
+    out: torch.Tensor,
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    epsilon: float,
+) -> None:
+    torch.ops._C.gemma_rms_norm(out, input, weight, epsilon)
+
+
+def fused_add_gemma_rms_norm(
+    input: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    epsilon: float,
+) -> None:
+    torch.ops._C.fused_add_gemma_rms_norm(input, residual, weight, epsilon)
+
+
 # Fused vocab-parallel embedding lookup
 # (see csrc/.../vocab_parallel_embedding_kernels.cu).
 def vocab_parallel_embedding(
@@ -673,6 +691,80 @@ if hasattr(torch.ops, "_rocm_C") and hasattr(torch.ops._rocm_C, "gptq_gemm_rdna3
             (a.size(0), b_q_weight.size(1)), dtype=a.dtype, device=a.device
         )
 
+
+
+def gptq_gemm_rdna2(
+    a: torch.Tensor,
+    b_q_weight: torch.Tensor,
+    b_qzeros: torch.Tensor,
+    b_scales: torch.Tensor,
+    b_g_idx: torch.Tensor,
+    use_v2_format: bool,
+) -> torch.Tensor:
+    return torch.ops._rocm_C.gptq_gemm_rdna2(
+        a, b_q_weight, b_qzeros, b_scales, b_g_idx, use_v2_format
+    )
+
+
+if hasattr(torch.ops, "_rocm_C") and hasattr(torch.ops._rocm_C, "gptq_gemm_rdna2"):
+
+    @register_fake("_rocm_C::gptq_gemm_rdna2")
+    def _gptq_gemm_rdna2_fake(
+        a: torch.Tensor,
+        b_q_weight: torch.Tensor,
+        b_qzeros: torch.Tensor,
+        b_scales: torch.Tensor,
+        b_g_idx: torch.Tensor,
+        use_v2_format: bool,
+    ) -> torch.Tensor:
+        return torch.empty(
+            (a.size(0), b_q_weight.size(1)), dtype=a.dtype, device=a.device
+        )
+
+
+def gptq_gemm_rdna2_prefill(
+    a: torch.Tensor,
+    b_q_weight: torch.Tensor,
+    b_qzeros: torch.Tensor,
+    b_scales: torch.Tensor,
+    b_g_idx: torch.Tensor,
+    use_v2_format: bool,
+) -> torch.Tensor:
+    return torch.ops._rocm_C.gptq_gemm_rdna2_prefill(
+        a, b_q_weight, b_qzeros, b_scales, b_g_idx, use_v2_format
+    )
+
+
+if hasattr(torch.ops, "_rocm_C") and hasattr(torch.ops._rocm_C, "gptq_gemm_rdna2_prefill"):
+
+    @register_fake("_rocm_C::gptq_gemm_rdna2_prefill")
+    def _gptq_gemm_rdna2_prefill_fake(
+        a: torch.Tensor,
+        b_q_weight: torch.Tensor,
+        b_qzeros: torch.Tensor,
+        b_scales: torch.Tensor,
+        b_g_idx: torch.Tensor,
+        use_v2_format: bool,
+    ) -> torch.Tensor:
+        return torch.empty(
+            (a.size(0), b_q_weight.size(1)), dtype=a.dtype, device=a.device
+        )
+
+
+# Mark the RDNA2 decode GEMM as an opaque graph node so inductor does not
+# trace through it and fuse with surrounding ops into Triton kernels (the
+# fused wrapper loses the optimized GEMM and misfires under cudagraph
+# replay).
+if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "allow_in_graph"):
+    _gptq_gemm_rdna2_allow_in_graph = torch._dynamo.allow_in_graph(
+        gptq_gemm_rdna2
+    )
+    gptq_gemm_rdna2 = _gptq_gemm_rdna2_allow_in_graph
+elif hasattr(torch, "compiler") and hasattr(torch.compiler, "allow_in_graph"):
+    _gptq_gemm_rdna2_allow_in_graph = torch.compiler.allow_in_graph(
+        gptq_gemm_rdna2
+    )
+    gptq_gemm_rdna2 = _gptq_gemm_rdna2_allow_in_graph
 
 def moe_gptq_gemm_rdna3(
     a: torch.Tensor,

@@ -7,6 +7,8 @@
 #  - Chih-Chieh Yang <chih.chieh.yang@ibm.com>
 #  - Thomas Parnell <tpa@zurich.ibm.com>
 
+import os
+
 from typing import Any
 
 import torch
@@ -31,6 +33,14 @@ from vllm.v1.attention.ops.triton_attention_helpers import (
 from vllm.v1.kv_cache_interface import KVQuantMode
 
 logger = init_logger(__name__)
+
+_GFX1030_WIDE_UA = (
+    os.getenv(
+        "VLLM_ROCM_GFX1030_WIDE_UA",
+        "0",
+    )
+    == "1"
+)
 is_batch_invariant = envs.VLLM_BATCH_INVARIANT
 float8_info = torch.finfo(current_platform.fp8_dtype())
 # Longest per-request query (e.g. 1 + num_speculative_tokens) run by split-K.
@@ -1079,12 +1089,45 @@ def unified_attention(
     launch_num_warps: int | None = None
     launch_num_stages: int | None = None
 
+    # EXPERIMENTAL LOCAL gfx1030 LONG-PREFILL TUNING.
+    #
+    # Port of the historically validated RDNA2 launch geometry.
+    # Keep decode and short-prefill behavior unchanged.
+    tuned_gfx1030_long_prefill = (
+        _GFX1030_WIDE_UA
+        and current_platform.is_rocm()
+        and head_size == 256
+        and max_seqlen_q >= 512
+        and num_queries_per_kv <= 16
+    )
+
+    if tuned_gfx1030_long_prefill:
+        BLOCK_M = 64
+        if num_queries_per_kv == 6:
+            BLOCK_Q = 10
+        else:
+            BLOCK_Q = BLOCK_M // triton.next_power_of_2(num_queries_per_kv)
+        launch_num_warps = 4
+
+        logger.info_once(
+            "[gfx1030-wide-ua] enabled: "
+            "head_size=%d num_queries_per_kv=%d "
+            "max_seqlen_q=%d BLOCK_M=%d BLOCK_Q=%d num_warps=%d",
+            head_size,
+            num_queries_per_kv,
+            max_seqlen_q,
+            BLOCK_M,
+            BLOCK_Q,
+            launch_num_warps,
+        )
+
     # head_size 256 with many query rows per sequence (e.g. diffusion-gemma
     # bidirectional canvas passes) is prefill-shaped, but the decode-oriented
     # defaults (BLOCK_Q=8, TILE=32, 4 warps) under-tile it. A wider KV tile +
     # more query rows per block + 8 warps is ~2x faster on B200.
     tuned_large_head = (
-        head_size == 256
+        current_platform.is_cuda()
+        and head_size == 256
         and max_seqlen_q > 1
         and num_queries_per_kv <= 16
         and current_platform.is_device_capability_family(100)
@@ -1152,6 +1195,19 @@ def unified_attention(
         TILE_SIZE_PREFILL = 128
     elif rdna_prefill_tile is not None:
         TILE_SIZE_PREFILL = rdna_prefill_tile
+
+    # RDNA2 / gfx1030 64 KiB LDS workaround for large-head attention.
+    #
+    # Gemma4 global attention uses head_size/global_head_dim=512.
+    # With FP16 and TILE_SIZE_PREFILL=32, Triton's unified-attention
+    # kernel can require slightly more than gfx1030's 64 KiB LDS limit.
+    #
+    # Reduce only the ROCm prefill tile for large attention heads.
+    # Decode already uses a tile size of 16 for FP16.
+    #
+    # This leaves CUDA and smaller attention heads unchanged.
+    if current_platform.is_rocm() and head_size >= 512:
+        TILE_SIZE_PREFILL = min(TILE_SIZE_PREFILL, 16)
 
     # USE_TD requires BLOCK_SIZE % TILE_SIZE == 0 (enforced by a
     # ``tl.static_assert`` in the kernel).  The default prefill tile
@@ -1387,6 +1443,30 @@ def unified_attention(
         tile_size = TILE_SIZE_DECODE
 
     launch_kwargs: dict[str, int] = {}
+
+    # gfx1030 / RDNA2 decode tuning.
+    #
+    # Validated on Qwen3.8-27B TP4:
+    #   head_size=256, GQA=6, 3D segmented decode.
+    #
+    # waves_per_eu=4:
+    #   1K:  34.0176 -> 33.9793 ms/token
+    #   64K: 43.1493 -> 42.4625 ms/token
+    #
+    # Keep this restricted to the exact tested decode shape so unrelated
+    # ROCm architectures, prefill, and other GQA layouts retain upstream
+    # Triton launch behavior.
+    device_capability = current_platform.get_device_capability()
+    if (
+        current_platform.is_rocm()
+        and device_capability is not None
+        and device_capability.to_int() == 103
+        and use_3d
+        and head_size == 256
+        and num_queries_per_kv == 6
+    ):
+        launch_kwargs["waves_per_eu"] = 4
+
     if launch_num_warps is not None:
         launch_kwargs["num_warps"] = launch_num_warps
     if launch_num_stages is not None:

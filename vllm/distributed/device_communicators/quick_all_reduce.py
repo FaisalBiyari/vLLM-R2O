@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import importlib.util
+import os
+from pathlib import Path
+
 from enum import Enum
 from typing import Any
 
@@ -17,6 +21,43 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
+
+def _load_gfx1030_external_qr():
+    path = os.getenv("VLLM_ROCM_GFX1030_QUICK_REDUCE_SO")
+    if not path:
+        raise RuntimeError(
+            "VLLM_ROCM_GFX1030_QUICK_REDUCE_SO is required "
+            "when gfx1030 QuickReduce is enabled"
+        )
+
+    so = Path(path).expanduser().resolve()
+    if not so.is_file():
+        raise RuntimeError(f"gfx1030 QuickReduce module not found: {so}")
+
+    module_name = so.stem  # R2O-0.12.0: derive PyInit_* from .so name
+    spec = importlib.util.spec_from_file_location(module_name, so)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load gfx1030 QuickReduce module: {so}")
+
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    required = (
+        "init_custom_qr",
+        "qr_destroy",
+        "qr_get_handle",
+        "qr_open_handles",
+        "qr_all_reduce",
+        "qr_max_size",
+    )
+    missing = [name for name in required if not hasattr(module, name)]
+    if missing:
+        raise RuntimeError(
+            f"gfx1030 QuickReduce module missing APIs {missing}: {so}"
+        )
+
+    return module
+
 
 try:
     ops.qr_max_size()
@@ -91,13 +132,41 @@ class QuickAllReduce:
         """
         self.disabled = True
         self._flydsl_int4: Any = None
+
+        self._qr_ops = ops
+        self._gfx1030_experimental = False
+
+        if (
+            current_platform.is_rocm()
+            and os.getenv(
+                "VLLM_ROCM_GFX1030_QUICK_REDUCE", "0"
+            )
+            == "1"
+        ):
+            try:
+                gcn_arch = getattr(
+                    torch.cuda.get_device_properties(0), "gcnArchName", ""
+                )
+            except Exception:
+                gcn_arch = ""
+
+            if "gfx1030" in gcn_arch:
+                self._qr_ops = _load_gfx1030_external_qr()
+                self._gfx1030_experimental = True
+                logger.warning_once(
+                    "Experimental gfx1030 QuickReduce native module active: %s",
+                    os.getenv(
+                        "VLLM_ROCM_GFX1030_QUICK_REDUCE_SO"
+                    ),
+                )
+
         if not self._rocm_arch_available():
             logger.debug(
                 "Custom quick allreduce is only supported on ROCm MI300 series."
             )
             return
 
-        if not quick_ar:
+        if not quick_ar and not self._gfx1030_experimental:
             # disable because of missing quick reduce library
             # e.g. in a cuda environment
             logger.info(
@@ -232,6 +301,23 @@ class QuickAllReduce:
                     "to turn off."
                 )
 
+        if self._gfx1030_experimental:
+            # Measured TP4 FP16 router boundary on the gfx1030 XGMI clique:
+            # QUICK <= 327680 bytes; RCCL above the boundary.
+            qr_max_size = 327680
+            self.qr_max_size = qr_max_size
+            self.qr_min_size = 0
+            self._ptr = self._qr_ops.init_custom_qr(
+                self.rank, self.world_size, qr_max_size
+            )
+            logger.warning_once(
+                "gfx1030 QuickReduce router active: "
+                "QUICK <= 327680 bytes; RCCL above boundary."
+            )
+            self.create_shared_buffer()
+            self.disabled = False
+            return
+
         # VLLM_ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB is specified in MB
         qr_max_size = envs.VLLM_ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB
         if qr_max_size is not None:
@@ -325,6 +411,9 @@ class QuickAllReduce:
         return quantization_min_size * KB
 
     def _rocm_arch_available(self):
+        if getattr(self, "_gfx1030_experimental", False):
+            return True
+
         if not current_platform.is_rocm():
             return False
         try:
@@ -340,11 +429,11 @@ class QuickAllReduce:
         """Creates a shared buffer for quickreduce.
         Has to be called after init_custom_qr
         """
-        handle = ops.qr_get_handle(self._ptr)
+        handle = self._qr_ops.qr_get_handle(self._ptr)
         world_size = dist.get_world_size(group=self.group)
         handles = [None] * world_size
         dist.all_gather_object(handles, handle, group=self.group)
-        ops.qr_open_handles(self._ptr, handles)
+        self._qr_ops.qr_open_handles(self._ptr, handles)
 
     def should_quick_allreduce(self, inp: torch.Tensor):
         """Check if quickreduce is available."""
@@ -378,7 +467,7 @@ class QuickAllReduce:
         if self._use_flydsl_int4(inp):
             self._flydsl_int4.allreduce(inp, out)
             return out
-        ops.qr_all_reduce(
+        self._qr_ops.qr_all_reduce(
             self._ptr, inp, out, self._get_qr_quant_level(inp), self.use_fp16_kernels
         )
         return out
@@ -411,7 +500,7 @@ class QuickAllReduce:
             self._flydsl_int4 = None
         if not self.disabled and getattr(self, "_ptr", None):
             if ops is not None:
-                ops.qr_destroy(self._ptr)
+                self._qr_ops.qr_destroy(self._ptr)
             self._ptr = 0
             self.disabled = True
 

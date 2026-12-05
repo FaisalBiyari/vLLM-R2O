@@ -1,0 +1,161 @@
+--- a/csrc/rocm/skinny_gemms.cu
++++ b/csrc/rocm/skinny_gemms.cu
+@@ -1,6 +1,7 @@
+ #include <torch/all.h>
+ #include <ATen/cuda/CUDAContext.h>
+ #include <c10/cuda/CUDAGuard.h>
++#include <cstdlib>
+ 
+ #include <cuda_runtime.h>
+ #include <cuda_fp16.h>
+@@ -36,6 +37,16 @@
+ 
+ // Combined RDNA macro (gfx11 + gfx12) - both use 32-wide wavefronts
+ #if defined(__GFX11__) || defined(__GFX12__)
++  #define __HIP__GFX1X__
++#endif
++
++// gfx1030 (RDNA2, wave32): include the RDNA wave32 skinny-GEMM kernels and
++// dispatch ONLY when the operator explicitly opted in at build time via
++// VLLM_ROCM_GFX1030_WVSPLITK=1 (see CMakeLists.txt, _rocm_C_skinny).
++// Default OFF keeps the validated M=1 LLMM1 path and the safe dispatcher
++// guard in wvSplitK().
++#if defined(__gfx1030__) && defined(VLLM_ROCM_GFX1030_WVSPLITK)
++  #define __HIP__GFX1030_WV__
+   #define __HIP__GFX1X__
+ #endif
+ 
+@@ -63,7 +74,17 @@
+   static const bool result = [] {
+     const auto* dprops = at::cuda::getCurrentDeviceProperties();
+     const std::string device_arch = dprops->gcnArchName;
+-    return device_arch.find("gfx11") != std::string::npos ||
++    // Gate on the raw -D flag (host+device visible), NOT on __gfx1030__ /
++    // __HIP__GFX1030_WV__ (device-pass only). on_gfx1x() runs in the HOST
++    // preprocessed TU, where __gfx1030__ is undefined.
++    bool is_gfx1030 =
++#if defined(VLLM_ROCM_GFX1030_WVSPLITK)
++        device_arch.find("gfx1030") != std::string::npos;
++#else
++        false;
++#endif
++    return is_gfx1030 ||
++           device_arch.find("gfx11") != std::string::npos ||
+            device_arch.find("gfx12") != std::string::npos;
+   }();
+   return result;
+@@ -257,6 +278,13 @@
+ 
+   if (qwarpid < NUM_A_ROWS_PER_BLOCK) {
+     acc[qwarpid] = qthreadid < num_warps ? red_smem[qwarpid][qthreadid] : 0.f;
++
++    // wave32 can produce up to 32 partial waves for LLMM1's K <= 8192
++    // range. The original 16-lane second-stage reduction consumed only
++    // partials 0..15. Fold partials 16..31 into those same 16 lanes first.
++    if (WARP_SIZE == 32 && qthreadid + 16 < num_warps) {
++      acc[qwarpid] += red_smem[qwarpid][qthreadid + 16];
++    }
+ #pragma unroll
+     for (int mask = 16 / 2; mask >= 1; mask /= 2) {
+       acc[qwarpid] += __shfl_xor(acc[qwarpid], mask);
+@@ -1211,6 +1239,26 @@
+   auto out_c = torch::empty(
+       {N_in, M_in},
+       torch::TensorOptions().dtype(in_b.dtype()).device(in_b.device()));
++
++  // gfx1030 (RDNA2, wave32) safety: the wave32 wvSplitK kernels exist in this
++  // build, but gfx1030 may only dispatch to them when the build was configured
++  // with VLLM_ROCM_GFX1030_WVSPLITK=1 (which also compiles them under
++  // __HIP__GFX1X__). Without the opt-in, gfx1030 would otherwise fall into the
++  // GFX9 wave64 path and hit a device-side assertion (GPU hang). Refuse with a
++  // clear error instead.
++  {
++    const auto* dprops = at::cuda::getCurrentDeviceProperties();
++    const std::string guard_arch = dprops->gcnArchName;
++    const bool is_gfx1030 =
++        guard_arch.find("gfx1030") != std::string::npos;
++    if (is_gfx1030 && !on_gfx1x()) {
++      throw std::runtime_error(
++          "wvSplitK: gfx1030 dispatch requires _rocm_C to be built with "
++          "VLLM_ROCM_GFX1030_WVSPLITK=1 (wave32 RDNA2 path). Rebuild the "
++          "_rocm_C extension with that environment variable set, or keep the "
++          "M=1 LLMM1 decode path.");
++    }
++  }
+ 
+   dim3 grid(CuCount);
+ 
+@@ -1323,6 +1371,73 @@
+       case 5:
+         WVSPLIT_TILE(sYT, 5)
+         break;
++      case 6:
++        WVSPLIT_TILE(sYT, 6)
++        break;
++      case 7:
++        WVSPLIT_TILE(sYT, 7)
++        break;
++      case 8:
++        WVSPLIT_TILE(sYT, 8)
++        break;
++      case 9:
++        WVSPLIT_TILE(sYT, 9)
++        break;
++      case 10:
++        WVSPLIT_TILE(sYT, 10)
++        break;
++      case 11:
++        WVSPLIT_TILE(sYT, 11)
++        break;
++      case 12:
++        WVSPLIT_TILE(sYT, 12)
++        break;
++      case 13:
++        WVSPLIT_TILE(sYT, 13)
++        break;
++      case 14:
++        WVSPLIT_TILE(sYT, 14)
++        break;
++      case 15:
++        WVSPLIT_TILE(sYT, 15)
++        break;
++      case 16:
++        WVSPLIT_TILE(sYT, 16)
++        break;
++      case 17:
++        WVSPLIT_TILE(sYT, 17)
++        break;
++      case 18:
++        WVSPLIT_TILE(sYT, 18)
++        break;
++      case 19:
++        WVSPLIT_TILE(sYT, 19)
++        break;
++      case 20:
++        WVSPLIT_TILE(sYT, 20)
++        break;
++      case 21:
++        WVSPLIT_TILE(sYT, 21)
++        break;
++      case 22:
++        WVSPLIT_TILE(sYT, 22)
++        break;
++      case 23:
++        WVSPLIT_TILE(sYT, 23)
++        break;
++      case 24:
++        WVSPLIT_TILE(sYT, 24)
++        break;
++      case 25:
++        WVSPLIT_TILE(sYT, 25)
++        break;
++      // opt-1b (2026-10-09): n=6..25 = MTP verify batches n = C x (1+K).
++      // The kernel is batch-generic (weight-stationary: one launch reads the
++      // weight once and streams all n rows; the runtime fit_lds check in
++      // WVSPLITK_CFG picks the _sml/_big variant). Single launch at n>=6 was
++      // previously impossible because this switch threw -> rocBLAS fallback
++      // (3.7x slower per weight-byte). Chunked-Python opt-1a re-read the
++      // weight ceil(n/5)x; the native single launch reads it once.
+       default:
+         throw std::runtime_error(
+             "Unsupported N value: " + std::to_string(M_in) + "," +

@@ -94,6 +94,17 @@ def _maybe_set_cuda_compatibility_path():
     os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(new_paths)
 
 
+def _is_pip_rocm_gfx1030():
+    """Return whether this process uses the pip-packaged gfx1030 ROCm SDK."""
+    try:
+        from importlib.metadata import distribution
+
+        distribution("rocm-sdk-device-gfx1030")
+        return True
+    except Exception:
+        return False
+
+
 def _maybe_promote_torch_symbols_for_rocm():
     """Put libtorch_cpu.so in the global symbol scope on ROCm, for GPU profiling.
 
@@ -123,6 +134,36 @@ def _maybe_promote_torch_symbols_for_rocm():
         lib = os.path.join(torch_root, "lib", "libtorch_cpu.so")
         if not os.path.exists(lib):
             return
+
+        # The pip-packaged gfx1030 ROCm stack carries its own HIP/LLVM runtime.
+        # If libtorch_cpu is promoted before that runtime is loaded, the dynamic
+        # linker can resolve its ROCm dependencies from /opt/rocm instead.
+        # Torch then initializes the pip ROCm runtime and LLVM command-line
+        # options are registered twice. Preload the matching pip ROCm runtime
+        # and host OpenBLAS first so libtorch_cpu stays within one ROCm stack.
+        if _is_pip_rocm_gfx1030():
+            site_root = os.path.dirname(torch_root)
+            hip_runtime = os.path.join(
+                site_root,
+                "_rocm_sdk_core",
+                "lib",
+                "libamdhip64.so.7",
+            )
+            openblas = glob.glob(
+                os.path.join(
+                    site_root,
+                    "_rocm_sdk_core",
+                    "lib",
+                    "*",
+                    "lib",
+                    "librocm-openblas.so.*",
+                )
+            )
+            if not os.path.exists(hip_runtime) or not openblas:
+                return
+            ctypes.CDLL(hip_runtime, mode=ctypes.RTLD_GLOBAL)
+            ctypes.CDLL(openblas[0], mode=ctypes.RTLD_LOCAL)
+
         try:
             ctypes.CDLL(lib, mode=ctypes.RTLD_GLOBAL)
         except OSError:

@@ -1,0 +1,209 @@
+--- a/vllm/model_executor/layers/utils.py
++++ b/vllm/model_executor/layers/utils.py
+@@ -6,7 +6,9 @@
+ from collections.abc import Callable
+ from dataclasses import dataclass
+ 
++import os
+ import torch
++import time
+ 
+ from vllm import _custom_ops as ops
+ from vllm import envs
+@@ -288,10 +290,45 @@
+     return chunkk, fits
+ 
+ 
++def _wvsplitk_single_max() -> int:
++    """Upper n for the gfx1030 wvSplitK SINGLE-LAUNCH path (opt-1c, 0.9.3).
++    The N=24/25 single-launch kernel cliffs (LDS/register); default 23 (last
++    flat n). A/B via VLLM_ROCM_GFX1030_WVSPLITK_SINGLE_MAX."""
++    try:
++        return max(5, int(envs.VLLM_ROCM_GFX1030_WVSPLITK_SINGLE_MAX or 23))
++    except (ValueError, TypeError):
++        return 23
++
++
++def _wvsplitk_chunk_size() -> int:
++    """Max rows per single-launch piece when n > SINGLE_MAX (opt-1c). Default 12
++    (the largest cliff-free chunk); 24->[12,12], 25->[12,13]. A/B via
++    VLLM_ROCM_GFX1030_WVSPLITK_CHUNK."""
++    try:
++        return max(2, int(envs.VLLM_ROCM_GFX1030_WVSPLITK_CHUNK or 12))
++    except (ValueError, TypeError):
++        return 12
++
++
++def _wvsplitk_n_max() -> int:
++    """Upper n bound for the gfx1030 wvSplitK gate (opt-1a, 2026-10-09).
++    Base = 5 (validated 0.6.3). Extended = VLLM_ROCM_GFX1030_WVSPLITK_EXT_MAX
++    (default 25, covers MTP verify n = C x (1+K), C<=5, K<=4); n>5 is served by
++    <=5-row chunking in rocm_unquantized_gemm_impl. EXT=0 restores 2..5 (A/B)."""
++    if envs.VLLM_ROCM_GFX1030_WVSPLITK_EXT == "0":
++        return 5
++    try:
++        cap = int(envs.VLLM_ROCM_GFX1030_WVSPLITK_EXT_MAX or 25)
++    except (ValueError, TypeError):
++        cap = 25
++    return max(5, cap)
++
++
+ def rocm_unquantized_gemm_impl(
+     x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
+ ) -> torch.Tensor:
+     from vllm.platforms.rocm import on_gfx1x, on_gfx9, on_gfx950, on_gfx1250
++    from vllm.platforms.rocm import on_gfx1030
+ 
+     n = x.numel() // x.size(-1)
+     m = weight.shape[0]
+@@ -324,6 +361,133 @@
+         x_view = x.reshape(-1, x.size(-1)).contiguous()
+         return ops.wvSplitKrc(x_view, weight, cu_count, bias)
+ 
++    # gfx1030 / RDNA2: split known rocBLAS N-cliff gate/up GEMMs.
++    # Keep decode untouched: this route is prefill-only (n >= 128).
++    # Row slices preserve the original contiguous [N,K] weight layout.
++    if (
++        envs.VLLM_ROCM_USE_SKINNY_GEMM
++        and on_gfx1030()
++        and x.dtype in [torch.float16, torch.bfloat16]
++        and n >= 128
++        and (m, k) in {(8704, 5120), (10240, 5120)}
++        and m % 2 == 0
++        and bias is None
++        and weight.is_contiguous()
++    ):
++        split_m = m // 2
++        out_a = torch.nn.functional.linear(x, weight[:split_m], None)
++        out_b = torch.nn.functional.linear(x, weight[split_m:], None)
++        return torch.cat((out_a, out_b), dim=-1)
++
++    # gfx1030 / RDNA2: use only the correctness-fixed LLMM1 N=1 path.
++    # Do not widen the general use_skinny / wvSplitK route to gfx1030.
++    if (
++        envs.VLLM_ROCM_USE_SKINNY_GEMM
++        and on_gfx1030()
++        and x.dtype in [torch.float16, torch.bfloat16]
++        and k % 8 == 0
++        and weight.is_contiguous()
++        and m % 4 == 0
++        and n == 1
++        and k <= 8192
++        and bias is None
++    ):
++        x_view = x.reshape(-1, x.size(-1)).contiguous()
++        out = ops.LLMM1(weight, x_view, 4)
++        return out.reshape(*x.shape[:-1], weight.shape[0])
++
++    # gfx1030 / RDNA2: small-M (n=2..5) weight-stationary wvSplitK decode
++    # path. Reads the weight ONCE per call (stacked-LLMM1 re-reads it n
++    # times), so it wins at M>=2. Gated on the explicit opt-in env AND a
++    # _rocm_C built with VLLM_ROCM_GFX1030_WVSPLITK=1 (the C++ dispatcher
++    # throws a clean error if that is missing). Falls through to the
++    # stacked-LLMM1 path below when the gate is off.
++    if (
++        envs.VLLM_ROCM_USE_SKINNY_GEMM
++        and envs.VLLM_ROCM_GFX1030_WVSPLITK
++        and on_gfx1030()
++        and x.dtype in [torch.float16, torch.bfloat16]
++        and k % 8 == 0
++        and weight.is_contiguous()
++        and m % 4 == 0
++        and 2 <= n <= _wvsplitk_n_max()
++        and bias is None
++    ):
++        # [ALU_GEMM_DEBUG=1] throttled proof that the gfx1030
++        # weight-stationary wvSplitK decode GEMM is the selected path
++        # (NOT stacked-LLMM1 / rocBLAS). Prints on the first few calls
++        # and every 1000th after, per distinct small-M width.
++        if os.environ.get("ALU_GEMM_DEBUG"):
++            globals().setdefault("_wv_dbg", {"n": 0, "seen": set()})
++            _d = globals()["_wv_dbg"]
++            _d["n"] += 1
++            if _d["n"] <= 3 or _d["n"] % 1000 == 0 or n not in _d["seen"]:
++                _d["seen"].add(n)
++                logger.info(
++                    "[ALU_GEMM] wvSplitK gfx1030 path: M=%d N=%d K=%d "
++                    "call#%d", n, m, k, _d["n"],
++                )
++        x_view = x.reshape(-1, x.size(-1)).contiguous()
++        cu_count = num_compute_units()
++        # opt-1c (0.9.3, 2026-10-09) hybrid dispatch. The C++ wvSplitK has cases
++        # 6..25 (batch-generic, weight-read-once). The 2026-10-09 roofline sweep
++        # shows the single-launch kernel is bandwidth-flat for n up to ~23 but
++        # CLIFFS at n=24/25 (LDS/register variant degrades: in_proj 2.36ms@23 ->
++        # 3.35@24 -> 3.91@25). So: single-launch for n<=SINGLE_MAX(23); for
++        # n>SINGLE_MAX split into <=CHUNK(12)-row single-launch pieces (24->[12,12],
++        # 25->[12,13]), which beats both single [n] (cliff) and 0.9.1's [<=5]
++        # chunking (ceil(n/5) weight re-reads). VLLM_ROCM_GFX1030_WVSPLITK_SINGLE=0
++        # restores 0.9.1 [<=5] chunking for A/B.
++        if n <= 5 or (
++            envs.VLLM_ROCM_GFX1030_WVSPLITK_SINGLE != "0"
++            and n <= _wvsplitk_single_max()
++        ):
++            out = ops.wvSplitK(weight, x_view, cu_count, bias)
++        else:
++            chunk = 5 if envs.VLLM_ROCM_GFX1030_WVSPLITK_SINGLE == "0" else _wvsplitk_chunk_size()
++            chunks = []
++            rem = n
++            while rem > 0:
++                c = min(chunk, rem)
++                chunks.append(c)
++                rem -= c
++            if chunks and chunks[-1] == 1:
++                chunks[-2] -= 1
++                chunks[-1] = 2
++            parts = []
++            s = 0
++            for c in chunks:
++                parts.append(ops.wvSplitK(weight, x_view[s : s + c], cu_count, bias))
++                s += c
++            out = torch.cat(parts, dim=0)
++        return out.reshape(*x.shape[:-1], weight.shape[0])
++
++    # gfx1030 / RDNA2: MTP verify small-M (n=2..4) via STACKED LLMM1
++    # (one validated M=1 call per verify row). LLMM1 is bandwidth-bound
++    # (~1.2 TB/s) and M=1-only (a single multi-row call throws). Stacked
++    # rows still beat the slow rocBLAS small-M path (0.25 TB/s) for
++    # n=2..4 (measured, clock-pinned, full-forward GEMM ms):
++    #   n2 20.2 vs 46.4 | n3 30.2 vs 46.7 | n4 40.3 vs 47.9
++    # n>=5 re-reads weights too many times -> stays on rocBLAS (gated,
++    # NOT widened; a dedicated weight-stationary M=2..7 kernel is the
++    # follow-on, requires a .so rebuild).
++    if (
++        envs.VLLM_ROCM_USE_SKINNY_GEMM
++        and on_gfx1030()
++        and x.dtype in [torch.float16, torch.bfloat16]
++        and k % 8 == 0
++        and weight.is_contiguous()
++        and m % 4 == 0
++        and 2 <= n <= 4
++        and k <= 8192
++        and bias is None
++    ):
++        x_view = x.reshape(-1, x.size(-1)).contiguous()
++        out = torch.empty(n, m, device=x.device, dtype=x.dtype)
++        for i in range(n):
++            out[i] = ops.LLMM1(weight, x_view[i : i + 1], 4)
++        return out.reshape(*x.shape[:-1], weight.shape[0])
++
+     # gfx1250's aiter gemm_a16w16 uses the gluon backend, which requires
+     # K % 256 == 0 (it walks K with fixed-size descriptors and won't pad a
+     # partial last tile). Some whitelisted shapes have K=2880 (e.g. gpt-oss-120b
+@@ -361,6 +525,16 @@
+         from aiter.tuned_gemm import tgemm
+ 
+         return tgemm.mm(x, weight, bias)
++    if os.environ.get("ALU_GEMM_DEBUG"):
++        globals().setdefault("_gm_dbg", {"n": 0, "seen": set()})
++        _g = _gm_dbg; _g["n"] += 1
++        _key = (m, n, k)
++        if _key not in _g["seen"] or _g["n"] % 2000 == 0:
++            _g["seen"].add(_key)
++            logger.warning("[ALU_GEMM] gate-MISS -> F.linear fallback: M=%d N=%d K=%d bias=%s wcont=%s xcont=%s k%%8=%d m%%4=%s dtype=%s",
++                            n, m, k, bias is not None, weight.is_contiguous(), x.is_contiguous(), k % 8, m % 4, x.dtype)
++# [ALU_GEMM_GATE_MISS_DEBUG] end
++
+ 
+     return torch.nn.functional.linear(x, weight, bias)
+ 

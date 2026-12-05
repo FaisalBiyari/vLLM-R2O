@@ -1,0 +1,69 @@
+--- a/vllm/model_executor/models/config.py
++++ b/vllm/model_executor/models/config.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import importlib
+ from typing import TYPE_CHECKING
+ 
+ from vllm.logger import init_logger
+@@ -206,6 +207,35 @@
+         text_config.rswa_window = rswa_window
+ 
+ 
++def _alu_attn_d512_ready() -> bool:
++    """D512_ENABLEMENT_MARKER True iff an installed ALU Attention build advertises
++    head_dim 512 AND this is a gfx1030 device (where ALU_ATTN is the platform's
++    top-priority MHA backend). Pure host-side capability check; any failure
++    (no ALU wheel, non-ROCm, non-gfx1030) returns False and the existing
++    FA4-or-TRITON logic runs exactly as before.
++    """
++    try:
++        import alu_attn as _alu
++        from alu_attn.concurrency import SUPPORTED_HEAD_DIMS
++        _dims_ok = 512 in SUPPORTED_HEAD_DIMS
++        _alu_ver = importlib.metadata.version("alu_attn")
++        _alu_path = getattr(_alu, "__file__", "?")
++    except Exception as _e:
++        logger.info("D512 helper: alu_attn import failed: %r", _e)
++        return False
++    if not _dims_ok:
++        logger.info("D512 helper: 512 not in SUPPORTED_HEAD_DIMS (version %s, %s)", _alu_ver, _alu_path)
++        return False
++    try:
++        from vllm.platforms.rocm import on_gfx1030
++        _gfx = bool(on_gfx1030())
++    except Exception as _e:
++        logger.info("D512 helper: on_gfx1030 failed: %r", _e)
++        return False
++    logger.info("D512 helper: alu_attn %s at %s, gfx1030=%s -> ready=%s", _alu_ver, _alu_path, _gfx, _dims_ok and _gfx)
++    return _dims_ok and _gfx
++
++
+ class Gemma4Config(VerifyAndUpdateConfig):
+     @staticmethod
+     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+@@ -261,6 +291,23 @@
+                         "for all layers to avoid mixed FA3/FA4 penalty.",
+                         head_dims,
+                     )
++        elif (
++            vllm_config.attention_config.backend is None
++            and max_head_dim <= 512
++            and _alu_attn_d512_ready()
++        ):
++            # D512_ENABLEMENT_MARKER: ALU Attention supports head_dim 512, so on
++            # gfx1030 leave backend unset and let the platform priority path
++            # validate ALU_ATTN against the real per-layer head dims (sliding
++            # D256 + full D512). The selector logs "Overriding with ALU_ATTN"
++            # when it takes this path; on stacks without ALU-D512 this branch
++            # never fires and the TRITON fallback below is unchanged.
++            logger.info(
++                "Gemma4 model has heterogeneous head dimensions %s. ALU_ATTN "
++                "supports head dims <= 512 on this gfx1030 stack; leaving the "
++                "backend unset so ALU_ATTN can be selected for all layers.",
++                head_dims,
++            )
+         elif vllm_config.attention_config.backend is None:
+             vllm_config.attention_config.backend = AttentionBackendEnum.TRITON_ATTN
+             logger.info(

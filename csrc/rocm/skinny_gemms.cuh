@@ -41,6 +41,16 @@
   #define __HIP__GFX1X__
 #endif
 
+// gfx1030 (RDNA2, wave32): include the RDNA wave32 skinny-GEMM kernels and
+// dispatch ONLY when the operator explicitly opted in at build time via
+// VLLM_ROCM_GFX1030_WVSPLITK=1 (see CMakeLists.txt, _rocm_C_skinny).
+// Default OFF keeps the validated M=1 LLMM1 path and the safe dispatcher
+// guard in wvSplitK().
+#if defined(__gfx1030__) && defined(VLLM_ROCM_GFX1030_WVSPLITK)
+  #define __HIP__GFX1030_WV__
+  #define __HIP__GFX1X__
+#endif
+
 #if defined(__HIPCC__) && (defined(__gfx942__) || defined(__gfx950__))
   #define __HIP__MI3XX__
 #endif
@@ -82,7 +92,17 @@ inline bool on_gfx1x() {
   static const bool result = [] {
     const auto* dprops = at::cuda::getCurrentDeviceProperties();
     const std::string device_arch = dprops->gcnArchName;
-    return device_arch.find("gfx11") != std::string::npos ||
+    // Gate on the raw -D flag (host+device visible), NOT on __gfx1030__ /
+    // __HIP__GFX1030_WV__ (device-pass only). on_gfx1x() runs in the HOST
+    // preprocessed TU, where __gfx1030__ is undefined.
+    bool is_gfx1030 =
+#if defined(VLLM_ROCM_GFX1030_WVSPLITK)
+        device_arch.find("gfx1030") != std::string::npos;
+#else
+        false;
+#endif
+    return is_gfx1030 ||
+           device_arch.find("gfx11") != std::string::npos ||
            device_arch.find("gfx12") != std::string::npos;
   }();
   return result;
@@ -278,6 +298,13 @@ __global__ void LLGemm1_kernel(const scalar_t* in_a, const scalar_t* in_b,
 
   if (qwarpid < NUM_A_ROWS_PER_BLOCK) {
     acc[qwarpid] = qthreadid < num_warps ? red_smem[qwarpid][qthreadid] : 0.f;
+
+    // wave32 can produce up to 32 partial waves for LLMM1's K <= 8192
+    // range. The original 16-lane second-stage reduction consumed only
+    // partials 0..15. Fold partials 16..31 into those same 16 lanes first.
+    if (WARP_SIZE == 32 && qthreadid + 16 < num_warps) {
+      acc[qwarpid] += red_smem[qwarpid][qthreadid + 16];
+    }
 #pragma unroll
     for (int mask = 16 / 2; mask >= 1; mask /= 2) {
       acc[qwarpid] += __shfl_xor(acc[qwarpid], mask);
@@ -305,11 +332,22 @@ __global__ void LLGemm1_kernel(const scalar_t* in_a, const scalar_t* in_b,
 #elif defined(__HIP__GFX1X__)
   // gfx1x: v_dot2_f32_f16 and v_dot2_f32_bf16 (VOP3-P, gfx11 and gfx12). The
   // bf16 dot keeps the weights packed instead of widening them to f32.
+  // R2O gfx1030: RDNA2 has NO v_dot2_f32_bf16 -> keep the 0.31-era float2
+  // emulation when compiling for __gfx1030__ (f32 widening, same result).
+  #if defined(__gfx1030__)
+    #define _R2O_DOT2_BF16(V0, V2, V3)                                 \
+      float2 s = __bfloat1622float2(*((__hip_bfloat162*)(&(V2)))) *    \
+                 __bfloat1622float2(*((__hip_bfloat162*)(&(V3))));     \
+      V0 += (s.x + s.y);
+  #else
+    #define _R2O_DOT2_BF16(V0, V2, V3)                                   \
+      asm("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(V0) : "v"(V2), "v"(V3));
+  #endif
   #define DOT2C(V0, V2, V3)                                                \
     if constexpr (std::is_same_v<scalar_t, half>) {                        \
       asm("v_dot2_f32_f16 %0, %1, %2, %0" : "+v"(V0) : "v"(V2), "v"(V3));  \
     } else if constexpr (std::is_same_v<scalar_t, __hip_bfloat16>) {       \
-      asm("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(V0) : "v"(V2), "v"(V3)); \
+      _R2O_DOT2_BF16(V0, V2, V3)                                           \
     }
 #endif
 

@@ -252,6 +252,11 @@ vllm/grpc/vllm_engine_pb2.pyi
 # Ignore generated cpu headers 
 csrc/cpu/cpu_attn_dispatch_generated.h
 
+# R2O: the hipified quickreduce kernel source is a REQUIRED tracked file
+# (the in-image quickreduce build compiles it); the upstream *.hip rule above
+# would otherwise keep it out of a public clone. Negate it.
+!experimental/gfx1030/quickreduce/src/custom_quickreduce.hip
+!experimental/gfx1030/quickreduce/src/quickreduce/quick_reduce_hip.h
 # Written by .buildkite/scripts/rocm/build.sh
 /.rocm-src/
 /.rocm-version/

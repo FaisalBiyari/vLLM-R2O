@@ -66,6 +66,29 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def _rdna2_set_graph_capturing(on: bool) -> None:
+    """gfx1030 RDNA2 W4A16: mark graph capture start/end for the persistent
+    GEMM output buffers (never returned to the caching allocator)."""
+    try:
+        if hasattr(torch.ops, "_rocm_C") and hasattr(
+            torch.ops._rocm_C, "rdna2_set_graph_capturing"
+        ):
+            torch.ops._rocm_C.rdna2_set_graph_capturing(on)
+    except Exception:
+        pass
+
+
+def _rdna2_capture_freeze_persist() -> None:
+    try:
+        if hasattr(torch.ops, "_rocm_C") and hasattr(
+            torch.ops._rocm_C, "rdna2_freeze_capture_persist"
+        ):
+            torch.ops._rocm_C.rdna2_freeze_capture_persist()
+    except Exception:
+        pass
+
+
+
 class AttentionState(NamedTuple):
     attn_metadata: dict[str, Any] | None
     slot_mappings: dict[str, torch.Tensor]
@@ -471,13 +494,20 @@ class CudaGraphManager:
             stream: Capture on this stream instead of a new one.
 
         """
+        # gfx1030 RDNA2 W4A16: the decode/prefill GEMM kernels write into
+        # persistent buffers; the hooks give capture a dedicated frozen slot
+        # and keep eager 16k from recycling it (fork protocol, 2026-09-12).
+        _rdna2_set_graph_capturing(True)
+        import os as _os
+        _os.write(2, b"[RDNA2HOOK] CudaGraphManager.capture FIRED\n")
         with graph_capture(self.device, stream) as context, ExitStack() as stack:
             self.capture_stream = context.stream
             if self.ubatch_runner is not None:
                 # Join parked threads on failure to avoid blocking later captures.
                 stack.callback(self.ubatch_runner.abort_pending_run)
-            # Capture in order: PIECEWISE first, then FULL. FULL graphs no wider
-            # than the widest PIECEWISE graph fit in its already allocated
+            # Freeze the RDNA2 capture slot when capture finishes (also on
+            # exception - ExitStack runs callbacks in reverse registration).
+            stack.callback(_rdna2_capture_freeze_persist)
             # buffers in the graph pool.
             for mode in [CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL]:
                 if mode not in self._capture_descs:

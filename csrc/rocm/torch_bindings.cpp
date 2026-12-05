@@ -1,6 +1,25 @@
 #include "core/registration.h"
 #include "rocm/ops.h"
 
+#include <atomic>
+
+// gfx1030 RDNA2 persistent-buffer protocol state (single definition; the
+// inline consumers live in csrc/rocm/rdna2_graph_keepalive.cuh).
+std::atomic<int> g_rdna2_graph_capturing{0};
+std::atomic<int> g_rdna2_capture_frozen{0};
+
+void rdna2_set_graph_capturing(bool on) {
+  if (on) {
+    g_rdna2_capture_frozen.store(0, std::memory_order_release);
+  }
+  g_rdna2_graph_capturing.store(on ? 1 : 0, std::memory_order_release);
+}
+
+void rdna2_freeze_capture_persist() {
+  g_rdna2_capture_frozen.store(1, std::memory_order_release);
+  g_rdna2_graph_capturing.store(0, std::memory_order_release);
+}
+
 // Note on op signatures:
 // The X_meta signatures are for the meta functions corresponding to op X.
 // They must be kept in sync with the signature for X. Generally, only
@@ -53,6 +72,43 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "          Tensor scale_b, int CuCount) -> ()");
   rocm_ops.impl("wvSplitKQ", torch::kCUDA, &wvSplitKQ);
 #endif  // VLLM_SKIP_SKINNY_GEMMS
+
+#ifdef VLLM_ROCM_GFX1030
+  // gfx1030 RDNA2 persistent-buffer cudagraph protocol hooks.
+  rocm_ops.def(
+      "rdna2_set_graph_capturing(bool on) -> ()",
+      &rdna2_set_graph_capturing);
+  rocm_ops.def(
+      "rdna2_freeze_capture_persist() -> ()",
+      &rdna2_freeze_capture_persist);
+
+  // W4A16 GPTQ kernel for AMD RDNA2 (gfx1030).
+  rocm_ops.def(
+      "gptq_gemm_rdna2(Tensor a, Tensor b_q_weight, Tensor b_qzeros, "
+      "Tensor b_scales, Tensor b_g_idx, bool use_v2_format) -> Tensor");
+  rocm_ops.impl("gptq_gemm_rdna2", torch::kCUDA, &gptq_gemm_rdna2);
+
+  // Fused Gemma-flavour RMSNorm (x * (1+w) * rstd), AOT HIP, cudagraph-safe.
+  rocm_ops.def(
+      "gemma_rms_norm(Tensor(a!) out, Tensor input, Tensor weight, "
+      "float epsilon) -> ()");
+  rocm_ops.impl("gemma_rms_norm", torch::kCUDA, &gemma_rms_norm);
+
+  // Fused residual-add + Gemma RMSNorm, in-place (matches vLLM's
+  // fused_add_rms_norm contract: input <- normalized, residual <- input+residual).
+  rocm_ops.def(
+      "fused_add_gemma_rms_norm(Tensor(a!) input, Tensor(a!) residual, "
+      "Tensor weight, float epsilon) -> ()");
+  rocm_ops.impl("fused_add_gemma_rms_norm", torch::kCUDA,
+                &fused_add_gemma_rms_norm);
+
+  rocm_ops.def(
+      "gptq_gemm_rdna2_prefill(Tensor a, Tensor b_q_weight, "
+      "Tensor b_qzeros, Tensor b_scales, Tensor b_g_idx, "
+      "bool use_v2_format) -> Tensor");
+  rocm_ops.impl("gptq_gemm_rdna2_prefill", torch::kCUDA,
+                &gptq_gemm_rdna2_prefill);
+#endif  // VLLM_ROCM_GFX1030
 
 #ifdef VLLM_ROCM_GFX1100
   // MXFP4 weights x int8 activations GEMV for RDNA3/RDNA3.5 (gfx11) decode,

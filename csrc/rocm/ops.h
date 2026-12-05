@@ -24,6 +24,30 @@ void wvSplitKQ(const at::Tensor& in_a, const at::Tensor& in_b,
                const at::Tensor& scale_a, const at::Tensor& scale_b,
                const int64_t CuCount);
 
+
+// Fused Gemma-flavour RMSNorm (x * (1+w) * rstd) for RDNA (gfx1030/gfx1100).
+// Definitions in csrc/rocm/layernorm_gemma.cu. Replaces the inductor-only
+// ir.ops.rms_norm path (unfused 5-kernel chain under compilation mode 0).
+void gemma_rms_norm(torch::Tensor& out, const torch::Tensor& input,
+                    const torch::Tensor& weight, double epsilon);
+void fused_add_gemma_rms_norm(torch::Tensor& input, torch::Tensor& residual,
+                              const torch::Tensor& weight, double epsilon);
+
+// RDNA2 (gfx1030) persistent-buffer cudagraph protocol hooks. Definitions in
+// csrc/rocm/torch_bindings.cpp; consumed by csrc/rocm/rdna2_graph_keepalive.cuh.
+void rdna2_set_graph_capturing(bool on);
+void rdna2_freeze_capture_persist();
+
+// W4A16 GPTQ kernels for AMD RDNA2 (gfx1030). Definitions in
+// csrc/rocm/q_gemm_rdna2.cu / q_gemm_rdna2_prefill.cu.
+torch::Tensor gptq_gemm_rdna2(torch::Tensor a, torch::Tensor b_q_weight,
+                              torch::Tensor b_qzeros, torch::Tensor b_scales,
+                              torch::Tensor b_g_idx, bool use_v2_format);
+torch::Tensor gptq_gemm_rdna2_prefill(torch::Tensor a, torch::Tensor b_q_weight,
+                                      torch::Tensor b_qzeros,
+                                      torch::Tensor b_scales,
+                                      torch::Tensor b_g_idx,
+                                      bool use_v2_format);
 torch::Tensor mxfp4_w4a8_gemv_rdna3(const at::Tensor& a, const at::Tensor& b_q,
                                     const at::Tensor& b_scale);
 

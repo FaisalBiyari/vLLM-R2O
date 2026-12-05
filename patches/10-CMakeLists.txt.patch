@@ -1,0 +1,43 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1506,10 +1506,29 @@
+     target_compile_options(_rocm_C_skinny PRIVATE
+       $<$<COMPILE_LANGUAGE:${VLLM_GPU_LANG}>:${VLLM_ROCM_EXT_FLAGS}>)
+     target_compile_definitions(_rocm_C_skinny PRIVATE "-DTORCH_EXTENSION_NAME=_rocm_C")
++    # gfx1030 (RDNA2) wvSplitK opt-in: when the build is invoked with
++    # VLLM_ROCM_GFX1030_WVSPLITK=1, compile the wave32 RDNA2 skinny-GEMM
++    # kernels and enable the gfx1030 dispatch. Default OFF = safe no-op.
++    if(DEFINED ENV{VLLM_ROCM_GFX1030_WVSPLITK}
++       AND "$ENV{VLLM_ROCM_GFX1030_WVSPLITK}" STREQUAL "1")
++      message(STATUS "Enabling gfx1030 (RDNA2) wave32 wvSplitK skinny-GEMM path")
++      target_compile_definitions(_rocm_C_skinny PRIVATE "-DVLLM_ROCM_GFX1030_WVSPLITK=1")
++    endif()
+     target_link_libraries(_rocm_C_skinny PRIVATE torch)
+   else()
+     message(STATUS "Only gfx1250, skipping skinny_gemms")
+     list(APPEND VLLM_ROCM_EXT_FLAGS "-DVLLM_SKIP_SKINNY_GEMMS")
++  endif()
++
++  set(VLLM_ROCM_HAS_GFX1030 OFF)
++  if(VLLM_GPU_ARCHES MATCHES "gfx1030")
++    set(VLLM_ROCM_HAS_GFX1030 ON)
++    # W4A16 GPTQ kernels for RDNA2 (gfx1030). Headers in csrc/rocm/ are
++    # pulled in via #include from these two translation units.
++    list(APPEND VLLM_ROCM_EXT_SRC
++      "csrc/rocm/q_gemm_rdna2.cu"
++      "csrc/rocm/q_gemm_rdna2_prefill.cu"
++      "csrc/rocm/layernorm_gemma.cu")
+   endif()
+ 
+   set(VLLM_ROCM_HAS_GFX1100 OFF)
+@@ -1540,6 +1559,10 @@
+   if(VLLM_ROCM_HAS_GFX1100)
+     target_compile_definitions(_rocm_C PRIVATE VLLM_ROCM_GFX1100)
+   endif()
++
++  if(VLLM_ROCM_HAS_GFX1030)
++    target_compile_definitions(_rocm_C PRIVATE VLLM_ROCM_GFX1030)
++  endif()
+ endif()
+ 
+ # Must run after the last HIP `define_extension_target` so every extension

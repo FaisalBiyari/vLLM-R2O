@@ -1,0 +1,63 @@
+--- a/vllm/v1/executor/multiproc_executor.py
++++ b/vllm/v1/executor/multiproc_executor.py
+@@ -672,6 +672,50 @@
+ 
+         # Load model
+         self.worker.init_device()
++
++        # gfx1030 local optimization:
++        #
++        # PyTorch ROCm TunableOp does not reliably auto-load the configured
++        # result database in this environment.  When explicitly requested,
++        # load the current worker GPU's result file after init_device() has
++        # selected/initialized the worker device and before model execution.
++        #
++        # Reuse PYTORCH_TUNABLEOP_FILENAME so no second filename source of
++        # truth is required.  A pattern containing %d is resolved against
++        # torch.cuda.current_device().
++        if os.getenv("PYTORCH_TUNABLEOP_EXPLICIT_LOAD", "0") == "1":
++            filename_pattern = os.getenv("PYTORCH_TUNABLEOP_FILENAME")
++
++            if not filename_pattern:
++                raise RuntimeError(
++                    "PYTORCH_TUNABLEOP_EXPLICIT_LOAD=1 requires "
++                    "PYTORCH_TUNABLEOP_FILENAME"
++                )
++
++            device_id = torch.cuda.current_device()
++
++            if "%d" in filename_pattern:
++                filename = filename_pattern % device_id
++            else:
++                filename = filename_pattern
++
++            import torch.cuda.tunable as tunable
++
++            if not tunable.read_file(filename):
++                raise RuntimeError(
++                    "Failed to explicitly load PyTorch TunableOp results "
++                    f"for device {device_id} from {filename}"
++                )
++
++            result_count = len(tunable.get_results())
++
++            logger.info(
++                "Explicitly loaded PyTorch TunableOp results: "
++                "device=%d file=%s results=%d",
++                device_id,
++                filename,
++                result_count,
++            )
+         # Update process title now that parallel groups are initialized
+         self.setup_proc_title_and_log_prefix(
+             enable_ep=vllm_config.parallel_config.enable_expert_parallel
+@@ -736,6 +780,9 @@
+             "inherited_fds": inherited_fds if inherited_fds is not None else [],
+         }
+         # Run EngineCore busy loop in background process.
++        # [ALU-0.10.3-rocp-pass] 0.10.3 profiling: force ROCP attach var into child env
++        if os.environ.get("VLLM_ROCP_ATTACH") == "1":
++            os.environ["ROCP_TOOL_ATTACH"] = "1"
+         proc = context.Process(
+             target=WorkerProc.worker_main,
+             kwargs=process_kwargs,

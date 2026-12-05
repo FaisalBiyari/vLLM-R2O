@@ -86,6 +86,20 @@ from vllm.third_party.flash_linear_attention.ops.chunk import l2norm_fwd
 from vllm.third_party.flash_linear_attention.ops.fused_gdn_decode_post_conv_mtp import (
     fused_gdn_decode_post_conv_mtp_triton,
 )
+# R2O 0.11.1: ALU Attention GDN decode backend (gfx1030 fused delta-rule kernel).
+# Drop-in for the Triton packed recurrent decode; enabled via VLLM_ROCM_GFX1030_GDN_ALU=1.
+_ALU_GDN = None
+_ALU_GDN_V4 = None
+try:
+    import alu_attn as _alu_attn_pkg
+    _ALU_GDN = _alu_attn_pkg._C.gdn_dec
+    _ALU_GDN_V4 = getattr(_alu_attn_pkg._C, "gdn_dec_v4", None)
+except Exception as _e:
+    _ALU_GDN = None
+    _ALU_GDN_V4 = None
+    print(f"[R2O-GDN-ALU] gdn_dec import FAILED: {type(_e).__name__}: {_e}", flush=True)
+_ALU_GDN_CALL_N = 0
+
 from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE
 from vllm.utils.math_utils import cdiv
 from vllm.utils.multi_stream_utils import execute_in_parallel
@@ -121,6 +135,7 @@ if GDN_AITER_TRITON_AVAILABLE:
     )
 
 logger = init_logger(__name__)
+logger.info_once("R2O-GDN-ALU: import-time gdn_dec(v2)=%s gdn_dec_v4=%s", _ALU_GDN is not None, _ALU_GDN_V4 is not None)
 
 MAX_FUSED_GDN_MTP_TOKENS = 9  # kMaxMtpTokens in fused_gdn_decode_kernel.cu
 # Below this conservative threshold, overlap in_proj_ba with in_proj_qkvz on the aux
@@ -2294,6 +2309,26 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             validate_data=False,
         )
         out_buf = core_attn_out[:num_actual_tokens].unsqueeze(1)
+        _gdn_alu_idx = non_spec_state_indices_tensor[:num_actual_tokens]  # type: ignore[index]
+        _gdn_alu_mode = os.environ.get("VLLM_ROCM_GFX1030_GDN_ALU", "0")
+        if _gdn_alu_mode in ("1", "2"):
+            _gdn_alu_fn = _ALU_GDN if _gdn_alu_mode == "1" else _ALU_GDN_V4
+            if _gdn_alu_fn is not None:
+                global _ALU_GDN_CALL_N
+                _ALU_GDN_CALL_N += 1
+                if _ALU_GDN_CALL_N == 1:
+                    logger.info(
+                        "R2O-GDN-ALU: %s kernel ACTIVE (first decode call; "
+                        "pid=%d, layer=%s)", "gdn_dec(v2)" if _gdn_alu_mode == "1" else "gdn_dec_v4",
+                        os.getpid(), self.prefix
+                    )
+                if _ALU_GDN_CALL_N % 2048 == 0:
+                    logger.info("R2O-GDN-ALU: gdn_dec call count = %d", _ALU_GDN_CALL_N)
+                _gdn_alu_fn(
+                    mixed_qkv_non_spec, a, b, self.A_log, self.dt_bias,
+                    ssm_state, _gdn_alu_idx, out_buf, self.head_k_dim ** -0.5,
+                )
+                return
         fused_recurrent_gated_delta_rule_packed_decode(
             mixed_qkv=mixed_qkv_non_spec,
             a=a,
@@ -2303,7 +2338,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             scale=self.head_k_dim**-0.5,
             initial_state=ssm_state,
             out=out_buf,
-            ssm_state_indices=non_spec_state_indices_tensor[:num_actual_tokens],  # type: ignore[index]
+            ssm_state_indices=_gdn_alu_idx,  # type: ignore[index]
             use_qk_l2norm_in_kernel=True,
         )
         return
