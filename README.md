@@ -6,6 +6,19 @@ parts; this fork fixes the workstation/pro RDNA2 path.
 
 **Author:** Faisal Biyari (vLLM fork + ALU Attention)
 
+## Quick start (one command)
+
+```bash
+git clone https://github.com/FaisalBiyari/vLLM-R2O.git && cd vLLM-R2O
+./install-r2o.sh                      # builds a self-contained ./r2o-venv (Python 3.12 + ROCm SDK via pip — no system packages needed)
+bash verify-r2o.sh                    # proves the R2O kernels are in the build (activate the venv first: source r2o-venv/bin/activate)
+MODEL=/path/to/your-model bash serve.sh     # env-overridable: MODEL PORT TP GMU MTP NOYARN LOG
+```
+
+⚠️ **Hardware reality:** every R2O kernel targets **gfx1030 / Navi 21** (RX 6800/6800 XT/6900 XT/6900 XTX, Radeon Pro V620/W6800X/W6900X). The build works on any Linux x86_64 PC; the *optimizations* engage only on gfx1030 — elsewhere you run stock vLLM. Full matrix + every optimization: **`docs/OPTIMIZATIONS.md`**.
+
+The full optimization set (all 8 switches from 0.11.1 production) is active by default via `serve.sh`. `alu_attn` (attention/GDN kernels + platform plugin) is a **required companion wheel** — see step 12 of the installer.
+
 ## Versions (read this first)
 
 | Component | Version | What it is |
@@ -56,14 +69,16 @@ Build-time: `VLLM_ROCM_GFX1030_WVSPLITK=1` at compile enables the C++ path too.
 
 ## Requirements
 
-- Linux, Python 3.12, **ROCm PyTorch** for **gfx1030** (ROCm 10.1 stack:
-  torch 2.14.0+rocm10.1.0, triton 3.8.0+git669b31ac.rocm10.1.0,
-  `rocm[libraries,devel,device-gfx1030]==10.1.0`, from the `rocm/whl-next` index).
-- 4× RDNA2 GPU for the reference config (W6800X / V620 / W6900X).
-- **`alu_attn` 0.13.1** installed (pip install) — the attention kernels live
-  there, not in this tree.
+- Linux x86_64, **Python 3.12** — the installer provisions it via `uv --managed-python`; no system Python changes needed.
+- ROCm stack comes from the AMD wheel indexes (pip), not system `/opt/rocm`:
+  `rocm[libraries,devel,device-gfx1030]==10.1.0`,
+  `torch==2.13.0+rocm10.1.0` (+ torchvision `0.28.0+rocm10.1.0`, torchaudio `2.11.0+rocm10.1.0`),
+  AMD fork `triton==3.8.0+git669b31ac.rocm10.0.0` (prebuilt wheel picked automatically).
+- ~15 GB disk for the venv + build, 1–2 CPU-hours for the HIP compile.
+- 4× gfx1030 GPU for the reference config (W6800X / V620 / W6900X).
+- **`alu_attn` 0.13.1** wheel (pip install; from the ALU repository releases) — the attention kernels live there, not in this tree.
 
-## Build (venv, from source)
+## Build (manual path — what `install-r2o.sh` automates)
 
 ⚠️ Always `source <venv>/bin/activate` before building or running — a bare
 venv-python without activation mixes system/host ROCm with the venv SDK and
@@ -71,8 +86,8 @@ aborts (MLIR double-register).
 
 ```bash
 cd <this-tree>
-# 1) rust components (before the pip install)
-bash tools/build_rust.sh
+# (no Rust step — the ROCm source build ships the Python frontend; the
+#  reference wheel contains no Rust artifacts)
 
 # 2) build install -- build env is MANDATORY:
 #    WVSPLITK=1  -> compiles the R2O skinny-GEMM decode kernels (default OFF = plain vLLM)
@@ -129,6 +144,9 @@ vllm/v1/attention/backends/alu_attn.py   # the ALU_ATTN backend
 vllm/model_executor/kernels/linear/mixed_precision/rdna2_w4a16.py  # W4A16 dispatch
 vllm/third_party/triton_kernels/         # vendored Triton kernels
 serve.sh                 # canonical 0.12.0 serve script (fp16, xgmi, MTP knob)
+install-r2o.sh           # one-command installer (venv + SDK + torch + fork-triton + build + gates)
+verify-r2o.sh            # post-install proof (nm kernel gates + switches + GPU visibility)
+docs/OPTIMIZATIONS.md    # complete optimization catalog + hardware matrix + engagement proofs
 experimental/gfx1030/    # quick-reduce (src + build.sh) + provenance
 docker-r2o/              # ⚠ 0.11.0-generation image recipe (NOT re-validated on 0.34)
 patches/                 # every R2O change as a .patch + apply/kit scripts
@@ -137,8 +155,10 @@ scripts/                 # per-host lab launch helpers (historical)
 
 ## Validate
 
+- `bash verify-r2o.sh` after install (static gates: symbols, modules, switches).
 - Server comes up and ALU engagement is confirmed by **kernel names** in a
-  trace/metrics (e.g. `gdn_dec_v4` / `m1_ksplit` present), not just boot lines.
+  trace/metrics (e.g. `gdn_dec_v4` / `m1_ksplit` present) or the ALU capability
+  report lines (`ON`), not just boot lines.
 - A temp=0 text smoke (deterministic known answer) before trusting any t/s number.
 - A 240K-context decode runs (the RDNA2 long-context target).
 - Tool-calling + reasoning work (`qwen3_coder` / `qwen3` parsers).

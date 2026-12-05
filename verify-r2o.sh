@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# verify-r2o.sh — prove an R2O install is complete and optimizations are armed.
+# Run INSIDE the activated venv (or pass VENV=...):
+#   source /path/to/r2o-venv/bin/activate && bash verify-r2o.sh
+set -uo pipefail
+PY="${PYTHON:-$(command -v python)}"
+pass=0; fail=0
+ok()  { echo "  PASS  $1"; pass=$((pass+1)); }
+bad() { echo "  FAIL  $1"; fail=$((fail+1)); }
+
+echo "== 1. stack versions =="
+"$PY" - <<'PY' || exit 1
+import vllm, torch, triton
+print("  vllm  ", vllm.__version__)
+print("  torch ", torch.__version__)
+print("  triton", triton.__version__)
+PY
+
+echo "== 2. R2O kernels in vllm._rocm_C =="
+NAMES=$("$PY" -c "import vllm._rocm_C as c; print(c.__file__)")
+NM=$(nm -D "$NAMES" 2>/dev/null)
+for sym in wvSplitK gptq_gemm_rdna2 rdna2_set_graph_capturing gemma_rms_norm; do
+  n=$(grep -c "$sym" <<<"$NM")
+  [ "$n" -gt 0 ] && ok "$sym present ($n)" || bad "$sym MISSING"
+done
+
+echo "== 3. in-tree R2O python modules =="
+"$PY" -c "import vllm.v1.attention.backends.alu_attn" 2>/dev/null && ok "alu_attn backend module" || bad "alu_attn backend module"
+"$PY" -c "import vllm.model_executor.kernels.linear.mixed_precision.rdna2_w4a16" 2>/dev/null && ok "rdna2_w416 W4A16 dispatch" || bad "rdna2_w4a16 dispatch"
+"$PY" -c "import vllm.triton_utils.force_first_config" 2>/dev/null && ok "force-first Triton config" || bad "force-first config"
+
+echo "== 4. alu_attn package (full optimizations dependency) =="
+if "$PY" -c "import alu_attn" 2>/dev/null; then
+  ok "alu_attn $("$PY" -c 'import alu_attn;print(alu_attn.__version__)')"
+else
+  bad "alu_attn NOT installed — attention/GDN/QR run in degraded or stock mode (see README)"
+fi
+
+echo "== 5. gfx1030 environment switches =="
+for v in VLLM_ROCM_GFX1030_WVSPLITK VLLM_ROCM_GFX1030_WIDE_UA VLLM_ROCM_GFX1030_SPLITKV \
+         VLLM_ROCM_GFX1030_CUSTOM_AR VLLM_ROCM_GFX1030_QUICK_REDUCE VLLM_ROCM_USE_SKINNY_GEMM \
+         VLLM_TRITON_FORCE_FIRST_CONFIG VLLM_ROCM_GFX1030_GDN_STATIC_WINNERS; do
+  "$PY" -c "import vllm.envs as e; getattr(e, '$v')" 2>/dev/null && ok "$v" || bad "$v unknown to vllm.envs"
+done
+
+echo "== 6. GPU visibility =="
+GC=$("$PY" -c "import torch;print(torch.cuda.device_count())" 2>/dev/null || echo 0)
+if [ "${GC:-0}" -gt 0 ]; then
+  ok "$GC GPU(s) visible; archs: $("$PY" -c "import torch;print({torch.cuda.get_device_properties(i).gcnArchName for i in range(torch.cuda.device_count())})" 2>/dev/null)"
+else
+  bad "no GPUs visible (build-only environment? serving requires gfx1030)"
+fi
+
+echo
+echo "RESULT: $pass pass / $fail fail"
+echo "Runtime proof of engagement (after 'bash serve.sh'): watch the server log for the"
+echo "ALU capability report — BACKEND/QUICK_REDUCE/CUSTOM_AR/TRITON_PIN/NORM/GDN_* lines"
+echo "must read ON, and a temp=0 request must return a deterministic correct answer."
+[ "$fail" -eq 0 ]

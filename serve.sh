@@ -15,8 +15,10 @@ set -uo pipefail
 log() { echo "[$(date -u +%H:%M:%S)] $*"; }
 die() { log "FATAL: $*"; exit 1; }
 
-VENV="${VENV:-/sync/venvs/vllm-rocm-0.34.0-R2O-0.12.0}"
-[ -x "$VENV/bin/vllm" ] || die "VENV not found/complete: $VENV (install the R2O-0.12.0 wheel first)"
+REPO_DIR="$(cd "$(dirname "$0")" && pwd)"
+VENV="${VENV:-$REPO_DIR/r2o-venv}"                                   # ./install-r2o.sh default location
+[ -x "$VENV/bin/vllm" ] || VENV=/sync/venvs/vllm-rocm-0.34.0-R2O-0.12.0   # lab fallback
+[ -x "$VENV/bin/vllm" ] || die "no R2O venv found (run ./install-r2o.sh first, or set VENV=/path/to/venv)"
 PORT="${PORT:-8000}"
 TP="${TP:-4}"
 GU="${GU:-0,1,2,3}"
@@ -24,7 +26,7 @@ GMU="${GMU:-0.92}"
 MTP="${MTP:-0}"
 NOYARN="${NOYARN:-0}"
 HOST_TAG=$(hostname -s | tr 'A-Z' 'a-z')
-LOG=/sync/serve/logs/$HOST_TAG/r2o0120-$PORT.log
+LOG="${LOG:-$REPO_DIR/logs/$HOST_TAG-r2o0120-$PORT.log}"
 PIDFILE=${LOG%.log}.pid
 mkdir -p "$(dirname "$LOG")"; : > "$LOG"
 
@@ -54,7 +56,7 @@ s = socket.socket(); rc = s.connect_ex(("127.0.0.1", int(sys.argv[1]))); s.close
 sys.exit(0 if rc != 0 else 1)
 PY
 
-MODEL=/sync/models/hf/Qwen3.8/Qwen3.8-27B
+MODEL="${MODEL:?set MODEL=/path/to/your/model — e.g. MODEL=/sync/models/hf/Qwen3.8/Qwen3.8-27B bash serve.sh}"
 
 log "launch: R2O-0.12.0 (vllm 0.34 base) TP=$TP GU=$GU PORT=$PORT MTP=$MTP MAX_LEN=$MAX_LEN"
 nohup setsid env \
@@ -76,8 +78,8 @@ nohup setsid env \
   HIP_FORCE_DEV_KERNARG=1 \
   NCCL_P2P_DISABLE=0 \
   VLLM_SKIP_P2P_CHECK=0 \
-  VLLM_ROCM_GFX1030_CUSTOM_AR=1 \
-  VLLM_ROCM_GFX1030_QUICK_REDUCE=1 \
+  VLLM_ROCM_GFX1030_CUSTOM_AR="${VLLM_ROCM_GFX1030_CUSTOM_AR:-1}" \
+  VLLM_ROCM_GFX1030_QUICK_REDUCE="${VLLM_ROCM_GFX1030_QUICK_REDUCE:-1}" \
   VLLM_ROCM_GFX1030_QUICK_REDUCE_SO=$SITE/alu_attn/quickreduce/qr_gfx1030_vllm034.so \
   VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=FP \
   VLLM_ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16=False \
