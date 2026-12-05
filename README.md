@@ -103,10 +103,13 @@ python -c "import alu_attn; print('alu_attn', alu_attn.__version__)"
 
 ```bash
 export VENV=/path/to/your/venv
-export MODEL=/path/to/Qwen3.8-27B            # or -GPTQ-4bit
 bash serve.sh            # starts the server, prints log + pidfile paths
 # knobs: PORT(8000) TP(4) GU(0,1,2,3) GMU(0.92) MTP(2|0) NOYARN(1=262K plain)
 ```
+On a machine outside the lab: edit the two lab defaults at the top of
+`serve.sh` — MODEL= (model path) and LOG= (log/pidfile base; the lab default
+lives on the `/sync` share). Everything else is env or knobs above.
+
 Then: `curl http://localhost:8000/v1/chat/completions` (OpenAI-compatible).
 Stop: `kill $(cat <pidfile>)` (path printed at start).
 
