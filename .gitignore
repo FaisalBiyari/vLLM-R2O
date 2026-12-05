@@ -262,3 +262,7 @@ csrc/cpu/cpu_attn_dispatch_generated.h
 /.rocm-version/
 /.rocm-wheel/
 /.rocm-kernel-map/
+
+# R2O: the vendored triton_kernels copy IS the shipped source (wheel-identical);
+# negate upstream's exclusion so future adds work normally.
+!vllm/third_party/triton_kernels/*
