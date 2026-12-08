@@ -189,3 +189,157 @@ def test_alu_backend_dense_reference(device, alu_backend, monkeypatch,
     impl.forward(SimpleNamespace(), q, key, value, cache, meta, out)
     assert calls == ["dec" if route == "DEC" else "fwd_varlen"]
     _check(out, ref, dtype)
+
+
+@pytest.mark.parametrize("window,softcap", [(None, 0.0), (17, 3.0)])
+def test_alu_paged_shared_cache_and_padding(device, alu_backend, window, softcap):
+    # KV-shared draft layers have no current K/V tensors. A fresh candidate
+    # without dense K/V must use the already updated paged cache.
+    lengths, q_lengths = [37, 65], [37, 65]
+    hkv, gqa, dim, page = 1, 4, 128, 16
+    dtype = torch.float16
+    scale = dim ** -0.5
+    q, ks, vs, kc, vc, table, cu = _batch(
+        lengths, q_lengths, hkv, gqa, dim, dtype, page
+    )
+    ref = _reference(q, ks, vs, q_lengths, gqa, scale, softcap=softcap, window=window)
+    q = torch.cat((q, torch.zeros(2, hkv*gqa, dim, dtype=dtype))).to(device)
+    cache = torch.cat((kc, vc), dim=-1).to(device).transpose(1, 2)
+    meta = SimpleNamespace(
+        use_cascade=False, causal=True, query_start_loc=cu.to(device),
+        seq_lens=torch.tensor(lengths, dtype=torch.int32, device=device),
+        block_table=table.to(device), num_actual_tokens=sum(q_lengths),
+        max_query_len=max(q_lengths), max_seq_len=max(lengths),
+        alu_all_fresh_prefill=True, alu_single_prefill=False,
+    )
+    impl = alu_backend.AluAttentionImpl(
+        num_heads=hkv*gqa, head_size=dim, scale=scale, num_kv_heads=hkv,
+        alibi_slopes=None, sliding_window=window, kv_cache_dtype="auto",
+        logits_soft_cap=softcap,
+    )
+    out = torch.full_like(q, float("nan"))
+    impl.forward(SimpleNamespace(), q, None, None, cache, meta, out)
+    _check(out[:sum(q_lengths)], ref, dtype)
+    assert torch.count_nonzero(out[sum(q_lengths):]).item() == 0
+
+
+def test_alu_capture_uses_live_paged_metadata(device, alu_backend, monkeypatch):
+    lengths, q_lengths = [37, 65], [1, 1]
+    hkv, gqa, dim, page = 1, 4, 128, 16
+    dtype = torch.float16
+    scale = dim ** -0.5
+    q, ks, vs, kc, vc, table, cu = _batch(
+        lengths, q_lengths, hkv, gqa, dim, dtype, page
+    )
+    cache = torch.cat((kc, vc), dim=-1).to(device).transpose(1, 2)
+    q = q.to(device)
+    meta = SimpleNamespace(
+        use_cascade=False, causal=True, query_start_loc=cu.to(device),
+        seq_lens=torch.tensor(lengths, dtype=torch.int32, device=device),
+        block_table=table.to(device), num_actual_tokens=q.shape[0],
+        max_query_len=1, max_seq_len=max(lengths),
+        alu_all_fresh_prefill=False, alu_single_prefill=False,
+    )
+    impl = alu_backend.AluAttentionImpl(
+        num_heads=hkv*gqa, head_size=dim, scale=scale, num_kv_heads=hkv,
+        alibi_slopes=None, sliding_window=None, kv_cache_dtype="auto",
+    )
+    out = torch.empty_like(q)
+    k = torch.zeros((q.shape[0], hkv, dim), dtype=dtype, device=device)
+    v = torch.zeros_like(k)
+    native = impl._native
+
+    def reject_dense(*args, **kwargs):
+        pytest.fail("a captured or replayed graph must not use the dense route")
+
+    monkeypatch.setattr(native, "fwd_varlen", reject_dense)
+    stream = torch.cuda.Stream(device=device)
+    stream.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(stream):
+        impl.forward(SimpleNamespace(), q, k, v, cache, meta, out)
+    torch.cuda.current_stream(device).wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    # Deliberately stale candidate flag; capture must ignore it.
+    meta.alu_all_fresh_prefill = True
+    with torch.cuda.graph(graph, stream=stream):
+        impl.forward(SimpleNamespace(), q, k, v, cache, meta, out)
+    for new_lengths in (lengths, [17, 33], [31, 64]):
+        meta.seq_lens.copy_(torch.tensor(new_lengths, dtype=torch.int32, device=device))
+        q.mul_(0.75)
+        graph.replay()
+        ref = _reference(
+            q.cpu(), [k[:n] for k,n in zip(ks, new_lengths)],
+            [v[:n] for v,n in zip(vs, new_lengths)], q_lengths, gqa, scale,
+        )
+        _check(out, ref, dtype)
+
+
+@pytest.mark.parametrize("invalid", ["bf16", "metadata_dtype", "metadata_rows",
+                                     "output_dtype", "alias", "page_size"])
+def test_alu_rejects_invalid_inputs_before_native(device, alu_backend, monkeypatch, invalid):
+    dtype = torch.float16
+    impl = alu_backend.AluAttentionImpl(
+        num_heads=4, head_size=128, scale=128**-0.5, num_kv_heads=1,
+        alibi_slopes=None, sliding_window=None, kv_cache_dtype="auto",
+    )
+    q = torch.zeros((1, 4, 128), dtype=dtype, device=device)
+    cache = torch.zeros((1, 1, 16, 256), dtype=dtype, device=device)
+    out = torch.empty_like(q)
+    meta = SimpleNamespace(
+        use_cascade=False, causal=True,
+        query_start_loc=torch.tensor([0, 1], dtype=torch.int32, device=device),
+        seq_lens=torch.tensor([1], dtype=torch.int32, device=device),
+        block_table=torch.tensor([[0]], dtype=torch.int32, device=device),
+        num_actual_tokens=1, max_query_len=1, max_seq_len=1,
+    )
+    if invalid == "bf16":
+        q, cache, out = (t.bfloat16() for t in (q, cache, out))
+    elif invalid == "metadata_dtype":
+        meta.seq_lens = meta.seq_lens.long()
+    elif invalid == "metadata_rows":
+        meta.block_table = meta.block_table.expand(2, -1)
+    elif invalid == "output_dtype":
+        out = out.float()
+    elif invalid == "alias":
+        out = q
+    else:
+        cache = torch.zeros((1, 1, 48, 256), dtype=dtype, device=device)
+
+    def reject_launch(*args, **kwargs):
+        pytest.fail("invalid configuration reached native launch")
+
+    monkeypatch.setattr(impl._native, "dec", reject_launch)
+    monkeypatch.setattr(impl._native, "fwd_varlen", reject_launch)
+    with pytest.raises(RuntimeError, match="configuration is unsupported"):
+        impl.forward(SimpleNamespace(), q, None, None, cache, meta, out)
+
+
+def test_alu_native_failure_never_retries(device, alu_backend, monkeypatch):
+    impl = alu_backend.AluAttentionImpl(
+        num_heads=4, head_size=128, scale=128**-0.5, num_kv_heads=1,
+        alibi_slopes=None, sliding_window=None, kv_cache_dtype="auto",
+    )
+    q = torch.zeros((1, 4, 128), dtype=torch.float16, device=device)
+    cache = torch.zeros((1, 1, 16, 256), dtype=q.dtype, device=device)
+    meta = SimpleNamespace(
+        use_cascade=False, causal=True,
+        query_start_loc=torch.tensor([0, 1], dtype=torch.int32, device=device),
+        seq_lens=torch.tensor([1], dtype=torch.int32, device=device),
+        block_table=torch.tensor([[0]], dtype=torch.int32, device=device),
+        num_actual_tokens=1, max_query_len=1, max_seq_len=1,
+    )
+    calls = []
+
+    def failed_native(*args, **kwargs):
+        calls.append(True)
+        raise RuntimeError("simulated native launch failure")
+
+    def forbidden_fallback(*args, **kwargs):
+        pytest.fail("unsafe retry after a native launch failure")
+
+    monkeypatch.setattr(impl._native, "dec", failed_native)
+    monkeypatch.setattr(impl._native, "fwd_varlen", forbidden_fallback)
+    monkeypatch.setattr(alu_backend.TritonAttentionImpl, "forward", forbidden_fallback)
+    with pytest.raises(RuntimeError, match="simulated native launch failure"):
+        impl.forward(SimpleNamespace(), q, None, None, cache, meta, torch.empty_like(q))
+    assert calls == [True]
