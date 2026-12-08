@@ -44,13 +44,30 @@ The full optimization set (all 8 switches from 0.11.1 production) is active by d
 - **Gemma fused layer-norm** — `csrc/rocm/layernorm_gemma.cu` (Qwen3.8 norm path).
 - **Custom all-reduce / quick-reduce** — fast TP collectives on gfx1030
   (`--enable-custom-all-reduce` on 0.34; QR `.so` ships inside the `alu_attn` wheel).
-- **CUDA-graph keepalive** for GDN/hybrid models (`rdna2_graph_keepalive.cuh`).
+- **Independent native GPTQ outputs** (`rdna2_graph_keepalive.cuh`): the old global keepalive slots are retired; native GPTQ graph serving requires explicit qualification opt-in.
 - **Wide unified attention + split-KV** — attention tuning for RDNA2.
 - **Vendored `triton_kernels`** — shipped in-tree so the build never reaches out to git.
 - **GDN static winners + force-first Triton config** — determinism for
   Mamba/hybrid models (Qwen3.8).
 - **MTP speculative decoding** works alongside all of the above
   (`serve.sh` `MTP=K` knob; `MTP=0` = off).
+
+### Native GPTQ graph qualification (current main)
+
+Native W4A16 uses independent, allocator-owned outputs (native ABI 2). The
+historical persistent-slot workaround was removed because it could alias live
+outputs and retain allocations indefinitely. By default, native GPTQ is
+eligible when graph capture is disabled; if graphs are requested, automatic
+selection tries another compatible linear backend. Explicitly forcing the
+RDNA2 backend with incompatible graph settings fails at selection.
+
+For hardware qualification only, set
+`VLLM_ROCM_GFX1030_GPTQ_GRAPH=1` before starting vLLM to retain native GPTQ
+under graph capture. Use `--enforce-eager` on the vLLM CLI to select native
+GPTQ without graph capture. Other R2O optimizations, including the FP16
+reference serving path, are not disabled by this GPTQ-specific gate. See
+[graph safety and acceptance criteria](docs/R2O_GRAPH_SAFETY.md).
+The earlier release measurements do not qualify the new allocator behavior.
 
 ## The optimization switches
 

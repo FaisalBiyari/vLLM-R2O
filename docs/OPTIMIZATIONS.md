@@ -34,12 +34,14 @@ Verified in-lab: 4× W6800X (XGMI TP4) and 4× V620 (TP4). Reference model: Qwen
 
 - **RDNA2 GPTQ W4A16**: `csrc/rocm/q_gemm_rdna2*.cu`, `qdq_4_rdna2.cuh` + `vllm/model_executor/kernels/linear/mixed_precision/rdna2_w4a16.py` — native 4-bit decode + prefill
 - **Gemma fused layer-norm**: `csrc/rocm/layernorm_gemma.cu`
-- **CUDA-graph keepalive**: `csrc/rocm/rdna2_graph_keepalive.cuh`
+- **Independent native GPTQ output ownership**: `csrc/rocm/rdna2_graph_keepalive.cuh` (ABI 2). The historical keepalive slots are retired. Managed graph serving with native GPTQ is experimental and requires `VLLM_ROCM_GFX1030_GPTQ_GRAPH=1`; otherwise graph-enabled configurations use another eligible backend. See [graph safety](R2O_GRAPH_SAFETY.md).
 - **GDN ops tuning**: `chunk_delta_h.py`, `chunked_prefill_paged_decode.py` (+615-line SPP/DEC path)
 - **ALU_ATTN attention backend**: in-tree module; the alu_attn platform plugin (wheel) claims gfx1030 by priority — **no `--attention-backend` flag needed**
 - **Vendored `triton_kernels`**: `vllm/third_party/triton_kernels/` (build never reaches out to git)
 - **MTP speculative decoding**: `serve.sh MTP=K` (`MTP=0` off) — works with the full set above
 - **quick-reduce sources + provenance**: `experimental/gfx1030/quickreduce/`
+
+The eight switches above describe the original production profile. Native GPTQ graph eligibility is a separate, default-off qualification gate on current main; it does not change the eight existing switches.
 
 ## Getting the `alu_attn` companion wheel
 
@@ -48,7 +50,7 @@ also published in the ALU repository releases.
 
 ## Proof of engagement (do this — don't trust boot lines)
 
-1. **Build gate**: `bash verify-r2o.sh` → nm symbols (`wvSplitK`, `gptq_gemm_rdna2`, `rdna2_set_graph_capturing`, `gemma_rms_norm`)
+1. **Build gate**: `bash verify-r2o.sh` → nm symbols (`wvSplitK`, `gptq_gemm_rdna2`, `rdna2_graph_output_abi`, `gemma_rms_norm`)
 2. **Runtime gate**: server log shows the ALU capability report, all lines `ON [source: wheel]`, QR router active on every rank
 3. **Correctness gate**: temp=0 known-answer probe (e.g. `17*23` → `391`) — throughput numbers on garbage output mean nothing
 4. Lab reference (2026-12-05, 4× W6800X XGMI, fp16, MTP:2): **51.5 t/s @ 1K**, 240K+ context decode OK, tool-calling OK
