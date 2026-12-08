@@ -212,7 +212,25 @@ class GemmaRMSNorm(CustomOp):
         """
         weight = self.weight
         eps = self.variance_epsilon
-        if current_platform.is_fp8_fnuz():
+        # The R2O HIP kernels use wave32 reduction and FP16 weights.
+        # Other architectures, BF16/FP32, and batch-invariant execution must
+        # retain the normal IR path rather than rounding the learned weights.
+        if (
+            not current_platform.is_rocm()
+            or not x.is_cuda
+            or x.dtype != torch.float16
+            or weight.dtype != torch.float16
+            or not weight.is_contiguous()
+            or weight.device != x.device
+            or envs.VLLM_BATCH_INVARIANT
+            or torch.cuda.get_device_properties(x.device).gcnArchName.split(":")[0]
+            != "gfx1030"
+            or (residual is not None and (
+                residual.dtype != x.dtype
+                or residual.device != x.device
+                or residual.shape != x.shape
+            ))
+        ):
             return self.forward_native(x, residual)
         _gemma_op, _fused_op = _resolve_gemma_norm_ops()
         # The fused HIP op is strictly 2D [M, N]; reshape (view, no copy for

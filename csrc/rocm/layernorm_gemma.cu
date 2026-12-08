@@ -19,6 +19,7 @@
 
 #include <cmath>
 #include <limits>
+#include <string>
 #include <torch/all.h>
 #include <ATen/MemoryOverlap.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -97,15 +98,17 @@ __global__ void fused_add_gemma_rms_norm_kernel(__half* __restrict__ input,
     float v = __half2float(x_row[i]);
     float r = __half2float(r_row[i]);
     float s = v + r;
-    r_row[i] = __float2half(s);
     ssq += s * s;
   }
   ssq = block_reduce_sum<BLOCK_DIM>(ssq);
   const float rstd = rsqrtf(ssq / (float)N + epsilon);
   for (int i = tid; i < N; i += BLOCK_DIM) {
-    float v = __half2float(r_row[i]);
-    float w = __half2float(weight[i]) + 1.0f;
-    y_row[i] = __float2half(v * rstd * w);
+    // Preserve the unrounded FP32 sum for normalization. Only the saved
+    // residual is rounded to FP16 (matches ir.ops.fused_add_rms_norm).
+    const float v = __half2float(x_row[i]) + __half2float(r_row[i]);
+    r_row[i] = __float2half_rn(v);
+    const float w = __half2float(weight[i]) + 1.0f;
+    y_row[i] = __float2half_rn(v * rstd * w);
   }
 }
 
@@ -136,6 +139,9 @@ static void launch_fused_add_gemma(__half* in, __half* res, const __half* w,
 
 // Both entry points use a signed int loop counter for the hidden dimension.
 static void validate_norm_shape(const at::Tensor& input, double epsilon) {
+  const std::string arch = at::cuda::getDeviceProperties(input.get_device())->gcnArchName;
+  TORCH_CHECK(arch.substr(0, arch.find(':')) == "gfx1030",
+              "R2O Gemma RMSNorm requires gfx1030 wave32; got ", arch);
   constexpr int64_t limit = std::numeric_limits<int>::max();
   TORCH_CHECK(input.size(0) <= limit && input.size(1) > 0 &&
                   input.size(1) <= limit - 256,
