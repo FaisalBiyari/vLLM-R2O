@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import multiprocessing
+import os
 import random
 import sys
 import types
@@ -15,7 +16,6 @@ import torch.distributed as dist
 import vllm._aiter_ops as aiter_ops
 import vllm.distributed as vllm_distributed
 import vllm.envs as envs
-from vllm import _custom_ops as ops
 from vllm.distributed.communication_op import tensor_model_parallel_all_reduce  # noqa
 from vllm.distributed.device_communicators.quick_all_reduce import (
     KB,
@@ -33,14 +33,12 @@ from ..utils import (
     multi_process_parallel,
     set_random_seed,
 )
-
-
-def on_gfx942() -> bool:
-    if current_platform.is_rocm():
-        from vllm.platforms.rocm import on_gfx942 as rocm_on_gfx942
-
-        return rocm_on_gfx942()
-    return False
+from ._r2o_quickreduce_test_utils import (
+    cuda_tensor,
+)
+from ._r2o_quickreduce_test_utils import (
+    quickreduce_runtime as quickreduce_runtime,
+)
 
 
 def _quickreduce_tolerance(quant_level: QuickReduceRegime) -> dict:
@@ -75,31 +73,14 @@ def envs_cache_disabled():
 
 
 def _make_quick_allreduce_for_test(
+    runtime,
     min_size_mb: int | None = None,
     quantization_min_size: int | None = None,
 ) -> QuickAllReduce:
-    quick_reduce = QuickAllReduce.__new__(QuickAllReduce)
-    quick_reduce._flydsl_int4 = None
-    quick_reduce.disabled = False
-    quick_reduce.qr_max_size = 16 * MB
-    quick_reduce.qr_min_size = min_size_mb * MB if min_size_mb is not None else None
-    quick_reduce.qr_quant_level = QuickReduceRegime.INT4
-    quick_reduce.qr_quantization_min_size = quantization_min_size
-    quick_reduce.use_fp16_kernels = False
-    quick_reduce.world_size = 2
-    return quick_reduce
-
-
-class _FakeFlyDSLInt4:
-    def __init__(self):
-        self.allreduce_calls = 0
-        self.closed = False
-
-    def allreduce(self, inp, out):
-        self.allreduce_calls += 1
-
-    def close(self):
-        self.closed = True
+    return runtime.make(
+        min_size_mb=min_size_mb,
+        quantization_min_size=quantization_min_size,
+    )
 
 
 def _bf16(num_elems: int) -> torch.Tensor:
@@ -107,64 +88,59 @@ def _bf16(num_elems: int) -> torch.Tensor:
 
 
 @pytest.mark.parametrize(
-    "inp, quantization_min_size, expect_flydsl",
+    "inp, quantization_min_size, expected_codec",
     [
-        pytest.param(_bf16(MB), None, True, id="bf16"),
-        pytest.param(torch.empty(MB, dtype=torch.float16), None, False, id="fp16"),
-        pytest.param(_bf16(2 * MB)[::2], None, False, id="non_contiguous"),
-        # Right size, but the data pointer is 8 bytes past a 16-byte boundary.
-        pytest.param(_bf16(MB + 16)[4 : MB + 4], None, False, id="misaligned"),
-        # Below the quantization min size the FP codec runs, which FlyDSL lacks.
-        pytest.param(_bf16(MB), 4 * MB, False, id="fp_codec_below_quant_min"),
+        pytest.param(_bf16(MB), None, 3, id="bf16"),
+        pytest.param(torch.empty(MB, dtype=torch.float16), None, 3, id="fp16"),
+        pytest.param(_bf16(2 * MB)[::2], None, 3, id="non_contiguous"),
+        pytest.param(_bf16(MB + 16)[4 : MB + 4], None, 3, id="misaligned"),
+        pytest.param(_bf16(MB), 4 * MB, 0, id="fp_codec_below_quant_min"),
     ],
 )
-def test_flydsl_int4_dispatch_falls_back_to_hip(
-    monkeypatch: pytest.MonkeyPatch,
+def test_unqualified_flydsl_keeps_the_agreed_native_route(
+    quickreduce_runtime,
     inp: torch.Tensor,
     quantization_min_size: int | None,
-    expect_flydsl: bool,
+    expected_codec: int,
 ):
-    quick_reduce = _make_quick_allreduce_for_test(
-        quantization_min_size=quantization_min_size
+    quick_reduce = quickreduce_runtime.make(
+        min_size_mb=0,
+        quantization_min_size=quantization_min_size,
     )
-    quick_reduce._ptr = 0
-    fake = _FakeFlyDSLInt4()
-    quick_reduce._flydsl_int4 = fake
-    hip_calls = []
-    monkeypatch.setattr(ops, "qr_all_reduce", lambda *args: hip_calls.append(args))
-
-    quick_reduce.quick_all_reduce(inp)
-
-    assert fake.allreduce_calls == int(expect_flydsl)
-    assert len(hip_calls) == int(not expect_flydsl)
+    inp = cuda_tensor(inp.zero_())
+    assert not quick_reduce.uses_flydsl_int4(inp)
+    out = quick_reduce.quick_all_reduce(inp)
+    torch.testing.assert_close(out, inp * 2, atol=0, rtol=0)
+    calls = [call for call in quickreduce_runtime.native.calls if call[0] == "reduce"]
+    assert len(calls) == 1
+    assert calls[0][4] == expected_codec
 
 
-def test_close_closes_flydsl_int4():
-    quick_reduce = _make_quick_allreduce_for_test()
-    quick_reduce.disabled = True  # skip the HIP teardown
-    fake = _FakeFlyDSLInt4()
-    quick_reduce._flydsl_int4 = fake
-
+def test_close_releases_the_agreed_native_communicator(quickreduce_runtime):
+    quick_reduce = quickreduce_runtime.make()
     quick_reduce.close()
+    assert not quickreduce_runtime.native.live
+    assert [call[0] for call in quickreduce_runtime.native.calls][-3:] == [
+        "quiesce",
+        "close_peers",
+        "destroy",
+    ]
 
-    assert fake.closed
-    assert quick_reduce._flydsl_int4 is None
 
+def test_should_quick_allreduce_uses_builtin_min_size_when_unset(quickreduce_runtime):
+    quick_reduce = _make_quick_allreduce_for_test(quickreduce_runtime, min_size_mb=None)
 
-def test_should_quick_allreduce_uses_builtin_min_size_when_unset():
-    quick_reduce = _make_quick_allreduce_for_test(min_size_mb=None)
-
-    below_builtin_min = torch.empty(MB // 4, dtype=torch.float16)
-    at_builtin_min = torch.empty(MB // 2, dtype=torch.float16)
+    below_builtin_min = cuda_tensor(torch.empty(MB // 4, dtype=torch.float16))
+    at_builtin_min = cuda_tensor(torch.empty(MB // 2, dtype=torch.float16))
 
     assert not quick_reduce.should_quick_allreduce(below_builtin_min)
     assert quick_reduce.should_quick_allreduce(at_builtin_min)
 
 
-def test_should_quick_allreduce_uses_min_size_override():
-    quick_reduce = _make_quick_allreduce_for_test(min_size_mb=0)
+def test_should_quick_allreduce_uses_min_size_override(quickreduce_runtime):
+    quick_reduce = _make_quick_allreduce_for_test(quickreduce_runtime, min_size_mb=0)
 
-    below_builtin_min = torch.empty(8, dtype=torch.float16)
+    below_builtin_min = cuda_tensor(torch.empty(8, dtype=torch.float16))
 
     assert quick_reduce.should_quick_allreduce(below_builtin_min)
 
@@ -244,60 +220,65 @@ def test_quick_allreduce_quantization_min_size_env_rejects_negative(
         QuickAllReduce._get_qr_quantization_min_size()
 
 
-def test_quick_allreduce_quantization_min_size_unset_uses_configured_codec():
-    quick_reduce = _make_quick_allreduce_for_test(quantization_min_size=None)
+def test_quick_allreduce_quantization_min_size_unset_uses_configured_codec(
+    quickreduce_runtime,
+):
+    quick_reduce = _make_quick_allreduce_for_test(
+        quickreduce_runtime, quantization_min_size=None
+    )
     inp = torch.empty(8, dtype=torch.float16)
 
     assert quick_reduce._get_qr_quant_level(inp) == QuickReduceRegime.INT4.value
 
 
-def test_quick_allreduce_quantization_min_size_uses_fp_below_threshold():
-    quick_reduce = _make_quick_allreduce_for_test(quantization_min_size=2048)
+def test_quick_allreduce_quantization_min_size_uses_fp_below_threshold(
+    quickreduce_runtime,
+):
+    quick_reduce = _make_quick_allreduce_for_test(
+        quickreduce_runtime, quantization_min_size=2048
+    )
     inp = torch.empty(1024 // 2, dtype=torch.float16)
 
     assert quick_reduce._get_qr_quant_level(inp) == QuickReduceRegime.FP.value
 
 
-def test_quick_allreduce_quantization_min_size_uses_configured_codec_at_threshold():
-    quick_reduce = _make_quick_allreduce_for_test(quantization_min_size=2048)
+def test_quick_allreduce_quantization_min_size_uses_configured_codec_at_threshold(
+    quickreduce_runtime,
+):
+    quick_reduce = _make_quick_allreduce_for_test(
+        quickreduce_runtime, quantization_min_size=2048
+    )
     inp = torch.empty(2048 // 2, dtype=torch.float16)
 
     assert quick_reduce._get_qr_quant_level(inp) == QuickReduceRegime.INT4.value
 
 
-def test_quick_allreduce_quantization_min_size_does_not_change_eligibility():
-    quick_reduce = _make_quick_allreduce_for_test(quantization_min_size=2 * MB)
+def test_quick_allreduce_quantization_min_size_does_not_change_eligibility(
+    quickreduce_runtime,
+):
+    quick_reduce = _make_quick_allreduce_for_test(
+        quickreduce_runtime, quantization_min_size=2 * MB
+    )
 
-    below_builtin_min = torch.empty(MB // 4, dtype=torch.float16)
-    at_builtin_min = torch.empty(MB // 2, dtype=torch.float16)
+    below_builtin_min = cuda_tensor(torch.empty(MB // 4, dtype=torch.float16))
+    at_builtin_min = cuda_tensor(torch.empty(MB // 2, dtype=torch.float16))
 
     assert not quick_reduce.should_quick_allreduce(below_builtin_min)
     assert quick_reduce.should_quick_allreduce(at_builtin_min)
 
 
-def test_quick_allreduce_passes_dynamic_quant_level(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    quick_reduce = _make_quick_allreduce_for_test(quantization_min_size=2 * KB)
-    quick_reduce._ptr = object()
-    inp = torch.empty(KB // 2, dtype=torch.float16)
-    called_quant_level = None
-
-    def fake_qr_all_reduce(
-        fa,
-        inp,
-        out,
-        quant_level,
-        cast_bf2half,
-    ):
-        nonlocal called_quant_level
-        called_quant_level = quant_level
-
-    monkeypatch.setattr(ops, "qr_all_reduce", fake_qr_all_reduce)
-
-    quick_reduce.quick_all_reduce(inp)
-
-    assert called_quant_level == QuickReduceRegime.FP.value
+def test_quick_allreduce_passes_dynamic_quant_level(quickreduce_runtime):
+    quick_reduce = quickreduce_runtime.make(
+        min_size_mb=0,
+        quantization_min_size=2 * KB,
+    )
+    inp = cuda_tensor(torch.ones(KB // 2, dtype=torch.float16))
+    out = quick_reduce.quick_all_reduce(inp)
+    torch.testing.assert_close(out, inp * 2, atol=0, rtol=0)
+    call = next(
+        call for call in quickreduce_runtime.native.calls if call[0] == "reduce"
+    )
+    assert call[4] == QuickReduceRegime.FP.value
 
 
 def test_rocm_aiter_fused_rmsnorm_uses_aiter_qr_rmsnorm_for_prefill(
@@ -450,6 +431,11 @@ def test_rocm_aiter_fused_rmsnorm_keeps_1stage_decode_path(
         "get_aiter_allreduce",
         lambda: FakeAiterAllReduce(),
     )
+    monkeypatch.setattr(
+        vllm_distributed,
+        "get_tp_group",
+        lambda: types.SimpleNamespace(device_communicator=None),
+    )
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
 
     inp = torch.randn(4, 4096, dtype=torch.bfloat16)
@@ -509,12 +495,14 @@ def graph_quickreduce(
 
         for sz in test_sizes:
             for dtype in [torch.float16, torch.bfloat16]:
+                device_idx = torch.accelerator.current_device_index()
+                inp1 = torch.randint(1, 23, (sz,), dtype=dtype, device=device_idx)
+                inp2 = torch.randint(-23, 1, (sz,), dtype=dtype, device=device_idx)
+                _assert_quickreduce(fa, inp1)
+                _assert_quickreduce(fa, inp2)
                 with graph_capture(device=device) as graph_capture_context:
-                    device_idx = torch.accelerator.current_device_index()
-                    inp1 = torch.randint(1, 23, (sz,), dtype=dtype, device=device_idx)
-                    inp2 = torch.randint(-23, 1, (sz,), dtype=dtype, device=device_idx)
-                    _assert_quickreduce(fa, inp1)
-                    _assert_quickreduce(fa, inp2)
+                    assert not fa.should_quick_allreduce(inp1)
+                    assert not fa.should_quick_allreduce(inp2)
 
                     torch.accelerator.synchronize()
                     graph = torch.cuda.CUDAGraph()
@@ -611,12 +599,6 @@ def test_custom_quick_allreduce(
     world_size = tp_size * pipeline_parallel_size
     if world_size > torch.accelerator.device_count():
         pytest.skip("Not enough GPUs to run the test.")
-    if test_target is graph_quickreduce and on_gfx942():
-        pytest.xfail(
-            "CUDA graph capture with quick reduce hits "
-            "hipErrorStreamCaptureInvalidated on gfx942"
-        )
-
     monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION", quant_mode)
 
     multi_process_parallel(monkeypatch, tp_size, pipeline_parallel_size, test_target)
@@ -633,68 +615,38 @@ def test_custom_quick_allreduce_bf16_cast(monkeypatch: pytest.MonkeyPatch):
 
 
 def qr_variable_input(rank, world_size):
-    """When the tensor parallelism is set to 4 or 8, frequent changes
-    in the input shape can cause QuickReduce to hang (this issue
-    has been observed with the gpt_oss model).
-    """
+    """Changing tensor shapes must preserve collective order and progress."""
     device = torch.device(f"cuda:{rank}")
     torch.accelerator.set_device_index(device)
-    qr_max_size = None  # MB
-    _ptr = ops.init_custom_qr(rank, world_size, qr_max_size)
-    ranks = []
-    for i in range(world_size):
-        ranks.append(i)
-    if envs.VLLM_DISTRIBUTED_USE_SPLIT_GROUP:
-        dist.init_process_group(
-            backend="cpu:gloo,cuda:nccl",
-            init_method="tcp://127.0.0.1:29500",
-            rank=rank,
-            world_size=world_size,
-            device_id=device,
-        )
-    else:
-        dist.init_process_group(
-            backend="nccl",
-            init_method="tcp://127.0.0.1:29500",
-            rank=rank,
-            world_size=world_size,
-        )
-    if envs.VLLM_DISTRIBUTED_USE_SPLIT_GROUP:
-        cpu_group = torch.distributed.split_group(
-            split_ranks=[ranks], backend="cpu:gloo,cuda:nccl"
-        )
-    else:
-        cpu_group = torch.distributed.new_group(ranks, backend="nccl")
-
-    handle = ops.qr_get_handle(_ptr)
-    world_size = dist.get_world_size(group=cpu_group)
-    handles = [None] * world_size
-    dist.all_gather_object(handles, handle, group=cpu_group)
-    ops.qr_open_handles(_ptr, handles)
-
-    num = 1
-    s1 = 1024
-    while num < 50000:  # 50000 is sufficient to identify issues.
-        dtype = torch.float16
-        device_idx = torch.accelerator.current_device_index()
-        if num % 2 == 0:
-            s2 = 1024
-            inp1 = torch.zeros((s1, s2), dtype=dtype, device=device_idx)
-        else:
-            s2 = 2048
-            inp1 = torch.ones((s1, s2), dtype=dtype, device=device_idx)
-        result = torch.empty_like(inp1)
-        # FP = 0 INT8 = 1 INT6 = 2 INT4 = 3 INT3 = 4
-        ops.qr_all_reduce(_ptr, inp1, result, 3, cast_bf2half=True)
-        try:
-            if inp1[0, 0] == 0:
-                assert torch.all(result == 0)
-            else:
-                assert torch.all(result == world_size)
-        except AssertionError:
-            print("Assertion failed! Allreduce results are incorrect.")
-            raise
-        num += 1
+    os.environ["VLLM_ROCM_QUICK_REDUCE_QUANTIZATION"] = "INT4"
+    os.environ["VLLM_ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16"] = "1"
+    disable_envs_cache()
+    dist.init_process_group(
+        backend="gloo",
+        init_method="tcp://127.0.0.1:29500",
+        rank=rank,
+        world_size=world_size,
+    )
+    communicator = None
+    try:
+        communicator = QuickAllReduce(dist.group.WORLD, device)
+        assert not communicator.disabled
+        for iteration in range(1, 50000):
+            width = 1024 if iteration % 2 == 0 else 2048
+            value = 0 if iteration % 2 == 0 else 1
+            inp = torch.full((1024, width), value, dtype=torch.float16, device=device)
+            assert communicator.should_quick_allreduce(inp)
+            result = communicator.quick_all_reduce(inp)
+            torch.testing.assert_close(
+                result,
+                torch.full_like(inp, value * world_size),
+                atol=0,
+                rtol=0,
+            )
+    finally:
+        if communicator is not None:
+            communicator.close()
+        dist.destroy_process_group()
 
 
 @pytest.mark.skipif(
@@ -723,6 +675,7 @@ def test_custom_quick_allreduce_variable_input(tp_size, pipeline_parallel_size):
                     proc.terminate()
                     proc.join()
             raise RuntimeError(f"QuickReduce hang detected after {timeout} seconds!")
+        assert p.exitcode == 0, f"QuickReduce worker exited with code {p.exitcode}"
 
 
 if __name__ == "__main__":

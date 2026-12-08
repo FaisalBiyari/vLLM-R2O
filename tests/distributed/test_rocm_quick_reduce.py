@@ -9,9 +9,7 @@ import queue
 import traceback
 from functools import lru_cache
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Literal
-from unittest.mock import patch
 
 import pytest
 import torch
@@ -24,7 +22,13 @@ from vllm.platforms import current_platform
 from vllm.transformers_utils.repo_utils import hf_api
 from vllm.utils.network_utils import get_open_port
 
-from ..utils import multi_gpu_test
+from ..utils import init_test_distributed_environment, multi_gpu_test
+from ._r2o_quickreduce_test_utils import (
+    cuda_tensor,
+)
+from ._r2o_quickreduce_test_utils import (
+    quickreduce_runtime as quickreduce_runtime,
+)
 
 pytestmark = pytest.mark.skipif(
     not current_platform.is_rocm(),
@@ -45,28 +49,19 @@ def _reload_envs():
 
 
 def _make_quick_allreduce(
+    runtime,
     *,
     disabled: bool = False,
-    world_size: int = 2,
     quant_level: str = "FP",
     use_fp16_kernels: bool = False,
     qr_max_size: int = 64 * MB,
 ):
-    from vllm.distributed.device_communicators.quick_all_reduce import (
-        QuickAllReduce,
-        QuickReduceRegime,
+    return runtime.make(
+        enabled=not disabled,
+        quant_level=quant_level,
+        cast_bf16=use_fp16_kernels,
+        max_size_mb=qr_max_size // MB,
     )
-
-    qar = QuickAllReduce.__new__(QuickAllReduce)
-    qar._flydsl_int4 = None
-    qar.disabled = disabled
-    qar.world_size = world_size
-    qar.use_fp16_kernels = use_fp16_kernels
-    qar.qr_quant_level = QuickReduceRegime[quant_level]
-    qar.qr_max_size = qr_max_size
-    qar.qr_min_size = None
-    qar.qr_quantization_min_size = None
-    return qar
 
 
 def _quick_allreduce_worker(
@@ -166,39 +161,32 @@ def _quick_allreduce_cudagraph_worker(
     port: int,
     quant_level: str,
 ):
-    # FP keeps the all-reduce bit-exact for small fp16 integers, so every
-    # replayed round can be checked exactly.
+    # Graphs must use RCCL until the native IPC lifetime/replay contract is
+    # qualified. Small rank-tagged FP16 integers keep the fallback exact.
     os.environ["VLLM_ROCM_QUICK_REDUCE_QUANTIZATION"] = quant_level
     os.environ["VLLM_ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16"] = "0"
     _log(f"cudagraph worker start: rank={rank} quant={quant_level}")
 
     device = torch.device(f"cuda:{rank}")
     torch.accelerator.set_device_index(device)
-    dist.init_process_group(
-        backend="gloo",
-        init_method=f"tcp://127.0.0.1:{port}",
-        rank=rank,
-        world_size=world_size,
-    )
+    init_test_distributed_environment(world_size, 1, rank, str(port), local_rank=rank)
 
-    qar = None
     try:
-        from vllm.distributed.device_communicators.quick_all_reduce import (
-            QuickAllReduce,
+        from vllm.distributed.communication_op import (
+            tensor_model_parallel_all_reduce,
         )
+        from vllm.distributed.parallel_state import get_tp_group, graph_capture
 
-        qar = QuickAllReduce(group=dist.GroupMember.WORLD, device=rank)
+        qar = get_tp_group().device_communicator.qr_comm
+        assert qar is not None
         assert not qar.disabled
 
         N = CUDAGRAPH_NUM_ELEMENTS
         inp = torch.empty(N, dtype=torch.float16, device=device)
-        out = torch.empty(N, dtype=torch.float16, device=device)
         assert qar.should_quick_allreduce(inp)
 
-        # Every rank contributes the same value v in a round, so the true
-        # cross-rank all-reduce sum is simply world_size * v.
         def expected(v):
-            return float(world_size * v)
+            return float(world_size * v + world_size * (world_size - 1) // 2)
 
         if rank == 0:
             print(
@@ -206,22 +194,54 @@ def _quick_allreduce_cudagraph_worker(
                 flush=True,
             )
 
-        # Warmup, then capture a graph with EXACTLY ONE quick-reduce (isolated
-        # qr, so it is the sole writer of its flag slot -- the condition that
-        # triggers the stale-flag bug).
-        inp.fill_(1.0)
-        qar.quick_all_reduce(inp, out=out)
+        # Warm up eager dispatch, then capture the public TP collective.
+        inp.fill_(1.0 + rank)
+        warmup = tensor_model_parallel_all_reduce(inp)
         torch.accelerator.synchronize()
+        torch.testing.assert_close(
+            warmup, torch.full_like(warmup, expected(1)), atol=0, rtol=0
+        )
+        # The fused AITER entry must retain the qualified public collective,
+        # including Gemma's FP32 (1 + weight) scale, without separate IPC.
+        from vllm import ir
+        from vllm._aiter_ops import _rocm_aiter_fused_allreduce_rmsnorm_impl
+
+        matrix = inp.view(-1, 1024)
+        residual = torch.arange(1024, device=device, dtype=torch.float16)
+        residual = residual.remainder(17).div(16).expand_as(matrix).contiguous()
+        weight = torch.arange(1024, device=device, dtype=torch.float16)
+        weight = weight.remainder(7).div(8)
+        reduced = tensor_model_parallel_all_reduce(matrix)
+        for gemma_norm in (False, True):
+            scale = weight.float() + 1.0 if gemma_norm else weight
+            reference = ir.ops.fused_add_rms_norm(
+                reduced.clone(), residual.clone(), scale, 1e-6
+            )
+            fused = _rocm_aiter_fused_allreduce_rmsnorm_impl(
+                matrix.clone(), residual.clone(), weight, 1e-6, gemma_norm
+            )
+            for actual, expected_tensor in zip(fused, reference):
+                torch.testing.assert_close(actual, expected_tensor, atol=0, rtol=0)
+        assert get_tp_group().device_communicator.aiter_ar_comm is None
         dist.barrier()
 
         g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g):
-            qar.quick_all_reduce(inp, out=out)
+        with graph_capture(device=device) as capture_context:
+            # Warmup is already on the graph stream but HIP capture has not
+            # begun. The outer context must prevent native stream switching.
+            assert not qar.should_quick_allreduce(inp)
+            capture_warmup = tensor_model_parallel_all_reduce(inp)
+            torch.testing.assert_close(
+                capture_warmup, torch.full_like(inp, expected(1)), atol=0, rtol=0
+            )
+            with torch.cuda.graph(g, stream=capture_context.stream):
+                assert not qar.should_quick_allreduce(inp)
+                out = tensor_model_parallel_all_reduce(inp)
         torch.accelerator.synchronize()
         dist.barrier()
 
         for v in range(CUDAGRAPH_ROUNDS):
-            inp.fill_(float(v))  # in-place: same value on every rank
+            inp.fill_(float(v + rank))
             dist.barrier()
             g.replay()
             torch.accelerator.synchronize()
@@ -237,12 +257,18 @@ def _quick_allreduce_cudagraph_worker(
                 f"mismatched {num_mismatch}/{got.numel()} elements; "
                 f"unique wrong values={torch.unique(got[mismatch])[:8].tolist()}"
             )
+        assert qar.should_quick_allreduce(inp)
+        eager = tensor_model_parallel_all_reduce(inp)
+        torch.accelerator.synchronize()
+        torch.testing.assert_close(
+            eager,
+            torch.full_like(inp, expected(CUDAGRAPH_ROUNDS - 1)),
+            atol=0,
+            rtol=0,
+        )
         _log(f"cudagraph worker complete: rank={rank} rounds={CUDAGRAPH_ROUNDS}")
     finally:
-        if qar is not None:
-            qar.close()
-        if dist.is_initialized():
-            dist.destroy_process_group()
+        cleanup_dist_env_and_memory()
 
 
 def _run_cudagraph_replay_test(*, world_size: int, quant_level: str):
@@ -705,99 +731,89 @@ def test_quick_reduce_max_size_default(monkeypatch):
         ("", False),
     ],
 )
-def test_quick_allreduce_rocm_arch_available(gcn_arch_name, expected):
-    from vllm.distributed.device_communicators.quick_all_reduce import QuickAllReduce
-
-    qar = QuickAllReduce.__new__(QuickAllReduce)
-    qar._flydsl_int4 = None
-    qar.disabled = True
-
-    with (
-        patch(
-            "vllm.distributed.device_communicators.quick_all_reduce.current_platform."
-            "is_rocm",
-            return_value=True,
-        ),
-        patch(
-            "torch.cuda.get_device_properties",
-            return_value=SimpleNamespace(gcnArchName=gcn_arch_name),
-        ),
-    ):
-        assert qar._rocm_arch_available() is expected
+def test_quick_allreduce_rocm_arch_available(
+    quickreduce_runtime,
+    gcn_arch_name,
+    expected,
+):
+    quickreduce_runtime.arch = gcn_arch_name
+    qar = _make_quick_allreduce(quickreduce_runtime)
+    assert qar._rocm_arch_available() is expected
+    assert qar.disabled is (not expected)
 
 
-def test_quick_allreduce_rocm_arch_available_handles_probe_failure():
-    from vllm.distributed.device_communicators.quick_all_reduce import QuickAllReduce
+def test_quick_allreduce_rocm_arch_available_handles_probe_failure(
+    monkeypatch,
+    quickreduce_runtime,
+):
+    def failed_probe(device):
+        raise RuntimeError("GPU properties unavailable")
 
-    qar = QuickAllReduce.__new__(QuickAllReduce)
-    qar._flydsl_int4 = None
-    qar.disabled = True
-
-    with (
-        patch(
-            "vllm.distributed.device_communicators.quick_all_reduce.current_platform."
-            "is_rocm",
-            return_value=True,
-        ),
-        patch("torch.cuda.get_device_properties", side_effect=RuntimeError),
-    ):
-        assert qar._rocm_arch_available() is False
+    monkeypatch.setattr(torch.cuda, "get_device_properties", failed_probe)
+    qar = _make_quick_allreduce(quickreduce_runtime)
+    assert qar._rocm_arch_available() is False
+    assert qar.disabled
+    assert "GPU properties unavailable" in qar.disabled_reason
 
 
-def test_quick_allreduce_rejects_disabled():
-    qar = _make_quick_allreduce(disabled=True)
+def test_quick_allreduce_rejects_disabled(quickreduce_runtime):
+    qar = _make_quick_allreduce(quickreduce_runtime, disabled=True)
 
-    inp = torch.zeros(1024, dtype=torch.float16)
+    inp = cuda_tensor(torch.zeros(1024, dtype=torch.float16))
     assert qar.should_quick_allreduce(inp) is False
 
 
-def test_quick_allreduce_rejects_unsupported_dtype():
-    qar = _make_quick_allreduce()
+def test_quick_allreduce_rejects_unsupported_dtype(quickreduce_runtime):
+    qar = _make_quick_allreduce(quickreduce_runtime)
 
-    inp = torch.zeros(1024 * 1024, dtype=torch.float32)
+    inp = cuda_tensor(torch.zeros(1024 * 1024, dtype=torch.float32))
     assert qar.should_quick_allreduce(inp) is False
 
 
-def test_quick_allreduce_rejects_non_aligned_input():
-    qar = _make_quick_allreduce()
+def test_quick_allreduce_rejects_non_aligned_input(quickreduce_runtime):
+    qar = _make_quick_allreduce(quickreduce_runtime)
 
-    inp = torch.zeros(5, dtype=torch.float16)
+    inp = cuda_tensor(torch.zeros(5, dtype=torch.float16))
     assert qar.should_quick_allreduce(inp) is False
 
 
-def test_quick_allreduce_rejects_non_contiguous_input():
-    qar = _make_quick_allreduce()
+def test_quick_allreduce_normalizes_non_contiguous_input(quickreduce_runtime):
+    qar = _make_quick_allreduce(quickreduce_runtime)
 
-    inp = torch.zeros((1024, 1024), dtype=torch.float16)[:, ::2]
+    inp = cuda_tensor(torch.zeros((1024, 1024), dtype=torch.float16)[:, ::2])
+    assert qar.should_quick_allreduce(inp) is True
+    out = qar.quick_all_reduce(inp)
+    torch.testing.assert_close(out, inp * 2, atol=0, rtol=0)
+
+
+def test_quick_allreduce_rejects_input_smaller_than_threshold(quickreduce_runtime):
+    qar = _make_quick_allreduce(quickreduce_runtime)
+
+    inp = cuda_tensor(torch.zeros((MB // 2) - 8, dtype=torch.float16))
     assert qar.should_quick_allreduce(inp) is False
 
 
-def test_quick_allreduce_rejects_input_smaller_than_threshold():
-    qar = _make_quick_allreduce()
+def test_quick_allreduce_accepts_input_at_threshold(quickreduce_runtime):
+    qar = _make_quick_allreduce(quickreduce_runtime)
 
-    inp = torch.zeros((MB // 2) - 8, dtype=torch.float16)
-    assert qar.should_quick_allreduce(inp) is False
-
-
-def test_quick_allreduce_accepts_input_at_threshold():
-    qar = _make_quick_allreduce()
-
-    inp = torch.zeros(MB // 2, dtype=torch.float16)
+    inp = cuda_tensor(torch.zeros(MB // 2, dtype=torch.float16))
     assert qar.should_quick_allreduce(inp) is True
 
 
-def test_quick_allreduce_rejects_input_larger_than_max_size():
-    qar = _make_quick_allreduce(qr_max_size=1 * MB)
+def test_quick_allreduce_rejects_input_larger_than_max_size(quickreduce_runtime):
+    qar = _make_quick_allreduce(quickreduce_runtime, qr_max_size=1 * MB)
 
-    inp = torch.zeros(MB, dtype=torch.float16)
+    inp = cuda_tensor(torch.zeros(MB, dtype=torch.float16))
     assert qar.should_quick_allreduce(inp) is False
 
 
-def test_quick_allreduce_bf16_uses_fp16_threshold_when_cast_enabled():
-    inp = torch.zeros(MB // 2, dtype=torch.bfloat16)
+def test_quick_allreduce_bf16_uses_fp16_threshold_when_cast_enabled(
+    quickreduce_runtime,
+):
+    inp = cuda_tensor(torch.zeros(MB // 2, dtype=torch.bfloat16))
 
-    without_cast = _make_quick_allreduce(use_fp16_kernels=False)
-    with_cast = _make_quick_allreduce(use_fp16_kernels=True)
+    without_cast = _make_quick_allreduce(quickreduce_runtime, use_fp16_kernels=False)
+    with_cast = _make_quick_allreduce(quickreduce_runtime, use_fp16_kernels=True)
 
     assert without_cast.should_quick_allreduce(inp) is False
     assert with_cast.should_quick_allreduce(inp) is True
@@ -849,9 +865,8 @@ def test_quick_allreduce_two_gpu_correctness(quant_level):
 
 @multi_gpu_test(num_gpus=CUDAGRAPH_WORLD_SIZE)
 def test_quick_allreduce_cudagraph_replay():
-    # Regression test for the stale flag_color bug: a quick-reduce captured in a
-    # CUDA graph must return correct results on every replay, not the data from
-    # a previous round.
+    # Native QuickReduce capture is withheld: the public collective must
+    # capture RCCL and return the current inputs on every replay.
     _log("cudagraph replay case")
     _run_cudagraph_replay_test(
         world_size=CUDAGRAPH_WORLD_SIZE,
