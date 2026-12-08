@@ -6,6 +6,9 @@ import torch
 from torch.distributed import Backend, ProcessGroup, Store
 
 from vllm.distributed.device_communicators.cuda_communicator import CudaCommunicator
+from vllm.distributed.device_communicators.r2o_communicator_policy import (
+    r2o_device_communicator_cls,
+)
 from vllm.distributed.parallel_state import (
     GroupCoordinator,
     TensorMetadata,
@@ -157,7 +160,10 @@ class StatelessGroupCoordinator(GroupCoordinator):
         self.device_communicator = None
         if use_device_communicator and self.world_size > 1:
             device_comm_cls = resolve_obj_by_qualname(
-                current_platform.get_device_communicator_cls()
+                r2o_device_communicator_cls(
+                    current_platform.get_device_communicator_cls(),
+                    is_rocm=current_platform.is_rocm(),
+                )
             )
             assert device_comm_cls == CudaCommunicator
             self.device_communicator = CudaCommunicator(

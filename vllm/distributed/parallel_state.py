@@ -48,6 +48,9 @@ import vllm.envs as envs
 from vllm.distributed.device_communicators.base_device_communicator import (
     DeviceCommunicatorBase,
 )
+from vllm.distributed.device_communicators.r2o_communicator_policy import (
+    r2o_device_communicator_cls,
+)
 from vllm.distributed.utils import (
     StatelessProcessGroup,
     cpu_all_reduce_,
@@ -553,7 +556,10 @@ class GroupCoordinator:
         self.device_communicator = None
         if use_device_communicator and self.world_size > 1:
             device_comm_cls = resolve_obj_by_qualname(
-                current_platform.get_device_communicator_cls()
+                r2o_device_communicator_cls(
+                    current_platform.get_device_communicator_cls(),
+                    is_rocm=current_platform.is_rocm(),
+                )
             )
             self.device_communicator = device_comm_cls(
                 cpu_group=self.cpu_group,
@@ -686,6 +692,7 @@ class GroupCoordinator:
         # only cuda/rocm uses this function,
         # so we don't abstract it into the base class
         maybe_ca_context = nullcontext()
+        maybe_qr_context: AbstractContextManager[Any] = nullcontext()
         maybe_fi_pcie_ipc_context: AbstractContextManager[Any] = nullcontext()
         maybe_aiter_ar_context = nullcontext()
         from vllm.distributed.device_communicators.cuda_communicator import (
@@ -704,6 +711,9 @@ class GroupCoordinator:
             if ca_comm is not None:
                 maybe_ca_context = ca_comm.capture()  # type: ignore
             if isinstance(self.device_communicator, CudaCommunicator):
+                qr_comm = self.device_communicator.qr_comm
+                if qr_comm is not None:
+                    maybe_qr_context = qr_comm.capture()
                 fi_pcie_ipc_ar_comm = self.device_communicator.fi_pcie_ipc_ar_comm
                 if fi_pcie_ipc_ar_comm is not None:
                     maybe_fi_pcie_ipc_context = fi_pcie_ipc_ar_comm.capture()
@@ -721,6 +731,7 @@ class GroupCoordinator:
 
         with (
             torch.cuda.stream(stream),
+            maybe_qr_context,
             maybe_ca_context,
             maybe_fi_pcie_ipc_context,
             maybe_aiter_ar_context,
