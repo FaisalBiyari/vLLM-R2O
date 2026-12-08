@@ -17,7 +17,10 @@
 // Ported/adapted from opengfx1030/vllm-rdna csrc/rocm/layernorm.cu (block_reduce + launch pattern),
 // adding the Gemma (+1) flavour the fork did not have.
 
+#include <cmath>
+#include <limits>
 #include <torch/all.h>
+#include <ATen/MemoryOverlap.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <hip/hip_runtime.h>
@@ -79,16 +82,16 @@ __global__ void gemma_rms_norm_kernel(const __half* __restrict__ input,
 
 // residual += x (in place); out = (1 + w) * (x+residual) * rstd, written back to `input` (in place).
 template <int BLOCK_DIM>
-__global__ void fused_add_gemma_rms_norm_kernel(const __half* __restrict__ input,
+__global__ void fused_add_gemma_rms_norm_kernel(__half* __restrict__ input,
                                                 __half* __restrict__ residual,
                                                 const __half* __restrict__ weight,
-                                                __half* __restrict__ output, int N,
+                                                int N,
                                                 float epsilon) {
   const int row = blockIdx.x;
   const int tid = threadIdx.x;
   const __half* x_row = input + (size_t)row * N;
   __half* r_row = residual + (size_t)row * N;
-  __half* y_row = output + (size_t)row * N;
+  __half* y_row = input + (size_t)row * N;
   float ssq = 0.0f;
   for (int i = tid; i < N; i += BLOCK_DIM) {
     float v = __half2float(x_row[i]);
@@ -124,11 +127,28 @@ static void launch_gemma(const __half* in, const __half* w, __half* out, int M, 
 }
 
 template <int BLOCK_DIM>
-static void launch_fused_add_gemma(const __half* in, __half* res, const __half* w, __half* out,
+static void launch_fused_add_gemma(__half* in, __half* res, const __half* w,
                                    int M, int N, float eps, hipStream_t stream) {
   dim3 grid(M);
   dim3 block(BLOCK_DIM);
-  hipLaunchKernelGGL((fused_add_gemma_rms_norm_kernel<BLOCK_DIM>), grid, block, 0, stream, in, res, w, out, N, eps);
+  hipLaunchKernelGGL((fused_add_gemma_rms_norm_kernel<BLOCK_DIM>), grid, block, 0, stream, in, res, w, N, eps);
+}
+
+// Both entry points use a signed int loop counter for the hidden dimension.
+static void validate_norm_shape(const at::Tensor& input, double epsilon) {
+  constexpr int64_t limit = std::numeric_limits<int>::max();
+  TORCH_CHECK(input.size(0) <= limit && input.size(1) > 0 &&
+                  input.size(1) <= limit - 256,
+              "Gemma RMSNorm: unsupported M/N dimensions");
+  const float eps = static_cast<float>(epsilon);
+  TORCH_CHECK(std::isfinite(eps) && eps >= 0.0f,
+              "Gemma RMSNorm: epsilon must be finite and nonnegative");
+}
+
+static void check_norm_launch() {
+  const auto error = hipGetLastError();
+  TORCH_CHECK(error == hipSuccess, "Gemma RMSNorm HIP launch failed: ",
+              hipGetErrorString(error));
 }
 
 }  // namespace rocm_gemma_norm
@@ -144,8 +164,14 @@ void gemma_rms_norm(at::Tensor& out, const at::Tensor& input, const at::Tensor& 
   TORCH_CHECK(input.dim() == 2 && weight.dim() == 1, "input 2D [M,N]; weight 1D [N]");
   TORCH_CHECK(input.size(1) == weight.size(0), "input.size(1) == weight.size(0)");
   TORCH_CHECK(out.sizes() == input.sizes(), "out shape must match input");
+  TORCH_CHECK(weight.device() == input.device() && out.device() == input.device(),
+              "gemma_rms_norm: all tensors must be on the same device");
   TORCH_CHECK(input.is_contiguous() && weight.is_contiguous() && out.is_contiguous(),
               "gemma_rms_norm: contiguous only");
+  validate_norm_shape(input, epsilon);
+  if (input.size(0) == 0) return;
+  at::assert_no_overlap(out, input);
+  at::assert_no_overlap(out, weight);
   const float eps = (float)epsilon;
   const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
   auto stream = at::cuda::getCurrentCUDAStream();
@@ -159,6 +185,7 @@ void gemma_rms_norm(at::Tensor& out, const at::Tensor& input, const at::Tensor& 
   } else {
     launch_gemma<256>(in_p, w_p, out_p, M, N, eps, stream);
   }
+  check_norm_launch();
 }
 
 // In-place: `input` is read once, `residual` updated to input+residual, `input` overwritten with
@@ -172,21 +199,28 @@ void fused_add_gemma_rms_norm(at::Tensor& input, at::Tensor& residual,
               "fused_add_gemma_rms_norm: fp16 only");
   TORCH_CHECK(input.dim() == 2 && residual.dim() == 2 && weight.dim() == 1, "input/residual 2D; weight 1D");
   TORCH_CHECK(input.sizes() == residual.sizes(), "input and residual must match shape");
+  TORCH_CHECK(weight.device() == input.device() && residual.device() == input.device(),
+              "fused_add_gemma_rms_norm: all tensors must be on the same device");
   TORCH_CHECK(input.size(1) == weight.size(0), "input.size(1) == weight.size(0)");
   TORCH_CHECK(input.is_contiguous() && residual.is_contiguous() && weight.is_contiguous(),
               "fused_add_gemma_rms_norm: contiguous only");
+  validate_norm_shape(input, epsilon);
+  if (input.size(0) == 0) return;
+  at::assert_no_overlap(input, residual);
+  at::assert_no_overlap(input, weight);
+  at::assert_no_overlap(residual, weight);
   const float eps = (float)epsilon;
   const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
   auto stream = at::cuda::getCurrentCUDAStream();
   const int M = (int)input.size(0);
   const int N = (int)input.size(1);
-  const __half* in_p = (const __half*)input.data_ptr();
+  __half* in_p = (__half*)input.data_ptr();
   __half* res_p = (__half*)residual.data_ptr();
   const __half* w_p = (const __half*)weight.data_ptr();
-  __half* out_p = (__half*)input.data_ptr();  // output reuses input storage (in place)
   if (pick_block_dim(N) == 128) {
-    launch_fused_add_gemma<128>(in_p, res_p, w_p, out_p, M, N, eps, stream);
+    launch_fused_add_gemma<128>(in_p, res_p, w_p, M, N, eps, stream);
   } else {
-    launch_fused_add_gemma<256>(in_p, res_p, w_p, out_p, M, N, eps, stream);
+    launch_fused_add_gemma<256>(in_p, res_p, w_p, M, N, eps, stream);
   }
+  check_norm_launch();
 }
