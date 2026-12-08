@@ -673,8 +673,7 @@ torch::Tensor gptq_gemm_rdna2_prefill(
     a = a.clone();
   }
   auto stream = at::cuda::getCurrentCUDAStream();
-  static Rdna2PersistBuf g_prefill_c;
-  auto c = rdna2_persist_zeros(g_prefill_c, {size_m, size_n}, a.options());
+  auto c = rdna2_owned_zeros({size_m, size_n}, a.options());
 
   vllm::gptq_rdna2_prefill::launch_dispatch(
       reinterpret_cast<const half*>(a.data_ptr()),

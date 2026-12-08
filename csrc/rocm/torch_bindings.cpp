@@ -1,24 +1,12 @@
 #include "core/registration.h"
 #include "rocm/ops.h"
 
-#include <atomic>
-
-// gfx1030 RDNA2 persistent-buffer protocol state (single definition; the
-// inline consumers live in csrc/rocm/rdna2_graph_keepalive.cuh).
-std::atomic<int> g_rdna2_graph_capturing{0};
-std::atomic<int> g_rdna2_capture_frozen{0};
-
-void rdna2_set_graph_capturing(bool on) {
-  if (on) {
-    g_rdna2_capture_frozen.store(0, std::memory_order_release);
-  }
-  g_rdna2_graph_capturing.store(on ? 1 : 0, std::memory_order_release);
-}
-
-void rdna2_freeze_capture_persist() {
-  g_rdna2_capture_frozen.store(1, std::memory_order_release);
-  g_rdna2_graph_capturing.store(0, std::memory_order_release);
-}
+// Version 2 means GPTQ outputs have independent allocator ownership.
+// Old entry points remain ABI-compatible no-ops for historical callers;
+// no process-wide graph state is maintained or required.
+int64_t rdna2_graph_output_abi() { return 2; }
+void rdna2_set_graph_capturing(bool /*on*/) {}
+void rdna2_freeze_capture_persist() {}
 
 // Note on op signatures:
 // The X_meta signatures are for the meta functions corresponding to op X.
@@ -74,7 +62,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
 #endif  // VLLM_SKIP_SKINNY_GEMMS
 
 #ifdef VLLM_ROCM_GFX1030
-  // gfx1030 RDNA2 persistent-buffer cudagraph protocol hooks.
+  // Independent-output ABI and deprecated compatibility hooks.
+  rocm_ops.def("rdna2_graph_output_abi() -> int", &rdna2_graph_output_abi);
   rocm_ops.def(
       "rdna2_set_graph_capturing(bool on) -> ()",
       &rdna2_set_graph_capturing);

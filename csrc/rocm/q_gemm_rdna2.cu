@@ -328,8 +328,7 @@ torch::Tensor gptq_gemm_rdna2(torch::Tensor a, torch::Tensor b_q_weight,
   auto stream = at::cuda::getCurrentCUDAStream();
 
   auto opts = torch::TensorOptions().dtype(a.dtype()).device(a.device());
-  static Rdna2PersistBuf g_gemm_c;
-  at::Tensor c = rdna2_persist_zeros(g_gemm_c, {size_m, size_n}, opts);
+  at::Tensor c = rdna2_owned_zeros({size_m, size_n}, opts);
 
   vllm::gptq_rdna2::launch_gemm_q4<half>(
       (const half*)a.data_ptr(), (const uint32_t*)b_q_weight.data_ptr(),
@@ -340,5 +339,5 @@ torch::Tensor gptq_gemm_rdna2(torch::Tensor a, torch::Tensor b_q_weight,
   TORCH_CHECK(launch_error == hipSuccess, "RDNA2 GPTQ decode launch failed: ",
               hipGetErrorString(launch_error));
 
-  return rdna2_keep_if_capturing(c);
+  return c;
 }

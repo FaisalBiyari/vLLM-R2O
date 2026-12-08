@@ -33,8 +33,8 @@ void gemma_rms_norm(torch::Tensor& out, const torch::Tensor& input,
 void fused_add_gemma_rms_norm(torch::Tensor& input, torch::Tensor& residual,
                               const torch::Tensor& weight, double epsilon);
 
-// RDNA2 (gfx1030) persistent-buffer cudagraph protocol hooks. Definitions in
-// csrc/rocm/torch_bindings.cpp; consumed by csrc/rocm/rdna2_graph_keepalive.cuh.
+// Independent-output ABI and deprecated no-op compatibility hooks.
+int64_t rdna2_graph_output_abi();
 void rdna2_set_graph_capturing(bool on);
 void rdna2_freeze_capture_persist();
 
