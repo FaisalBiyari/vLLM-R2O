@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 //
 // Host-side launcher of the wvSplitK skinny GEMM; kernels in skinny_gemms.cuh.
+#include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -10,6 +12,13 @@
 torch::Tensor wvSplitK(const at::Tensor& in_a, const at::Tensor& in_b,
                        const std::optional<at::Tensor>& in_bias,
                        const int64_t CuCount) {
+  TORCH_CHECK(in_a.is_cuda() && in_b.is_cuda() &&
+                  in_a.device() == in_b.device(),
+              "wvSplitK: operands must be on the same CUDA/HIP device");
+  TORCH_CHECK(in_a.dim() == 2 && in_b.dim() == 2 &&
+                  in_a.size(1) == in_b.size(1),
+              "wvSplitK: expected matching 2D K dimensions");
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(in_a));
   auto M_in = in_a.size(0);
   auto K_in = in_a.size(1);
   auto N_in = in_b.size(0);
@@ -29,6 +38,43 @@ torch::Tensor wvSplitK(const at::Tensor& in_a, const at::Tensor& in_b,
   TORCH_CHECK(in_a.dtype() == torch::kFloat16 ||
               in_a.dtype() == torch::kBFloat16);
 
+  // Keep upstream layout behavior on other architectures; the R2O wave32
+  // path uses vectorized eight-element loads, including row padding.
+  const auto* dprops = at::cuda::getCurrentDeviceProperties();
+  const std::string guard_arch = dprops->gcnArchName;
+  const bool is_gfx1030 = guard_arch.find("gfx1030") != std::string::npos;
+  if (is_gfx1030) {
+    constexpr int64_t limit = std::numeric_limits<int>::max();
+    TORCH_CHECK(M_in > 0 && K_in > 0 && N_in >= 1 && N_in <= 25,
+                "wvSplitK gfx1030: invalid M/K or batch outside 1..25");
+    TORCH_CHECK(CuCount > 0 && CuCount <= limit / 4 &&
+                    M_in <= limit - CuCount * 4 && M_in <= limit / N_in,
+                "wvSplitK gfx1030: invalid CU count or output indexing");
+    auto check_layout = [&](const at::Tensor& t) {
+      const int64_t stride = t.stride(0), rows = t.size(0);
+      TORCH_CHECK(t.stride(1) == 1 && stride >= K_in && stride % 8 == 0 &&
+                      reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0 &&
+                      rows <= limit / stride,
+                  "wvSplitK gfx1030: invalid or unaligned operand layout");
+      const auto required = static_cast<uint64_t>(rows * stride) +
+                            static_cast<uint64_t>(t.storage_offset());
+      TORCH_CHECK(required <= t.storage().nbytes() / t.element_size(),
+                  "wvSplitK gfx1030: padded rows exceed backing storage");
+    };
+    check_layout(in_a);
+    check_layout(in_b);
+    if (in_bias.has_value() && in_bias->numel() > 0) {
+      const auto& bias = *in_bias;
+      TORCH_CHECK(bias.device() == in_a.device() &&
+                      bias.scalar_type() == in_a.scalar_type() &&
+                      bias.is_contiguous() &&
+                      ((bias.dim() == 1 && bias.size(0) == M_in) ||
+                       (bias.dim() == 2 && bias.size(1) == M_in &&
+                        (bias.size(0) == 1 || bias.size(0) == N_in))),
+                  "wvSplitK gfx1030: unsupported bias device, dtype or shape");
+    }
+  }
+
   auto out_c = torch::empty(
       {N_in, M_in},
       torch::TensorOptions().dtype(in_b.dtype()).device(in_b.device()));
@@ -39,9 +85,6 @@ torch::Tensor wvSplitK(const at::Tensor& in_a, const at::Tensor& in_b,
   // under __HIP__GFX1X__). Without the opt-in, gfx1030 would otherwise fall
   // into the GFX9 wave64 path and hit a device-side assertion (GPU hang).
   {
-    const auto* dprops = at::cuda::getCurrentDeviceProperties();
-    const std::string guard_arch = dprops->gcnArchName;
-    const bool is_gfx1030 = guard_arch.find("gfx1030") != std::string::npos;
     if (is_gfx1030 && !on_gfx1x()) {
       throw std::runtime_error(
           "wvSplitK: gfx1030 dispatch requires _rocm_C to be built with "
@@ -53,7 +96,6 @@ torch::Tensor wvSplitK(const at::Tensor& in_a, const at::Tensor& in_b,
 
   dim3 grid(CuCount);
 
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(in_a));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   const int max_lds_len = get_lds_size() / 2;
 
@@ -240,5 +282,8 @@ torch::Tensor wvSplitK(const at::Tensor& in_a, const at::Tensor& in_b,
             std::to_string(K_in) + "," + std::to_string(N_in));
     }
   });
+  const auto launch_error = hipGetLastError();
+  TORCH_CHECK(launch_error == hipSuccess, "wvSplitK HIP launch failed: ",
+              hipGetErrorString(launch_error));
   return out_c;
 }
