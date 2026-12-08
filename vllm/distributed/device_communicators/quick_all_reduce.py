@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import hashlib
+import importlib
+import importlib.machinery
 import importlib.util
 import os
-from pathlib import Path
-
+from contextlib import contextmanager
 from enum import Enum
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -13,65 +16,89 @@ import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
 import vllm.envs as envs
-from vllm import _custom_ops as ops
-from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import get_current_vllm_config_or_none
-from vllm.distributed.parallel_state import in_the_same_node_as
+from vllm.distributed.device_communicators.quick_reduce_policy import (
+    GFX1030_MAX_BYTES,
+    GFX1030_PROFILE,
+    QR_ABI_VERSION,
+    QR_REQUIRED_APIS,
+    ROCM_PROFILE,
+    QuickReduceConfig,
+    QuickReduceProposal,
+    startup_rejection,
+    topology_rejection,
+)
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
+KB = 1024
+MB = 1024 * KB
+
+
+def _binary_digest(path: str | Path) -> str:
+    with open(path, "rb") as binary:
+        digest = hashlib.file_digest(binary, "sha256").hexdigest()
+    return f"{digest}:{torch.__version__}:{torch.version.hip}"
+
+
+def _check_native_api(module: Any, profile: str) -> None:
+    missing = [
+        name for name in QR_REQUIRED_APIS if not callable(getattr(module, name, None))
+    ]
+    if missing:
+        raise RuntimeError(f"QuickReduce native APIs missing: {missing}")
+    abi = module.qr_abi_version()
+    if type(abi) is not int or abi != QR_ABI_VERSION:
+        raise RuntimeError("incompatible R2O QuickReduce native ABI")
+    if module.qr_profile() != profile:
+        raise RuntimeError("incompatible R2O QuickReduce native profile")
+
 
 def _load_gfx1030_external_qr():
     path = os.getenv("VLLM_ROCM_GFX1030_QUICK_REDUCE_SO")
     if not path:
-        raise RuntimeError(
-            "VLLM_ROCM_GFX1030_QUICK_REDUCE_SO is required "
-            "when gfx1030 QuickReduce is enabled"
-        )
-
-    so = Path(path).expanduser().resolve()
-    if not so.is_file():
-        raise RuntimeError(f"gfx1030 QuickReduce module not found: {so}")
-
-    module_name = so.stem  # R2O-0.12.0: derive PyInit_* from .so name
-    spec = importlib.util.spec_from_file_location(module_name, so)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"cannot load gfx1030 QuickReduce module: {so}")
-
+        raise RuntimeError("VLLM_ROCM_GFX1030_QUICK_REDUCE_SO is not configured")
+    binary = Path(path).expanduser().resolve(strict=True)
+    # Extension filenames may contain a CPython/ABI suffix after the module name.
+    module_name = binary.name.split(".", 1)[0]
+    if not module_name.isidentifier() or not binary.is_file():
+        raise RuntimeError("invalid gfx1030 QuickReduce extension filename")
+    spec = importlib.util.spec_from_file_location(module_name, binary)
+    if spec is None or not isinstance(
+        spec.loader, importlib.machinery.ExtensionFileLoader
+    ):
+        raise RuntimeError(f"cannot load gfx1030 QuickReduce module: {binary}")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-
-    required = (
-        "init_custom_qr",
-        "qr_destroy",
-        "qr_get_handle",
-        "qr_open_handles",
-        "qr_all_reduce",
-        "qr_max_size",
-    )
-    missing = [name for name in required if not hasattr(module, name)]
-    if missing:
-        raise RuntimeError(
-            f"gfx1030 QuickReduce module missing APIs {missing}: {so}"
-        )
-
+    _check_native_api(module, GFX1030_PROFILE)
     return module
 
 
-try:
-    ops.qr_max_size()
-    quick_ar = True
-except Exception:
-    # For CPUs and CUDA
-    quick_ar = False
+def _full_xgmi_clique(device_ids: list[str]) -> bool:
+    # Resolve topology by the native PCI identities, not AMD SMI list indices
+    # or rank-local HIP_VISIBLE_DEVICES ordinals.
+    import amdsmi
 
-
-from vllm.distributed.utils import is_weak_contiguous  # noqa: E402, F401
+    amdsmi.amdsmi_init()
+    try:
+        handles = [
+            amdsmi.amdsmi_get_processor_handle_from_bdf(identity)
+            for identity in device_ids
+        ]
+        for source, handle in enumerate(handles):
+            for target, peer in enumerate(handles):
+                if source == target:
+                    continue
+                link = amdsmi.amdsmi_topo_get_link_type(handle, peer)
+                if link["hops"] != 1 or link["type"] != 2:
+                    return False
+        return True
+    finally:
+        amdsmi.amdsmi_shut_down()
 
 
 class QuickReduceRegime(Enum):
-    # Keep integer ids aligned with csrc/rocm/quickreduce/quick_reduce.h
     FP = 0
     INT8 = 1
     INT6 = 2
@@ -80,448 +107,394 @@ class QuickReduceRegime(Enum):
     NONE = 5
 
 
-KB = 1024
-MB = 1024 * KB
-
-
 class QuickAllReduce:
+    """One group-agreed, eager-only native QuickReduce communicator.
+
+    All ranks must construct and explicitly close this object in the same
+    order, including ranks that locally disable the optional accelerator.
+    Tensor dtype and element count follow the normal all-reduce contract.
+    """
+
     _SUPPORTED_WORLD_SIZES = [2, 4, 8]
     _SUPPORTED_DTYPES = [torch.float16, torch.bfloat16]
-    # The following data is based on kernel tests.
-    # In this order [FP, INT8, INT6, INT4, INT3].
     _QR_MIN_SIZE = {
         (torch.float16, 2): [1 * MB, 2 * MB, 2 * MB, 1 * MB, 1 * MB],
         (torch.float16, 4): [1 * MB, 16 * MB, 4 * MB, 2 * MB, 2 * MB],
         (torch.float16, 8): [16 * MB, 4 * MB, 4 * MB, 2 * MB, 2 * MB],
         (torch.bfloat16, 2): [2 * MB, 8 * MB, 8 * MB, 8 * MB, 8 * MB],
         (torch.bfloat16, 4): [8 * MB, 64 * MB, 64 * MB, 16 * MB, 16 * MB],
-        (torch.bfloat16, 8): [
-            16 * MB,
-            2048 * MB,
-            2048 * MB,
-            2048 * MB,
-            2048 * MB,
-        ],
+        (torch.bfloat16, 8): [16 * MB, 2048 * MB, 2048 * MB, 2048 * MB, 2048 * MB],
     }
 
-    def __init__(self, group: ProcessGroup, device: int | str | torch.device) -> None:
-        """Custom allreduce provides non-destructive acceleration and is
-        available for CUDA and ROCm MI300 series.
-
-        Custom quick allreduce leverages quantization for further
-        acceleration on ROCm. It currently supports Q8, Q6, Q4, and Q3
-        quantization formats and FP(float16, bfloat16). Q3 (INT3) is
-        restricted to TP2 (world_size == 2) due to poor performance on
-        larger world sizes.
-
-        Quick allreduce is designed as a complement to custom allreduce.
-        Its initialization requires even stricter conditions.
-
-        Only the ROCm MI300 series is supported for quick allreduce at
-        this time.
-
-        Args:
-            group: the process group to work on. If None, it will use the
-                default process group.
-            device: the device to bind the CustomAllreduce to. If None,
-                it will be bound to f"cuda:{local_rank}".
-        It is the caller's responsibility to make sure each communicator
-        is bind to a unique device, and all communicators in this group
-        are in the same node.
-
-        """
+    def __init__(
+        self,
+        group: ProcessGroup,
+        device: int | str | torch.device,
+        *,
+        enabled: bool = True,
+    ) -> None:
         self.disabled = True
-        self._flydsl_int4: Any = None
-
-        self._qr_ops = ops
+        self._ptr = 0
+        self._failed = False
+        self._capture_depth = 0
+        self._flydsl_int4 = None
         self._gfx1030_experimental = False
-
-        if (
-            current_platform.is_rocm()
-            and os.getenv(
-                "VLLM_ROCM_GFX1030_QUICK_REDUCE", "0"
-            )
-            == "1"
-        ):
-            try:
-                gcn_arch = getattr(
-                    torch.cuda.get_device_properties(0), "gcnArchName", ""
-                )
-            except Exception:
-                gcn_arch = ""
-
-            if "gfx1030" in gcn_arch:
-                self._qr_ops = _load_gfx1030_external_qr()
-                self._gfx1030_experimental = True
-                logger.warning_once(
-                    "Experimental gfx1030 QuickReduce native module active: %s",
-                    os.getenv(
-                        "VLLM_ROCM_GFX1030_QUICK_REDUCE_SO"
-                    ),
-                )
-
-        if not self._rocm_arch_available():
-            logger.debug(
-                "Custom quick allreduce is only supported on ROCm MI300 series."
-            )
-            return
-
-        if not quick_ar and not self._gfx1030_experimental:
-            # disable because of missing quick reduce library
-            # e.g. in a cuda environment
-            logger.info(
-                "Custom quick allreduce is disabled because "
-                "of missing custom quick allreduce library"
-            )
-            return
-
+        self._qr_ops: Any = None
         self.group = group
-        assert dist.get_backend(group) != dist.Backend.NCCL, (
-            "Custom quick allreduce should be attached to a non-NCCL group."
+        self.rank = dist.get_rank(group)
+        self.world_size = dist.get_world_size(group)
+        self.arch = ""
+        self.disabled_reason = "not initialized"
+        if dist.get_backend(group) != dist.Backend.GLOO:
+            raise ValueError("QuickReduce requires a registered Gloo control group")
+        if self.world_size == 1:
+            return
+
+        proposal = self._local_proposal(device, enabled)
+        proposals = self._exchange("eligibility", proposal)
+        reason = startup_rejection(proposals)
+        if reason:
+            self._disable(reason)
+            return
+        self._peer_ids = [p.device_id for p in proposals]
+        report = self._local_topology(proposal.profile)
+        reason = topology_rejection(
+            proposal.profile, self._exchange("topology", report)
         )
-        if not all(in_the_same_node_as(group, source_rank=0)):
-            # No need to initialize custom quick allreduce for
-            # multi-node case.
-            logger.warning(
-                "Custom quick allreduce is disabled because this "
-                "process group spans across nodes."
-            )
+        if reason:
+            self._disable(reason)
             return
-        rank = dist.get_rank(group=self.group)
-        world_size = dist.get_world_size(group=self.group)
-        self.rank = rank
-        self.world_size = world_size
-        if world_size == 1:
-            # No need to initialize QuickReduce for single GPU case.
-            return
-
-        if world_size not in QuickAllReduce._SUPPORTED_WORLD_SIZES:
-            logger.warning(
-                "Custom quick allreduce is disabled due to an "
-                "unsupported world size: %d. Supported world sizes: %s.",
-                world_size,
-                str(QuickAllReduce._SUPPORTED_WORLD_SIZES),
-            )
-            return
-
-        if isinstance(device, int):
-            device = torch.device(f"cuda:{device}")
-        elif isinstance(device, str):
-            device = torch.device(device)
-        assert isinstance(device, torch.device)
-        self.device = device
-
-        # device.index is a visible ordinal, not a logical local ID.
-        physical_device_id = current_platform.visible_device_id_to_physical_device_id(
-            device.index
-        )
-        tensor = torch.tensor([physical_device_id], dtype=torch.int, device="cpu")
-        gather_list = [
-            torch.tensor([0], dtype=torch.int, device="cpu")
-            for _ in range(self.world_size)
-        ]
-        dist.all_gather(gather_list, tensor, group=self.group)
-        physical_device_ids = [t.item() for t in gather_list]
-
-        # test nvlink first, this will filter out most of the cases
-        # where custom quick allreduce is not supported
-        # this checks hardware and driver support for NVLink
-        assert current_platform.is_cuda_alike()
-        self.fully_connected = current_platform.is_fully_connected(physical_device_ids)
-        if self.world_size > 2 and not self.fully_connected:
-            logger.debug(
-                "Custom quick allreduce is disabled because it's not supported "
-                "on more than two PCIe-only GPUs. "
-            )
-            return
-
+        self.fully_connected = all(item[1] for item in self._topology_reports)
         self.init_quick_all_reduce()
 
-    def init_quick_all_reduce(self):
-        # On RocM, bfloat16 kernels are slower than fp16
-        # due to slower match operations
-        # If environment variable is set to 1, we convert input to fp16
-        self.use_fp16_kernels = envs.VLLM_ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16
-        regime_str = envs.VLLM_ROCM_QUICK_REDUCE_QUANTIZATION
-        if regime_str not in QuickReduceRegime.__members__:
-            logger.warning(
-                "Custom quick allreduce:",
-                f"Invalid quantization level: {regime_str}. "
-                "Supported levels: "
-                f"{list(QuickReduceRegime.__members__.keys())}",
+    def _local_proposal(self, device, enabled: bool) -> QuickReduceProposal:
+        try:
+            if not current_platform.is_rocm():
+                raise RuntimeError("ROCm is unavailable")
+            self.device = torch.device(
+                f"cuda:{device}" if isinstance(device, int) else device
             )
-            return
-
-        if regime_str == "NONE":
-            logger.debug(
-                "Custom quick allreduce is disabled based "
-                "on env variable "
-                "VLLM_ROCM_QUICK_REDUCE_QUANTIZATION='NONE'"
-            )
-            return
-        self.qr_quant_level = QuickReduceRegime[regime_str]
-
-        # INT3 is only enabled for TP2 (world_size == 2).
-        # Kernel benchmarks show INT3 all-reduce on TP4/TP8 has poor
-        # performance (the extra ranks make the 3-bit codec's pack/unpack
-        # overhead outweigh the reduced communication volume), so INT3 is
-        # restricted to 2-GPU tensor parallelism. For TP4/TP8 use a wider
-        # codec (e.g. INT4) or NONE instead.
-        if self.qr_quant_level == QuickReduceRegime.INT3 and self.world_size != 2:
-            logger.warning(
-                "Custom quick allreduce is disabled: INT3 quantization is "
-                "only supported for TP2 (world_size == 2), but world_size "
-                "is %d. INT3 on TP4/TP8 is disabled due to poor kernel "
-                "performance. Use INT4/NONE for this world size.",
-                self.world_size,
-            )
-            return
-
-        self.qr_quantization_min_size = self._get_qr_quantization_min_size()
-        vllm_config = get_current_vllm_config_or_none()
-        if (
-            vllm_config is not None
-            and hasattr(vllm_config, "model_config")
-            and hasattr(vllm_config.model_config, "dtype")
-        ):
-            dtype = vllm_config.model_config.dtype
-            if dtype not in [torch.float16, torch.bfloat16]:
-                logger.debug(
-                    "Custom quick allreduce disabled: only supports "
-                    "float16 and float16, but get %s.",
-                    dtype,
+            if self.device.type != "cuda":
+                raise RuntimeError("QuickReduce requires a HIP device")
+            if self.device.index is None:
+                self.device = torch.device("cuda", torch.cuda.current_device())
+            self.arch = torch.cuda.get_device_properties(self.device).gcnArchName.split(
+                ":", 1
+            )[0]
+            self._gfx1030_experimental = self.arch == "gfx1030"
+            if not enabled or envs.VLLM_BATCH_INVARIANT:
+                raise RuntimeError("QuickReduce disabled by group configuration")
+            if self._gfx1030_experimental:
+                for name in (
+                    "ALU_DISABLE",
+                    "ALU_PLATFORM_COMPAT_ONLY",
+                    "ALU_DISABLE_QUICK_REDUCE",
+                ):
+                    if os.getenv(name, "0").strip().lower() not in (
+                        "",
+                        "0",
+                        "false",
+                        "no",
+                        "off",
+                    ):
+                        raise RuntimeError(f"{name} disables QuickReduce")
+                if os.getenv("VLLM_ROCM_GFX1030_QUICK_REDUCE", "0") != "1":
+                    raise RuntimeError("gfx1030 QuickReduce was not explicitly enabled")
+                self._qr_ops = _load_gfx1030_external_qr()
+                profile = GFX1030_PROFILE
+                binary = self._qr_ops.__file__
+            elif self.arch in ("gfx942", "gfx950"):
+                self._qr_ops = importlib.import_module("vllm._custom_ops")
+                profile = ROCM_PROFILE
+                _check_native_api(self._qr_ops, profile)
+                binary = importlib.import_module("vllm._C").__file__
+            else:
+                raise RuntimeError(f"unsupported QuickReduce architecture: {self.arch}")
+            config = self._read_config()
+            native_capacity = self._qr_ops.qr_max_size()
+            if (
+                type(native_capacity) is not int
+                or native_capacity <= 0
+                or config.max_bytes > native_capacity
+            ):
+                raise RuntimeError("QuickReduce capacity exceeds native byte limit")
+            reason = config.rejection(profile, self.world_size)
+            if reason:
+                raise RuntimeError(reason)
+            model = get_current_vllm_config_or_none()
+            if model is not None and model.model_config is not None:
+                supported = (
+                    [torch.float16]
+                    if self._gfx1030_experimental
+                    else self._SUPPORTED_DTYPES
                 )
-                return
+                if model.model_config.dtype not in supported:
+                    raise RuntimeError("model dtype is unsupported by QuickReduce")
+            self.qr_quant_level = QuickReduceRegime[config.regime]
+            self.use_fp16_kernels = config.cast_bf16
+            self.qr_max_size = config.max_bytes
+            self.qr_min_size = config.min_bytes
+            self.qr_quantization_min_size = config.quantization_min_bytes
+            return QuickReduceProposal(
+                rank=self.rank,
+                enabled=True,
+                arch=self.arch,
+                host_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+                device_id=self._qr_ops.qr_device_identity(self.device.index).lower(),
+                profile=profile,
+                abi=self._qr_ops.qr_abi_version(),
+                module_digest=_binary_digest(binary),
+                config=config,
+            )
+        except Exception as exc:
+            return QuickReduceProposal(
+                rank=self.rank,
+                enabled=False,
+                arch=self.arch,
+                reason=f"{type(exc).__name__}: {exc}",
+            )
 
-            if dtype == torch.bfloat16 and self.use_fp16_kernels:
-                logger.info(
-                    "Custom quick allreduce: BF16 inputs will be converted "
-                    "to FP16 to improve performance. set "
-                    "envs.VLLM_ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16=0 "
-                    "to turn off."
-                )
-
+    def _read_config(self) -> QuickReduceConfig:
+        regime = envs.VLLM_ROCM_QUICK_REDUCE_QUANTIZATION
         if self._gfx1030_experimental:
-            # Only the uncompressed FP16 profile has an existing gfx1030
-            # deployment baseline. BF16->FP16 can overflow finite BF16
-            # values; compressed codecs need their own numerical budgets.
-            # Do not apply the CDNA codec assumptions to this external ABI.
-            if self.qr_quant_level != QuickReduceRegime.FP:
-                logger.warning(
-                    "gfx1030 QuickReduce: only uncompressed FP is eligible "
-                    "pending numerical qualification; using RCCL."
+            # This profile has its own measured boundary and never narrows BF16.
+            return QuickReduceConfig(regime, False, GFX1030_MAX_BYTES, 0)
+        max_mb = envs.VLLM_ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB
+        max_bytes = self._qr_ops.qr_max_size() if max_mb is None else max_mb * MB
+        return QuickReduceConfig(
+            regime,
+            envs.VLLM_ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16,
+            max_bytes,
+            self._get_qr_min_size(max_bytes),
+            self._get_qr_quantization_min_size(),
+        )
+
+    def _local_topology(self, profile: str) -> tuple[bool, bool, str]:
+        try:
+            atomics = all(
+                self._qr_ops.qr_peer_access(self.device.index, peer)
+                for rank, peer in enumerate(self._peer_ids)
+                if rank != self.rank
+            )
+            if not atomics:
+                return False, False, "HIP peer access or native atomics unavailable"
+            needs_xgmi = profile == GFX1030_PROFILE or self.world_size > 2
+            xgmi = _full_xgmi_clique(self._peer_ids) if needs_xgmi else False
+            return True, xgmi, ""
+        except Exception as exc:
+            return False, False, f"topology probe failed: {exc}"
+
+    def _exchange(self, phase: str, value: Any) -> list[Any]:
+        received = [None] * self.world_size
+        try:
+            dist.all_gather_object(received, (phase, value), group=self.group)
+            if any(
+                not isinstance(item, tuple) or len(item) != 2 or item[0] != phase
+                for item in received
+            ):
+                raise RuntimeError(f"QuickReduce phase disagreement: {phase}")
+        except Exception:
+            self._failed = True
+            raise
+        values = [item[1] for item in received]
+        if phase == "topology":
+            self._topology_reports = values
+        return values
+
+    def _disable(self, reason: str) -> None:
+        self.disabled_reason = reason
+        self.disabled = True
+        logger.info("QuickReduce disabled for this group: %s; using RCCL.", reason)
+
+    def init_quick_all_reduce(self) -> None:
+        """Allocate/export locally, then agree before any IPC imports."""
+        handle = None
+        error = ""
+        try:
+            with torch.cuda.device(self.device):
+                self._ptr = self._qr_ops.init_custom_qr(
+                    self.rank, self.world_size, self.qr_max_size
                 )
-                return
-            self.use_fp16_kernels = False
-            # Measured TP4 FP16 router boundary on the gfx1030 XGMI clique:
-            # QUICK <= 327680 bytes; RCCL above the boundary.
-            qr_max_size = 327680
-            self.qr_max_size = qr_max_size
-            self.qr_min_size = 0
-            self._ptr = self._qr_ops.init_custom_qr(
-                self.rank, self.world_size, qr_max_size
-            )
-            logger.warning_once(
-                "gfx1030 QuickReduce router active: "
-                "QUICK <= 327680 bytes; RCCL above boundary."
-            )
-            self.create_shared_buffer()
-            self.disabled = False
+                if not self._ptr:
+                    raise RuntimeError("native QuickReduce returned a null handle")
+                handle = self._qr_ops.qr_get_handle(self._ptr)
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+        staged = self._exchange("allocate/export", (error, handle))
+        if any(item[0] for item in staged):
+            self._release()
+            self._disable("at least one rank could not allocate/export IPC buffers")
             return
-
-        # VLLM_ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB is specified in MB
-        qr_max_size = envs.VLLM_ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB
-        if qr_max_size is not None:
-            if qr_max_size < 1:
-                logger.info(
-                    "You should not set a max_size smaller than 1MB, which can "
-                    "lead to error or degradation to custom allreduce or rccl."
+        error = ""
+        try:
+            with torch.cuda.device(self.device):
+                self._qr_ops.qr_open_handles(
+                    self._ptr, [item[1] for item in staged], self._peer_ids
                 )
-            qr_max_size = qr_max_size * MB
-        effective_qr_max_size = (
-            qr_max_size if qr_max_size is not None else ops.qr_max_size()
-        )
-        qr_min_size = self._get_qr_min_size(effective_qr_max_size)
-        self._ptr = ops.init_custom_qr(self.rank, self.world_size, qr_max_size)
-        self.qr_max_size = effective_qr_max_size
-        self.qr_min_size = qr_min_size
-        if qr_min_size is not None:
-            logger.info(
-                "Custom quick allreduce: min size override = %d MB",
-                qr_min_size // MB,
-            )
-        if self.qr_quantization_min_size is not None:
-            logger.info(
-                "Custom quick allreduce: quantization codec threshold = %d KB",
-                self.qr_quantization_min_size // KB,
-            )
-        self.create_shared_buffer()
-        self._flydsl_int4 = self._init_flydsl_int4(vllm_config)
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+        if any(self._exchange("import", error)):
+            self._release()
+            self._disable("at least one rank could not import qualified IPC buffers")
+            return
+        # FlyDSL has a separate unversioned startup/collective contract. It must
+        # be qualified independently before joining this agreed native route.
+        self.disabled_reason = ""
         self.disabled = False
-
-    def _init_flydsl_int4(self, vllm_config) -> Any:
-        if (
-            self.qr_quant_level != QuickReduceRegime.INT4
-            or not rocm_aiter_ops.is_flydsl_quick_reduce_available()
-        ):
-            return None
-        flydsl_int4 = rocm_aiter_ops.create_flydsl_quick_all_reduce_int4(
-            group=self.group,
-            device=self.device,
-            rank=self.rank,
-            world_size=self.world_size,
-        )
-        # compile() runs a real all-reduce on every rank. It moves the JIT
-        # out of the first prefill and out of CUDA graph capture.
-        warmup = torch.empty(MB, dtype=torch.bfloat16, device=self.device)
-        flydsl_int4.compile(warmup, torch.empty_like(warmup))
-        torch.accelerator.synchronize(self.device)
-        logger.info(
-            "Using AITER FlyDSL INT4 QuickReduce for BF16 payloads; other "
-            "payloads use the HIP QuickReduce kernels."
-        )
-        if (
-            vllm_config is not None
-            and vllm_config.compilation_config.pass_config.fuse_allreduce_rms
-        ):
-            logger.warning_once(
-                "fuse_allreduce_rms is on, but FlyDSL QuickReduce has no fused "
-                "kernels yet: the payloads it takes run all-reduce plus a "
-                "separate RMSNorm, so the fusion does nothing for them."
-            )
-        return flydsl_int4
 
     @staticmethod
     def _get_qr_min_size(qr_max_size: int | None) -> int | None:
-        qr_min_size = envs.VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB
-        if qr_min_size is None:
+        value = envs.VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB
+        if value is None:
             return None
-        if qr_min_size < 0:
-            raise ValueError(
-                "VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB must be non-negative, "
-                f"got {qr_min_size}"
-            )
-        qr_min_size *= MB
-        if qr_max_size is not None and qr_min_size > qr_max_size:
-            raise ValueError(
-                "VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB must be less than or "
-                "equal to the effective QuickReduce max size"
-            )
-        return qr_min_size
+        if value < 0:
+            raise ValueError("QuickReduce minimum must be non-negative")
+        value *= MB
+        if qr_max_size is not None and value > qr_max_size:
+            raise ValueError("minimum exceeds effective QuickReduce max size")
+        return value
 
     @staticmethod
     def _get_qr_quantization_min_size() -> int | None:
-        quantization_min_size = envs.VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB
-        if quantization_min_size is None:
-            return None
-        if quantization_min_size < 0:
-            raise ValueError(
-                "VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB must be "
-                f"non-negative, got {quantization_min_size}"
-            )
-        return quantization_min_size * KB
+        value = envs.VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB
+        if value is not None and value < 0:
+            raise ValueError("QuickReduce quantization threshold must be non-negative")
+        return None if value is None else value * KB
 
-    def _rocm_arch_available(self):
-        if getattr(self, "_gfx1030_experimental", False):
-            return True
+    def _rocm_arch_available(self) -> bool:
+        return current_platform.is_rocm() and self.arch in (
+            "gfx1030",
+            "gfx942",
+            "gfx950",
+        )
 
-        if not current_platform.is_rocm():
-            return False
+    @property
+    def is_capturing(self) -> bool:
+        return self._capture_depth > 0
+
+    @contextmanager
+    def capture(self):
+        """Route both graph warmup and capture through the agreed RCCL path."""
+        self._capture_depth += 1
         try:
-            props = torch.cuda.get_device_properties(0)
-            gcn_arch = getattr(props, "gcnArchName", "")
-            supported_archs = ["gfx94", "gfx95"]
-            return any(gfx in gcn_arch for gfx in supported_archs)
-        except Exception as e:
-            logger.warning("Failed to determine ROCm for quick allreduce: %s", e)
-            return False
+            yield
+        finally:
+            self._capture_depth -= 1
 
-    def create_shared_buffer(self):
-        """Creates a shared buffer for quickreduce.
-        Has to be called after init_custom_qr
-        """
-        handle = self._qr_ops.qr_get_handle(self._ptr)
-        world_size = dist.get_world_size(group=self.group)
-        handles = [None] * world_size
-        dist.all_gather_object(handles, handle, group=self.group)
-        self._qr_ops.qr_open_handles(self._ptr, handles)
-
-    def should_quick_allreduce(self, inp: torch.Tensor):
-        """Check if quickreduce is available."""
-        if self.disabled:
+    def should_quick_allreduce(self, inp: torch.Tensor) -> bool:
+        if self._failed:
+            raise RuntimeError("QuickReduce communicator failed; restart the workers")
+        if self.disabled or self.is_capturing:
             return False
+        if inp.device != self.device or inp.layout != torch.strided:
+            raise ValueError("QuickReduce requires a dense tensor on its bound device")
+        with torch.cuda.device(self.device):
+            if torch.cuda.is_current_stream_capturing():
+                return False
         if inp.dtype not in self._SUPPORTED_DTYPES:
             return False
-        if getattr(self, "_gfx1030_experimental", False) and (
-            inp.dtype != torch.float16 or self.qr_quant_level != QuickReduceRegime.FP
-        ):
+        if self._gfx1030_experimental and inp.dtype != torch.float16:
             return False
-        inp_size = inp.numel() * inp.element_size()
-        # custom quick allreduce requires input byte size to be
-        # multiples of 16
-        if inp_size % 16 != 0:
+        size = inp.numel() * inp.element_size()
+        if size == 0 or size % 16:
             return False
-        if not is_weak_contiguous(inp):
-            return False
-        dtype = inp.dtype
-        if self.use_fp16_kernels:
-            dtype = torch.float16
-        min_size = self.qr_min_size
-        if min_size is None:
-            min_size = self._QR_MIN_SIZE[(dtype, self.world_size)][
+        dtype = torch.float16 if self.use_fp16_kernels else inp.dtype
+        minimum = self.qr_min_size
+        if minimum is None:
+            minimum = self._QR_MIN_SIZE[(dtype, self.world_size)][
                 self.qr_quant_level.value
             ]
-        return inp_size <= self.qr_max_size and inp_size >= min_size
+        # Local strides and pointer alignment must not select a different
+        # collective on one rank. Normalize them after agreeing on this route.
+        return minimum <= size <= self.qr_max_size
 
-    def quick_all_reduce(self, inp: torch.Tensor, *, out: torch.Tensor = None):
-        """Performs an out-of-place custom quick all reduce."""
-        # quick allreduce doesn't require a separate graph mode,
-        # as QR uses static IPC buffer.
-        if getattr(self, "_gfx1030_experimental", False) and not (
-            self.should_quick_allreduce(inp)
-        ):
-            raise RuntimeError("gfx1030 QuickReduce: input is not eligible for FP16 FP")
-        if out is None:
-            out = torch.empty_like(inp)
-        if self._use_flydsl_int4(inp):
-            self._flydsl_int4.allreduce(inp, out)
-            return out
-        self._qr_ops.qr_all_reduce(
-            self._ptr, inp, out, self._get_qr_quant_level(inp), self.use_fp16_kernels
-        )
-        return out
+    def quick_all_reduce(
+        self,
+        inp: torch.Tensor,
+        *,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if not self.should_quick_allreduce(inp):
+            raise RuntimeError("input is not eligible for eager QuickReduce")
+        try:
+            if out is not None and (
+                out.shape != inp.shape
+                or out.dtype != inp.dtype
+                or out.device != inp.device
+                or out.layout != torch.strided
+            ):
+                raise ValueError(
+                    "QuickReduce output must match input shape/dtype/device"
+                )
+            if out is not None and torch._C._overlaps(inp, out):
+                raise ValueError("QuickReduce input/output storage must not overlap")
+            normalized = inp.contiguous()
+            if normalized.data_ptr() % 16:
+                normalized = normalized.clone()
+            result = (
+                out
+                if (
+                    out is not None and out.is_contiguous() and out.data_ptr() % 16 == 0
+                )
+                else torch.empty(inp.shape, dtype=inp.dtype, device=inp.device)
+            )
+            with torch.cuda.device(self.device):
+                self._qr_ops.qr_all_reduce(
+                    self._ptr,
+                    normalized,
+                    result,
+                    self._get_qr_quant_level(inp),
+                    self.use_fp16_kernels,
+                )
+            if out is not None and out is not result:
+                out.copy_(result)
+                return out
+            return result
+        except Exception:
+            self._failed = True
+            raise
 
     def _use_flydsl_int4(self, inp: torch.Tensor) -> bool:
-        return (
-            self._flydsl_int4 is not None
-            and inp.dtype == torch.bfloat16
-            and inp.is_contiguous()
-            and inp.data_ptr() % 16 == 0
-            and self._get_qr_quant_level(inp) == QuickReduceRegime.INT4.value
-        )
+        return False
 
     def uses_flydsl_int4(self, inp: torch.Tensor) -> bool:
-        """Whether `all_reduce` runs `inp` through FlyDSL QuickReduce."""
-        return self.should_quick_allreduce(inp) and self._use_flydsl_int4(inp)
+        return False
 
     def _get_qr_quant_level(self, inp: torch.Tensor) -> int:
-        quantization_min_size = self.qr_quantization_min_size
-        if (
-            quantization_min_size is not None
-            and inp.numel() * inp.element_size() < quantization_min_size
-        ):
+        minimum = self.qr_quantization_min_size
+        if minimum is not None and inp.numel() * inp.element_size() < minimum:
             return QuickReduceRegime.FP.value
         return self.qr_quant_level.value
 
-    def close(self):
-        if self._flydsl_int4 is not None:
-            self._flydsl_int4.close()
-            self._flydsl_int4 = None
-        if not self.disabled and getattr(self, "_ptr", None):
-            if ops is not None:
-                self._qr_ops.qr_destroy(self._ptr)
-            self._ptr = 0
-            self.disabled = True
+    def _release(self) -> None:
+        # Every rank participates, including ranks whose allocation failed.
+        for phase, operation in (
+            ("quiesce", "qr_quiesce"),
+            ("close imports", "qr_close_peers"),
+            ("release exporter", "qr_destroy"),
+        ):
+            error = ""
+            try:
+                if self._ptr:
+                    with torch.cuda.device(self.device):
+                        getattr(self._qr_ops, operation)(self._ptr)
+                    if operation == "qr_destroy":
+                        self._ptr = 0
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
+            if any(self._exchange(phase, error)):
+                self._failed = True
+                raise RuntimeError(f"QuickReduce {phase} failed; workers must exit")
+        self.disabled = True
+
+    def close(self) -> None:
+        if self._failed:
+            # A failed peer may still be using exported storage. Process exit
+            # owns the remaining resources; a destructor cannot prove quiescence.
+            raise RuntimeError("failed QuickReduce communicator requires worker exit")
+        if not self.disabled:
+            self._release()
 
     def __del__(self):
-        self.close()
+        # Never perform a collective or release a peer's live exporter here.
+        pass

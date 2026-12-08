@@ -3512,12 +3512,38 @@ def qr_get_handle(fa: int) -> torch.Tensor:
     return torch.ops._C_custom_ar.qr_get_handle(fa)
 
 
-def qr_open_handles(fa: int, handles: list[torch.Tensor]) -> None:
-    return torch.ops._C_custom_ar.qr_open_handles(fa, handles)
+def qr_open_handles(
+    fa: int, handles: list[torch.Tensor], peer_bus_ids: list[str]
+) -> None:
+    return torch.ops._C_custom_ar.qr_open_handles(fa, handles, peer_bus_ids)
 
 
 def qr_max_size() -> int:
     return torch.ops._C_custom_ar.qr_max_size()
+
+
+def qr_abi_version() -> int:
+    return torch.ops._C_custom_ar.qr_abi_version()
+
+
+def qr_profile() -> str:
+    return torch.ops._C_custom_ar.qr_profile()
+
+
+def qr_device_identity(device: int) -> str:
+    return torch.ops._C_custom_ar.qr_device_identity(device)
+
+
+def qr_peer_access(device: int, peer_bus_id: str) -> bool:
+    return torch.ops._C_custom_ar.qr_peer_access(device, peer_bus_id)
+
+
+def qr_quiesce(fa: int) -> None:
+    torch.ops._C_custom_ar.qr_quiesce(fa)
+
+
+def qr_close_peers(fa: int) -> None:
+    torch.ops._C_custom_ar.qr_close_peers(fa)
 
 
 def sm100_cutlass_mla_decode(
