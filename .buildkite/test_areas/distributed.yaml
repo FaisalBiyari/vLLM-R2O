@@ -12,7 +12,11 @@ steps:
   source_file_dependencies:
   - vllm/distributed
   - "!vllm/distributed/kv_transfer/"
+  - vllm/_aiter_ops.py
+  - vllm/_custom_ops.py
   - tests/distributed
+  - csrc/rocm/quickreduce/
+  - experimental/gfx1030/quickreduce/
   commands:
   - pytest -v -s distributed/test_localization.py
   - pytest -v -s distributed/test_comm_ops.py
@@ -22,6 +26,9 @@ steps:
   - pytest -v -s distributed/test_shm_buffer.py
   - pytest -v -s distributed/test_shm_storage.py
   - pytest -v -s distributed/test_pipeline_partition.py
+  - pytest -v -s distributed/test_r2o_quickreduce_policy.py
+  - pytest -v -s distributed/test_r2o_quickreduce_startup.py
+  - pytest -v -s distributed/test_r2o_rocm_communicator.py
   mirror:
     amd:
       automatic_shard: true
@@ -34,13 +41,20 @@ steps:
       - image-build-amd
       source_file_dependencies:
       - vllm/distributed
+      - vllm/_aiter_ops.py
+      - vllm/_custom_ops.py
       - tests/distributed
       - vllm/platforms/rocm.py
+      - csrc/rocm/quickreduce/
+      - experimental/gfx1030/quickreduce/
       commands:
       - pytest -v -s distributed/test_comm_ops.py
       - pytest -v -s distributed/test_shm_broadcast.py
       - pytest -v -s distributed/test_shm_buffer.py
       - pytest -v -s distributed/test_shm_storage.py
+      - pytest -v -s distributed/test_r2o_quickreduce_policy.py
+      - pytest -v -s distributed/test_r2o_quickreduce_startup.py
+      - pytest -v -s distributed/test_r2o_rocm_communicator.py
 
 - label: ":nvidia: (L4) Sharded RDT Weight Transfer"
   key: sharded-rdt-weight-transfer

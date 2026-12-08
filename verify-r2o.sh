@@ -72,6 +72,33 @@ else
   bad "no GPUs visible (build-only environment? serving requires gfx1030)"
 fi
 
+echo "== 7. requested QuickReduce native interface =="
+if [ "${VLLM_ROCM_GFX1030_QUICK_REDUCE:-0}" = 1 ] || \
+   [ "${VLLM_ROCM_QUICK_REDUCE_QUANTIZATION:-NONE}" != NONE ]; then
+  if "$PY" - <<'PY'
+import os
+from vllm.distributed.device_communicators.quick_all_reduce import (
+    _check_native_api, _load_gfx1030_external_qr,
+)
+from vllm.distributed.device_communicators.quick_reduce_policy import ROCM_PROFILE
+
+if os.getenv("VLLM_ROCM_GFX1030_QUICK_REDUCE", "0") == "1":
+    native = _load_gfx1030_external_qr()
+else:
+    from vllm import _custom_ops as native
+    _check_native_api(native, ROCM_PROFILE)
+print(f"  QR ABI {native.qr_abi_version()}: {native.qr_profile()}")
+print(f"  native byte capacity: {native.qr_max_size()}")
+PY
+  then
+    ok "requested QuickReduce ABI 1 import (group and GPU qualification still required)"
+  else
+    bad "requested QuickReduce binary is incompatible; serving will use RCCL"
+  fi
+else
+  echo "  INFO  QuickReduce not requested; ROCm serving uses RCCL"
+fi
+
 echo
 echo "RESULT: $pass pass / $fail fail"
 echo "Runtime qualification is separate: check actual selected layer backends and"
