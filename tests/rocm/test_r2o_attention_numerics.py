@@ -149,7 +149,7 @@ def alu_backend(device):
     ("DEC", [513, 129], [1, 5]),
     ("DEC", [16385], [1]),
 ])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
 def test_alu_backend_dense_reference(device, alu_backend, monkeypatch,
                                      route, lengths, q_lengths, dtype):
     if route == "SPP" and dtype != torch.float16:
@@ -162,7 +162,7 @@ def test_alu_backend_dense_reference(device, alu_backend, monkeypatch,
         num_heads=hkv * gqa, head_size=dim, scale=scale, num_kv_heads=hkv,
         alibi_slopes=None, sliding_window=None, kv_cache_dtype="auto",
     )
-    native = alu_backend._C
+    native = impl._native
     calls = []
     for name in ("fwd_varlen", "dec"):
         original = getattr(native, name)

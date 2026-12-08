@@ -33,7 +33,9 @@ class AluLayerConfig(NamedTuple):
 
 
 def _enabled(name: str) -> bool:
-    return os.getenv(name, "").strip().lower() in ("1", "true", "yes", "on")
+    # Match the companion's disable semantics; an unknown nonempty value
+    # must not accidentally re-enable a disabled component.
+    return os.getenv(name, "").strip().lower() not in ("", "0", "false", "no", "off")
 
 
 def disabled_reason() -> str | None:
@@ -105,7 +107,10 @@ def load_native():
 def device_reason(device: torch.device) -> str | None:
     if not torch.version.hip or device.type != "cuda":
         return "ALU requires a ROCm GPU"
-    arch = torch.cuda.get_device_properties(device).gcnArchName.split(":", 1)[0]
+    try:
+        arch = torch.cuda.get_device_properties(device).gcnArchName.split(":", 1)[0]
+    except (RuntimeError, AttributeError, AssertionError, ValueError) as exc:
+        return f"ALU could not verify query device architecture: {exc}"
     if arch != "gfx1030":
         return f"ALU requires runtime-reported gfx1030, got {arch}"
     return None

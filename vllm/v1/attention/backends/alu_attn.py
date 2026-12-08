@@ -15,6 +15,7 @@ import os
 
 import torch
 
+from vllm import envs
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionType
 from vllm.v1.attention.backends.alu_policy import (
     KERNEL_PAGE_SIZES,
@@ -38,7 +39,6 @@ class AluAttentionBackend(TritonAttentionBackend):
     # attention semantics or BF16/quantized query support.
     supported_dtypes = list(SUPPORTED_DTYPES)
     supported_kv_cache_dtypes = list(SUPPORTED_CACHE_DTYPES)
-    supports_kv_cache_update_bypass = True
 
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None):
@@ -184,6 +184,7 @@ class AluAttentionImpl(TritonAttentionImpl):
             raise RuntimeError(reason)
         if (
             self.attn_type != AttentionType.DECODER
+            or envs.VLLM_BATCH_INVARIANT
             or self.num_heads <= 0 or self.num_kv_heads <= 0
             or self.num_heads > 65535 or self.num_kv_heads > 65535
             or self.num_heads % self.num_kv_heads
@@ -290,6 +291,13 @@ class AluAttentionImpl(TritonAttentionImpl):
                                     (query.shape[0], self.num_heads * self.head_size))
         ):
             return "output must be same-device, same-dtype contiguous query shape"
+        # Reject shared storage before a native call OR a dense result copy.
+        output_storage = output.untyped_storage().data_ptr()
+        if any(
+            output_storage == tensor.untyped_storage().data_ptr()
+            for tensor in (query, kv_cache, meta.query_start_loc, meta.seq_lens, table)
+        ):
+            return "output storage must not alias query, cache or metadata"
         # GPU metadata values are the runner's contract. Do not copy or inspect
         # them on the host, especially during graph capture/replay.
         return None
@@ -398,6 +406,11 @@ class AluAttentionImpl(TritonAttentionImpl):
             )
 
         if use_fresh_prefill and no_sliding_window:
+            if any(
+                output.untyped_storage().data_ptr() == t.untyped_storage().data_ptr()
+                for t in (key, value)
+            ):
+                raise RuntimeError("ALU_ATTN output storage must not alias key or value")
 
             num_actual_tokens = (
                 attn_metadata.num_actual_tokens
@@ -511,12 +524,14 @@ class AluAttentionImpl(TritonAttentionImpl):
                     f"q_len={q_len}, seq_len={seq_len}"
                 )
 
-            if q_len != attn_metadata.num_actual_tokens:
+            if (
+                attn_metadata.seq_lens.numel() != 1
+                or q_len != attn_metadata.num_actual_tokens
+                or q_len != attn_metadata.max_query_len
+                or seq_len > attn_metadata.max_seq_len
+            ):
                 raise RuntimeError(
-                    "ALU single-request prefill token-count mismatch: "
-                    f"q_len={q_len}, "
-                    f"num_actual_tokens="
-                    f"{attn_metadata.num_actual_tokens}"
+                    "ALU single-request prefill metadata disagrees with batch bounds"
                 )
 
             hs = self.head_size
