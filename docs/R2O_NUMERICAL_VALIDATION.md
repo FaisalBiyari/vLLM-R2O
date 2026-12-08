@@ -35,10 +35,11 @@
   Do not catch a failed native state-mutating launch and retry it.
 - External gfx1030 QuickReduce is restricted to uncompressed FP16 (FP);
   BF16 and compressed modes are not admitted until qualified. Existing FP16
-  serving configuration already selects FP. Upstream CDNA QuickReduce behavior
-  is unchanged. Hardware/peer atomic eligibility and synchronized rank-wide
-  fallback are separate Correction 5 gates; a numerical check alone does not
-  establish transport safety.
+  serving configuration already selects FP. Correction 5 subsequently adds
+  group agreement, native ABI and directed peer-atomic gates to both gfx1030
+  and built-in ROCm QR, and routes captured collectives to RCCL. See
+  [QuickReduce compatibility](R2O_QUICKREDUCE.md); a numerical check alone
+  does not establish transport safety.
 
 ## Regression commands
 
@@ -71,14 +72,14 @@ atomics**, including actual VM/bare-metal isolation and XGMI topology.
 A fully connected topology or a positive peer-access flag alone is insufficient.
 Use only an isolated, previously qualified local XGMI clique with no active
 inference jobs. Do not enable these tests on unsupported PCIe or VM mappings.
-Use the exact companion QuickReduce module selected for qualification:
+Use the exact rebuilt R2O ABI 1 QuickReduce module selected for qualification:
 
 ```bash
 # Set the actual installed module path, then run on a qualified clique.
 export VLLM_ROCM_GFX1030_QUICK_REDUCE_SO=/absolute/path/to/qualified_module.so
 R2O_TEST_COLLECTIVES=1 R2O_TEST_TP=2 python -m pytest -q \
   tests/rocm/test_r2o_collective_numerics.py
-# Repeat with R2O_TEST_TP=4 (and 8 only on a qualified eight-device clique).
+# Repeat the gfx1030 QR numerical cases with R2O_TEST_TP=4; QR TP8 is excluded.
 ```
 
 The collective tests compare actual native custom/quick reduction on each rank
@@ -87,6 +88,9 @@ unexpected fallback, hung or failed workers, modified inputs, nonfinite outputs
 and numerical mismatches are failures. The subprocess deadline bounds the test
 controller, not recovery of a GPU after a driver-level hang. Stop and diagnose
 any fault; do not repeatedly retry unsafe topology.
+The legacy custom-AR case is a standalone qualification test; Correction 5
+withholds legacy custom-AR/AITER IPC routes from ROCm serving. The separate
+LLM missing-module regression uses TP2 to match its test model's head geometry.
 
 ## Acceptance criteria
 
@@ -112,9 +116,11 @@ qualified configuration. Measure performance separately from the reference
 tests (which intentionally synchronize/copy).
 
 On a compatible gfx90a/MI250 or other stock architecture, verify that the
-R2O-specific dispatch restrictions do not change normal backend selection.
-Collective qualification on a non-peer-atomic system must verify safe RCCL
-fallback under Correction 5, not force a native collective.
+R2O-specific numerical dispatch restrictions preserve normal noncollective
+backend selection. Correction 5 separately changes ROCm collective routing:
+legacy custom-AR/AITER IPC is withheld, and architectures outside the supported
+QR profiles use RCCL. Collective qualification on a non-peer-atomic system
+must verify safe RCCL fallback, not force a native collective.
 
 The CPU arithmetic counterexamples establish why the three precision formulas
 needed correction. They do not constitute a native build or a GPU test.

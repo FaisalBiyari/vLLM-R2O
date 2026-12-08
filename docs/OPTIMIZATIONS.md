@@ -1,21 +1,26 @@
 # R2O Optimization Catalog (complete set, carried from 0.11.1 → 0.12.0)
 
-Every optimization R2O has ever shipped, where it lives, how to turn it on,
-and how to PROVE it engaged. Serve-script defaults below = the full set the
-lab runs in production.
+The historical optimization set, its implementation and its current eligibility
+gates. Serve-script requests do not override the compatibility and qualification
+checks described below.
 
 ## Hardware support matrix
 
 | Hardware | Status |
 |---|---|
-| Radeon Pro V620 / W6800X / W6900X, RX 6800 / 6800 XT / 6900 XT / 6900 XTX (**gfx1030 / Navi 21**) | ✅ **supported** — full optimization set |
+| Radeon Pro V620 / W6800X / W6900X, RX 6800 / 6800 XT / 6900 XT / 6900 XTX (**gfx1030 / Navi 21**) | Target family; each corrected component and collective topology requires qualification |
 | Other AMD RDNA2 (gfx1032/1034: RX 6600/6700) | ⚠️ kernels are gfx1030-tuned; expect partial/no engagement |
-| RDNA3/4, CDNA, NVIDIA, Intel, CPU | ➡️ builds and runs as stock vLLM; R2O paths do not engage (by design) |
+| RDNA3/4, CDNA, NVIDIA, Intel, CPU | gfx1030-specific paths remain off; built-in ROCm QR also follows Correction 5 |
 
-Verified in-lab: 4× W6800X (XGMI TP4) and 4× V620 (TP4). Reference model: Qwen3.8-27B (fp16 + GPTQ-4bit).
+Historical lab configurations: 4× W6800X (XGMI TP4) and 4× V620 (TP4).
+Reference model: Qwen3.8-27B (fp16 + GPTQ-4bit). These observations do not
+qualify the corrected source, native ABI or transport policy.
 
 **V620 topology note:** V620 cards behind a PLX switch **without atomic peer routing** (e.g. the x3130 topology) cannot use the custom collectives — launch with
 `VLLM_ROCM_GFX1030_QUICK_REDUCE=0 VLLM_ROCM_GFX1030_CUSTOM_AR=0` (plain RCCL; all other optimizations unaffected).
+Correction 5 enforces directed native-atomic and topology eligibility at startup
+even when QR is requested, and withholds legacy custom-AR/AITER IPC routes
+throughout ROCm serving.
 
 ## The switch set (env vars — all 8, exactly the 0.11.1 production list)
 
@@ -25,8 +30,8 @@ Verified in-lab: 4× W6800X (XGMI TP4) and 4× V620 (TP4). Reference model: Qwen
 | 2 | `VLLM_ROCM_USE_SKINNY_GEMM=1` | skinny GEMM family enable | this tree |
 | 3 | `VLLM_ROCM_GFX1030_WIDE_UA=1` | wide unified-attention tuning for RDNA2 (`triton_unified_attention`) | this tree |
 | 4 | `VLLM_ROCM_GFX1030_SPLITKV=1` | split-KV decode | this tree |
-| 5 | `VLLM_ROCM_GFX1030_CUSTOM_AR=1` | custom all-reduce for gfx1030 TP | this tree + vLLM 0.34 `--enable-custom-all-reduce` |
-| 6 | `VLLM_ROCM_GFX1030_QUICK_REDUCE=1` | quick-reduce TP collective (`qr_gfx1030_vllm034.so`) | **alu_attn wheel** (router + .so) |
+| 5 | `VLLM_ROCM_GFX1030_CUSTOM_AR=1` | historical gfx1030 custom AR request; withheld from serving by Correction 5 | RCCL fallback pending separate qualification |
+| 6 | `VLLM_ROCM_GFX1030_QUICK_REDUCE=1` | qualified eager FP16 TP2/TP4 QuickReduce, up to 327680 bytes | in-tree router + rebuilt R2O ABI 1 module; see [QuickReduce](R2O_QUICKREDUCE.md) |
 | 7 | `VLLM_TRITON_FORCE_FIRST_CONFIG=1` | deterministic Triton config (kills autotune variance) | this tree |
 | 8 | `VLLM_ROCM_GFX1030_GDN_STATIC_WINNERS=1` | GDN/Mamba static kernel winners (Qwen3.8 hybrid) | this tree dispatch + **alu_attn** GDN kernels |
 
@@ -43,23 +48,39 @@ Verified in-lab: 4× W6800X (XGMI TP4) and 4× V620 (TP4). Reference model: Qwen
 
 The eight switches above describe the original production profile. Native GPTQ graph eligibility remains a separate, default-off qualification gate. Current main also uses FP32 split-K accumulation, corrected attention addressing, boundary-aware Triton for packed GDN prefill and uncompressed FP16-only gfx1030 QuickReduce. See [numerical validation](R2O_NUMERICAL_VALIDATION.md); the historical measurements have not yet qualified these corrections.
 
+Correction 5 adds unanimous startup policy and binary agreement, directed peer
+access/native-atomic checks, explicit selected-device ownership and coordinated
+IPC teardown. ROCm serving withholds legacy CustomAllreduce and AITER IPC
+routes, including on CDNA; QR's peer checks do not certify their independent
+protocols. Rejected groups use RCCL. Both built-in ROCm and ALU platform
+selection use the in-tree policy.
+QR graph capture is withheld in favor of RCCL, including the built-in CDNA QR
+profile. See [QuickReduce compatibility and qualification](R2O_QUICKREDUCE.md)
+for supported architectures, fallback behavior and the pending hardware gates.
+
 ## Getting the `alu_attn` companion wheel
 
 The historical companion asset was published on this repository's Releases page
 (cp312, ROCm 10.1). Current main requires the explicit ABI checks described
 in [ALU compatibility](R2O_ALU_COMPATIBILITY.md); rebuild and qualify a
 compatible companion instead of assuming the old asset is suitable.
+QuickReduce has a separate R2O ABI 1 contract; a standalone ALU lifecycle ABI
+does not satisfy it. Rebuild QR from the corrected R2O source and qualify its
+exact binary before enabling the native collective.
 
 ## Proof of engagement (do this — don't trust boot lines)
 
-1. **Build gate**: `bash verify-r2o.sh` → nm symbols (`wvSplitK`, `gptq_gemm_rdna2`, `rdna2_graph_output_abi`, `gemma_rms_norm`)
+1. **Build gate**: `bash verify-r2o.sh` → nm symbols (`wvSplitK`, `gptq_gemm_rdna2`, `rdna2_graph_output_abi`, `gemma_rms_norm`) and the requested QuickReduce native ABI/profile. An import check does not qualify a physical collective.
 2. **Runtime gate**: verify selected layer backends, actual native kernel names in a trace, and QR router eligibility on each rank. A capability report or `ALU_DISPATCH_DEBUG=1` attempted-route count alone does not prove execution or correctness.
 3. **Correctness gate**: temp=0 known-answer probe (e.g. `17*23` → `391`) — throughput numbers on garbage output mean nothing
 4. Lab reference (2026-12-05, 4× W6800X XGMI, fp16, MTP:2): **51.5 t/s @ 1K**, 240K+ context decode OK, tool-calling OK
 
 ## Non-gfx1030 behavior
 
-All R2O CUDA/HIP kernels are `__gfx1030__`-guarded and the plugin claims only
-gfx1030 → on any other device everything degrades gracefully to stock vLLM.
-Building on a non-gfx1030 machine works (cross-compile `PYTORCH_ROCM_ARCH=gfx1030`),
-serving there gets you plain vLLM behavior.
+The gfx1030-specific native paths remain architecture-scoped. Correction 5
+also tightens the built-in QuickReduce contract on supported `gfx942`/`gfx950`
+devices, withholds legacy ROCm custom-AR/AITER IPC and uses RCCL during capture.
+Other architectures are not admitted to QuickReduce by a substring match or
+by examining a different GPU's properties.
+Cross-compilation with `PYTORCH_ROCM_ARCH=gfx1030` does not establish runtime
+compatibility; serving still checks each selected device and native component.

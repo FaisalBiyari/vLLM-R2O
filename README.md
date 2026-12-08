@@ -15,7 +15,13 @@ bash verify-r2o.sh                    # proves the R2O kernels are in the build 
 MODEL=/path/to/your-model bash serve.sh     # env-overridable: MODEL PORT TP GMU MTP NOYARN LOG
 ```
 
-⚠️ **Hardware reality:** every R2O kernel targets **gfx1030 / Navi 21** (RX 6800/6800 XT/6900 XT/6900 XTX, Radeon Pro V620/W6800X/W6900X). The build works on any Linux x86_64 PC; the *optimizations* engage only on gfx1030 — elsewhere you run stock vLLM. Full matrix + every optimization: **`docs/OPTIMIZATIONS.md`**.
+⚠️ **Hardware scope:** the R2O compute-kernel additions target **gfx1030 /
+Navi 21** (RX 6800/6800 XT/6900 XT/6900 XTX, Radeon Pro
+V620/W6800X/W6900X). Their architecture-specific dispatch remains restricted
+to that family. Correction 5 also changes collective routing across ROCm,
+including CDNA: QuickReduce requires group qualification, legacy custom-AR/AITER
+IPC is withheld, and graph capture uses RCCL. See the
+[optimization and hardware matrix](docs/OPTIMIZATIONS.md).
 
 The historical production profile sets all 8 optimization switches via `serve.sh`. Full acceleration requires a compatible `alu_attn` companion wheel; the installer consumes it via `--alu-wheel` (see step 12). Current main checks the native attention ABI before selecting ALU; the historical release asset is not evidence of compatibility.
 
@@ -42,8 +48,9 @@ The historical production profile sets all 8 optimization switches via `serve.sh
   `vllm/model_executor/kernels/linear/mixed_precision/rdna2_w4a16.py`).
 - **gfx1030 skinny-GEMM wvSplitK** — wave32 split-K GEMM path for decode.
 - **Gemma fused layer-norm** — `csrc/rocm/layernorm_gemma.cu` (Qwen3.8 norm path).
-- **Custom all-reduce / quick-reduce** — fast TP collectives on gfx1030
-  (`--enable-custom-all-reduce` on 0.34; QR `.so` ships inside the `alu_attn` wheel).
+- **QuickReduce with coordinated RCCL fallback** — optional gfx1030 eager
+  FP16 TP2/TP4 collectives using a rebuilt R2O ABI 1 module. Legacy ROCm
+  custom AR and AITER IPC are withheld from serving; captured collectives use RCCL.
 - **Independent native GPTQ outputs** (`rdna2_graph_keepalive.cuh`): the old global keepalive slots are retired; native GPTQ graph serving requires explicit qualification opt-in.
 - **Wide unified attention + split-KV** — attention tuning for RDNA2.
 - **Vendored `triton_kernels`** — shipped in-tree so the build never reaches out to git.
@@ -95,6 +102,24 @@ backend; explicitly selecting incompatible `ALU_ATTN` fails at selection.
 Uniform decode and verification graphs use paged device metadata, not captured
 eager prefill decisions. See [ALU compatibility and qualification](docs/R2O_ALU_COMPATIBILITY.md).
 
+### QuickReduce and distributed communication (current main)
+
+Correction 5 requires group-wide agreement on the exact QuickReduce native
+ABI, binary, configuration, distinct selected GPUs and every directed peer's
+access and native atomic support. The gfx1030 profile remains FP16-only,
+uncompressed, TP2/TP4 and at most 327680 bytes on a fully connected XGMI group.
+Missing or incompatible libraries and unsupported groups use RCCL consistently;
+native execution and collective-agreement failures propagate without retry.
+
+The ALU platform uses the same in-tree collective policy. Legacy ROCm custom
+AR and AITER IPC are withheld from serving until their independent protocols
+are qualified; this also affects CDNA. Graph capture uses RCCL for both QR
+profiles. These changes can affect performance and require fresh measurement.
+Old companion QR binaries do not satisfy the new R2O ABI 1 contract.
+Rebuild and qualify the exact native module before enabling QR. See
+[QuickReduce eligibility, lifecycle and qualification](docs/R2O_QUICKREDUCE.md).
+Native GPU, model and performance qualification remain pending.
+
 ## The optimization switches
 
 All are **environment variables** (see `serve.sh` for the full set). Key ones:
@@ -103,8 +128,8 @@ All are **environment variables** (see `serve.sh` for the full set). Key ones:
 VLLM_ROCM_GFX1030_WVSPLITK=1        # skinny-GEMM wvSplitK
 VLLM_ROCM_GFX1030_WIDE_UA=1         # wide unified attention
 VLLM_ROCM_GFX1030_SPLITKV=1         # split-KV
-VLLM_ROCM_GFX1030_CUSTOM_AR=1       # custom all-reduce
-VLLM_ROCM_GFX1030_QUICK_REDUCE=1    # quick-reduce (needs the .so from alu_attn)
+VLLM_ROCM_GFX1030_CUSTOM_AR=1       # historical request; withheld in current serving
+VLLM_ROCM_GFX1030_QUICK_REDUCE=1    # requests qualified QR; needs rebuilt R2O ABI 1 .so
 VLLM_ROCM_USE_SKINNY_GEMM=1         # skinny GEMM
 VLLM_TRITON_FORCE_FIRST_CONFIG=1    # deterministic Triton config
 ```
@@ -144,9 +169,9 @@ CCACHE_NOHASHDIR=true \
 python -m pip install /absolute/path/to/compatible_alu_attn.whl
 python -c "from vllm.v1.attention.backends.alu_policy import load_native; native, reason = load_native(); assert native is not None, reason"
 
-# 4) quick-reduce .so — on 0.12.0 the QR .so ships inside the alu_attn wheel
-#    (qr_gfx1030_vllm034.so); experimental/gfx1030/quickreduce/ keeps the source
-#    + build recipe for the from-scratch path.
+# 4) optional QuickReduce: rebuild experimental/gfx1030/quickreduce/ from this
+#    corrected source and qualify the resulting R2O ABI 1 module. Historical
+#    alu_attn QR libraries are not assumed compatible. See docs/R2O_QUICKREDUCE.md.
 
 # 5) verify the R2O kernels actually compiled in (must print > 0, not 0):
 python - <<'PY'
@@ -189,7 +214,7 @@ vllm/model_executor/kernels/linear/mixed_precision/rdna2_w4a16.py  # W4A16 dispa
 vllm/third_party/triton_kernels/         # vendored Triton kernels
 serve.sh                 # canonical 0.12.0 serve script (fp16, xgmi, MTP knob)
 install-r2o.sh           # one-command installer (venv + SDK + torch + fork-triton + build + gates)
-verify-r2o.sh            # post-install proof (nm kernel gates + switches + GPU visibility)
+verify-r2o.sh            # kernel symbols + switches + GPU visibility + requested QR ABI
 docs/OPTIMIZATIONS.md    # complete optimization catalog + hardware matrix + engagement proofs
 experimental/gfx1030/    # quick-reduce (src + build.sh) + provenance
 docker-r2o/              # ⚠ 0.11.0-generation image recipe (NOT re-validated on 0.34)
@@ -199,7 +224,8 @@ scripts/                 # per-host lab launch helpers (historical)
 
 ## Validate
 
-- `bash verify-r2o.sh` after install (static gates: symbols, modules, switches).
+- `bash verify-r2o.sh` after install (symbols, modules, switches and requested
+  QuickReduce native ABI/profile; physical collective qualification is separate).
 - Server comes up and ALU engagement is confirmed by **kernel names** in a
   trace/metrics (e.g. `gdn_dec_v4` / `m1_ksplit` present) or the ALU capability
   report lines (`ON`), not just boot lines.
