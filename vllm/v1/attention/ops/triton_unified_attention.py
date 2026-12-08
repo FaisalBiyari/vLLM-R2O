@@ -472,7 +472,11 @@ def kernel_unified_attention(
     )
 
     dim_mask = tl.where(offs_d < HEAD_SIZE, 1, 0).to(tl.int1)
-    query_mask_0 = tl.where(query_pos < cur_batch_query_len, 1, 0).to(tl.int1)
+    # A BLOCK_M not divisible by GQA (e.g. 64 / 6) has spare lanes.
+    # Never let them read or write the following query block's rows.
+    query_mask_0 = (offs_m // num_queries_per_kv < q_block_local_len) & (
+        query_pos < cur_batch_query_len
+    )
     query_mask_1 = tl.where(query_offset_1 < num_query_heads, 1, 0).to(tl.int1)
 
     # Q : (BLOCK_M, HEAD_SIZE_PADDED)

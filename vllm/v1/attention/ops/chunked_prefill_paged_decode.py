@@ -112,7 +112,7 @@ def kernel_paged_attention_2d(
         cur_batch_in_all_start_index = tl.load(query_start_len_ptr + seq_idx)
         cur_batch_in_all_stop_index = tl.load(query_start_len_ptr + seq_idx + 1)
         cur_batch_query_len = cur_batch_in_all_stop_index - cur_batch_in_all_start_index
-        if cur_batch_query_len > 1:
+        if cur_batch_query_len != 1:
             return
     else:
         cur_batch_in_all_start_index = seq_idx
@@ -175,8 +175,13 @@ def kernel_paged_attention_2d(
         # from logical blocks to physical blocks
         abs_token_idx = start_n + offs_n
         l_block_idx = abs_token_idx // PHYSICAL_BLOCK_SIZE
-        # Vectorized loading of physical block IDs
-        p_block_idx = tl.load(block_tables_ptr + block_table_offset + l_block_idx)
+        # Mask logical IDs too: a compute tile may extend beyond the last
+        # allocated physical page even though subsequent KV loads are masked.
+        p_block_idx = tl.load(
+            block_tables_ptr + block_table_offset + l_block_idx,
+            mask=abs_token_idx < seq_len,
+            other=0,
+        )
         internal_offsets = abs_token_idx % PHYSICAL_BLOCK_SIZE
 
         # 5D addressing logic of K
@@ -530,6 +535,9 @@ def chunked_prefill_paged_decode(
             and sinks is None
             and output_scale is None
             and "fp8" not in kv_cache_dtype
+            and key_cache.dtype == value_cache.dtype == query.dtype
+            and not use_interleaved_v_cache
+            and causal
         )
         if use_splitkv_decode:
             paged_attention_2d_splitkv_decode(
@@ -652,7 +660,7 @@ def kernel_paged_attention_2d_splitkv(
         cur_batch_in_all_start_index = tl.load(query_start_len_ptr + seq_idx)
         cur_batch_in_all_stop_index = tl.load(query_start_len_ptr + seq_idx + 1)
         cur_batch_query_len = cur_batch_in_all_stop_index - cur_batch_in_all_start_index
-        if cur_batch_query_len > 1:
+        if cur_batch_query_len != 1:
             return
     else:
         cur_batch_in_all_start_index = seq_idx
@@ -693,9 +701,13 @@ def kernel_paged_attention_2d_splitkv(
     for start_n in tl.range(split_start, split_end, BLOCK_SIZE):
         abs_token_idx = start_n + offs_n
         l_block_idx = abs_token_idx // PHYSICAL_BLOCK_SIZE
-        p_block_idx = tl.load(block_tables_ptr + block_table_offset + l_block_idx)
-        internal_offsets = abs_token_idx % PHYSICAL_BLOCK_SIZE
         token_mask = abs_token_idx < split_end
+        p_block_idx = tl.load(
+            block_tables_ptr + block_table_offset + l_block_idx,
+            mask=token_mask,
+            other=0,
+        )
+        internal_offsets = abs_token_idx % PHYSICAL_BLOCK_SIZE
 
         # Should use stride_k_cache_4 = 1 and stride_k_cache_3 = x here
         # to make triton compiler happy.
@@ -803,7 +815,7 @@ def kernel_paged_attention_2d_splitkv_reduce(
         cur_batch_in_all_start_index = tl.load(query_start_len_ptr + seq_idx)
         cur_batch_in_all_stop_index = tl.load(query_start_len_ptr + seq_idx + 1)
         cur_batch_query_len = cur_batch_in_all_stop_index - cur_batch_in_all_start_index
-        if cur_batch_query_len > 1:
+        if cur_batch_query_len != 1:
             return
     else:
         cur_batch_in_all_start_index = seq_idx
@@ -1015,6 +1027,8 @@ def paged_attention_2d_splitkv_decode(
             max_num_splits,
         )
 
+    if actual_max_splits <= 0:
+        raise ValueError("actual_max_splits must be positive")
     if actual_max_splits > max_num_splits:
         raise ValueError(
             f"actual_max_splits ({actual_max_splits}) must be <= "
@@ -1063,8 +1077,9 @@ def paged_attention_2d_splitkv_decode(
             query_start_len_ptr=query_start_loc,
             USE_SINKS=False,
             USE_FP8=False,
-            # 0.34 kernel gained this constexpr; non-interleaved layout = 1
-            INTERLEAVED_V_PACK_FACTOR=1,
+            # Standard [page, head, dim, token] V layout is stride-based.
+            # A positive pack factor selects the interleaved addressing path.
+            INTERLEAVED_V_PACK_FACTOR=0,
         )
         return output
 

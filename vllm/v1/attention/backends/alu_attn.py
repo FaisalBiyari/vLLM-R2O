@@ -640,15 +640,14 @@ class AluAttentionImpl(TritonAttentionImpl):
                 attn_metadata.block_table.shape[1]
             )
 
-            needed_pages = min(
-                needed_pages,
-                num_pages,
-                table_width,
-            )
-
-            if needed_pages <= 0:
+            # Never silently truncate the gather while passing the original
+            # seq_len to the dense kernel. That changes attention semantics
+            # and can read beyond the materialized K/V tensors.
+            if not 0 < needed_pages <= min(num_pages, table_width):
                 raise RuntimeError(
-                    "ALU paged-prefill resolved zero KV pages"
+                    "ALU paged-prefill cache/table cannot cover seq_len: "
+                    f"need {needed_pages} pages, cache={num_pages}, "
+                    f"table={table_width}"
                 )
 
             # Physical page IDs stay GPU-resident.
