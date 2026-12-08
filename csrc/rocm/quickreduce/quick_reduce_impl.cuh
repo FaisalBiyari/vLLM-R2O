@@ -761,6 +761,7 @@ struct AllReduceTwoshot {
       codec.send(send_buffer, &tA[r * Codec::kRankAtoms]);
     }
 
+    __threadfence_system();
     __syncthreads();
     if (thread < kWorldSize) {
       int r = thread;
@@ -802,6 +803,7 @@ struct AllReduceTwoshot {
       codec.send(send_buffer, tR);
     }
 
+    __threadfence_system();
     __syncthreads();
     if (thread < kWorldSize) {
       int r = thread;

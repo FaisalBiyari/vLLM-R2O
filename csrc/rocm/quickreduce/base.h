@@ -62,13 +62,21 @@ __quickreduce_device_inline__ __host__ unsigned long divceil(unsigned long x,
   return ((x + y - 1) / y);
 }
 
+#if defined(__gfx1030__)
+static constexpr uint32_t kQuickReduceBufferResourceConfig = 0x31027000U;
+#else
+static constexpr uint32_t kQuickReduceBufferResourceConfig = 0x00020000U;
+#endif
+
 union BufferResource {
   __quickreduce_device_inline__ constexpr BufferResource()
-      : config(0x00020000U) {}
+      : config(kQuickReduceBufferResourceConfig) {}
 
   __quickreduce_device_inline__ constexpr BufferResource(void* buffer_address,
                                                          uint32_t buffer_size)
-      : address(buffer_address), range(buffer_size), config(0x00020000U) {}
+      : address(buffer_address),
+        range(buffer_size),
+        config(kQuickReduceBufferResourceConfig) {}
 
   int32x4_t descriptor;
   struct {
@@ -360,12 +368,13 @@ __quickreduce_device_inline__ int group_abs_max(int32x4_t atom) {
 
 __quickreduce_device_inline__ void set_sync_flag(uint32_t* flag_ptr,
                                                  uint32_t flag) {
-  __atomic_store_n(flag_ptr, flag, __ATOMIC_RELEASE);
+  __hip_atomic_store(flag_ptr, flag, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
 __quickreduce_device_inline__ void wait_sync_flag(uint32_t* flag_ptr,
                                                   uint32_t flag) {
-  while (__atomic_load_n(flag_ptr, __ATOMIC_RELAXED) != flag) {
+  while (__hip_atomic_load(flag_ptr, __ATOMIC_ACQUIRE,
+                           __HIP_MEMORY_SCOPE_SYSTEM) != flag) {
   }
 }
 

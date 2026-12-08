@@ -1,5 +1,10 @@
 #pragma once
 
+#include <algorithm>
+#include <cstdio>
+#include <limits>
+#include <optional>
+#include <stdexcept>
 #include <vector>
 #include <hip/hip_runtime.h>
 #include "quick_reduce_impl.cuh"
@@ -27,8 +32,8 @@ allreduce_prototype_twoshot(T const* A, T* B, uint32_t N, uint32_t num_blocks,
   int block = blockIdx.x;
   int grid = gridDim.x;
 
-  // Load this block's counter from device memory and advance it on-device,
-  // so the color keeps changing across graph replays instead of being frozen.
+  // Each slot advances once per tile. The two-phase handshake prevents a
+  // peer from lapping a slot, so unsigned wrap differs from its predecessor.
   uint32_t flag_color = d_flag_counters[blockIdx.x];
 
   while (block < num_blocks) {
@@ -50,21 +55,21 @@ allreduce_prototype_twoshot(T const* A, T* B, uint32_t N, uint32_t num_blocks,
     hipLaunchKernelGGL((allreduce_prototype_twoshot<AllReduceKernel, T>),   \
                        dim3(grid), dim3(kBlockTwoShot), 0, stream, A, B, N, \
                        num_blocks, rank, dbuffer_list, data_offset,         \
-                       d_flag_counters, this->kMaxProblemSize);             \
+                       d_flag_counters, this->phase_buffer_bytes);          \
   } else if (world_size == 4) {                                             \
     using LineCodec = __codec<T, 4>;                                        \
     using AllReduceKernel = AllReduceTwoshot<T, LineCodec, cast_bf2half>;   \
     hipLaunchKernelGGL((allreduce_prototype_twoshot<AllReduceKernel, T>),   \
                        dim3(grid), dim3(kBlockTwoShot), 0, stream, A, B, N, \
                        num_blocks, rank, dbuffer_list, data_offset,         \
-                       d_flag_counters, this->kMaxProblemSize);             \
+                       d_flag_counters, this->phase_buffer_bytes);          \
   } else if (world_size == 8) {                                             \
     using LineCodec = __codec<T, 8>;                                        \
     using AllReduceKernel = AllReduceTwoshot<T, LineCodec, cast_bf2half>;   \
     hipLaunchKernelGGL((allreduce_prototype_twoshot<AllReduceKernel, T>),   \
                        dim3(grid), dim3(kBlockTwoShot), 0, stream, A, B, N, \
                        num_blocks, rank, dbuffer_list, data_offset,         \
-                       d_flag_counters, this->kMaxProblemSize);             \
+                       d_flag_counters, this->phase_buffer_bytes);          \
   }
 
 // INT3 only retains good performance on TP2 (world_size == 2). On TP4/TP8
@@ -77,7 +82,7 @@ allreduce_prototype_twoshot(T const* A, T* B, uint32_t N, uint32_t num_blocks,
     hipLaunchKernelGGL((allreduce_prototype_twoshot<AllReduceKernel, T>),   \
                        dim3(grid), dim3(kBlockTwoShot), 0, stream, A, B, N, \
                        num_blocks, rank, dbuffer_list, data_offset,         \
-                       d_flag_counters, this->kMaxProblemSize);             \
+                       d_flag_counters, this->phase_buffer_bytes);          \
   } else {                                                                  \
     throw std::runtime_error(                                               \
         "INT3 quick all-reduce is only supported for world_size == 2 "      \
@@ -94,148 +99,209 @@ enum QuickReduceQuantLevel {
 };
 
 struct DeviceComms {
-  // Max problem size is 2GB (in bytes) or half of uint32_t max value.
-  int64_t kMaxProblemSize =
-      static_cast<int64_t>(std::numeric_limits<int32_t>::max()) + 1;
+  static constexpr int64_t kDefaultMaxBytes = int64_t{1} << 31;
+  static constexpr int kMaxWorldSize = 8;
 
-  // Max TP-8
-  static int constexpr kMaxWorldSize = 8;
-
+  int64_t kMaxProblemSize = kDefaultMaxBytes;
+  int64_t phase_buffer_bytes = 0;
   bool initialized = false;
+  bool peers_open = false;
+  bool stream_bound = false;
+  bool launched = false;
+  bool event_recorded = false;
+  bool poisoned = false;
+  int device_index = -1;
+  int world_size = 1;
+  int rank = 0;
+  hipStream_t stream = nullptr;
+  hipEvent_t completion = nullptr;
   uint32_t* d_flag_counters = nullptr;
-  int world_size;
-  int rank;
-
-  uint8_t* dbuffer;
-  uint8_t** dbuffer_list;
-  hipIpcMemHandle_t buffer_ipc_handle;
-  std::vector<hipIpcMemHandle_t> all_buffer_ipc_handles;
+  uint8_t* dbuffer = nullptr;
+  uint8_t** dbuffer_list = nullptr;
+  hipIpcMemHandle_t buffer_ipc_handle{};
   std::vector<uint8_t*> buffer_list;
-  uint32_t data_offset;
+  uint32_t data_offset = 0;
 
-  DeviceComms() : initialized(false), world_size(1), rank(0) {}
-  ~DeviceComms() { destroy(); }
+  DeviceComms() = default;
+  DeviceComms(const DeviceComms&) = delete;
+  DeviceComms& operator=(const DeviceComms&) = delete;
 
-  void init(int world_size, int rank,
-            std::optional<int64_t> max_problem_size = std::nullopt) {
-    destroy();
-    this->world_size = world_size;
-    this->rank = rank;
-    if (max_problem_size.has_value() && max_problem_size.value() > 0) {
-      this->kMaxProblemSize = max_problem_size.value();
+  // Live contexts remain in the registry until explicit coordinated teardown.
+  // This destructor normally only runs after destroy(), or failed local init.
+  ~DeviceComms() noexcept { release_local_noexcept(); }
+
+  void init(int size, int local_rank, std::optional<int64_t> max_bytes) {
+    if (size != 2 && size != 4 && size != 8) {
+      throw std::invalid_argument("QuickReduce: world size must be 2, 4 or 8");
     }
-    // Allocate buffer size for worst case: F16 2-stage buffer.
-    uint32_t flags_buffer_size =
+    if (local_rank < 0 || local_rank >= size) {
+      throw std::invalid_argument("QuickReduce: invalid rank");
+    }
+    kMaxProblemSize = max_bytes.value_or(kDefaultMaxBytes);
+    if (kMaxProblemSize <= 0 || kMaxProblemSize > kDefaultMaxBytes ||
+        kMaxProblemSize % 16 != 0) {
+      throw std::invalid_argument(
+          "QuickReduce: capacity must be a positive multiple of 16 bytes "
+          "and at most 2 GiB");
+    }
+    HIP_CHECK(hipGetDevice(&device_index));
+    world_size = size;
+    rank = local_rank;
+    buffer_list.assign(world_size, nullptr);
+    const int64_t flags_bytes =
         2 * world_size * kMaxNumBlocks * sizeof(uint32_t);
-    static int64_t data_buffer_size = 2 * this->kMaxProblemSize;
-    int64_t total_buffer_size = flags_buffer_size + data_buffer_size;
-    data_offset = flags_buffer_size;
-    HIP_CHECK(hipExtMallocWithFlags((void**)&dbuffer, total_buffer_size,
-                                    hipDeviceMallocUncached));
-
-    // Clear the flags buffer.
-    HIP_CHECK(hipMemset(dbuffer, 0, flags_buffer_size));
-
-    // One flag-color counter per block, advanced by the kernel. Start at 1
-    // to stay clear of the flags buffer we just zeroed.
+    phase_buffer_bytes =
+        ((kMaxProblemSize + kTileSize - 1) / kTileSize) * kTileSize;
+    const int64_t total_bytes = flags_bytes + 2 * phase_buffer_bytes;
+    data_offset = static_cast<uint32_t>(flags_bytes);
+    HIP_CHECK(hipExtMallocWithFlags(
+        reinterpret_cast<void**>(&dbuffer), total_bytes, hipDeviceMallocUncached));
+    HIP_CHECK(hipMemset(dbuffer, 0, flags_bytes));
     HIP_CHECK(hipMalloc(&d_flag_counters, kMaxNumBlocks * sizeof(uint32_t)));
-    {
-      std::vector<uint32_t> init_color(kMaxNumBlocks, 1u);
-      HIP_CHECK(hipMemcpy(d_flag_counters, init_color.data(),
-                          kMaxNumBlocks * sizeof(uint32_t),
-                          hipMemcpyHostToDevice));
-    }
-
-    // Device-side list of IPC buffers.
-    buffer_list.resize(world_size);
+    const std::vector<uint32_t> initial_colors(kMaxNumBlocks, 1u);
+    HIP_CHECK(hipMemcpy(d_flag_counters, initial_colors.data(),
+                        kMaxNumBlocks * sizeof(uint32_t), hipMemcpyHostToDevice));
     HIP_CHECK(hipMalloc(&dbuffer_list, world_size * sizeof(uint8_t*)));
-
-    // Create IPC handles for rank's communication buffer.
-    all_buffer_ipc_handles.resize(world_size);
     HIP_CHECK(hipIpcGetMemHandle(&buffer_ipc_handle, dbuffer));
-
+    HIP_CHECK(hipEventCreateWithFlags(&completion, hipEventDisableTiming));
     initialized = true;
   }
-  int get_world_size() { return world_size; }
-  int get_rank() { return rank; }
-  bool status() { return initialized; }
-  hipIpcMemHandle_t const get_handle() { return buffer_ipc_handle; }
+
+  void open_ipc_handles(const std::vector<hipIpcMemHandle_t>& handles) {
+    if (!initialized || peers_open || has_imports() ||
+        handles.size() != static_cast<size_t>(world_size)) {
+      throw std::runtime_error("QuickReduce: invalid IPC initialization state");
+    }
+    for (int i = 0; i < world_size; ++i) {
+      if (i == rank) {
+        buffer_list[i] = dbuffer;
+      } else {
+        HIP_CHECK(hipIpcOpenMemHandle(
+            reinterpret_cast<void**>(&buffer_list[i]), handles[i],
+            hipIpcMemLazyEnablePeerAccess));
+      }
+    }
+    HIP_CHECK(hipMemcpy(dbuffer_list, buffer_list.data(),
+                        world_size * sizeof(uint8_t*), hipMemcpyHostToDevice));
+    peers_open = true;
+  }
+
+  bool has_imports() const {
+    for (int i = 0; i < static_cast<int>(buffer_list.size()); ++i) {
+      if (i != rank && buffer_list[i] != nullptr) return true;
+    }
+    return false;
+  }
+
+  void quiesce() {
+    if (!launched) return;
+    if (event_recorded) {
+      HIP_CHECK(hipEventSynchronize(completion));
+    } else {
+      HIP_CHECK(hipStreamSynchronize(stream));
+    }
+    launched = false;
+  }
+
+  void close_peers() {
+    quiesce();
+    peers_open = false;
+    hipError_t first_error = hipSuccess;
+    for (int i = 0; i < static_cast<int>(buffer_list.size()); ++i) {
+      if (i == rank || buffer_list[i] == nullptr) continue;
+      const hipError_t error = hipIpcCloseMemHandle(buffer_list[i]);
+      if (error == hipSuccess) {
+        buffer_list[i] = nullptr;
+      } else if (first_error == hipSuccess) {
+        first_error = error;
+      }
+    }
+    HIP_CHECK(first_error);
+  }
 
   void destroy() {
-    // Allocated before `initialized` flips true, so free it on its own guard
-    // to avoid a leak if init fails partway through.
-    if (d_flag_counters) {
+    quiesce();
+    if (has_imports()) {
+      throw std::runtime_error(
+          "QuickReduce: close peer mappings before destroying the exporter");
+    }
+    if (d_flag_counters != nullptr) {
       HIP_CHECK(hipFree(d_flag_counters));
       d_flag_counters = nullptr;
     }
-    if (initialized) {
-      for (int i = 0; i < world_size; i++) {
-        if (i != rank) {
-          HIP_CHECK(hipIpcCloseMemHandle(dbuffer_list[i]));
-        }
-      }
-
-      HIP_CHECK(hipFree(dbuffer));
+    if (dbuffer_list != nullptr) {
       HIP_CHECK(hipFree(dbuffer_list));
-
-      initialized = false;
+      dbuffer_list = nullptr;
     }
+    if (dbuffer != nullptr) {
+      HIP_CHECK(hipFree(dbuffer));
+      dbuffer = nullptr;
+    }
+    if (completion != nullptr) {
+      HIP_CHECK(hipEventDestroy(completion));
+      completion = nullptr;
+    }
+    initialized = false;
+    peers_open = false;
   }
 
-  void open_ipc_handles(std::vector<hipIpcMemHandle_t> const& ipc_handles) {
-    assert(ipc_handles.size() == all_buffer_ipc_handles.size());
-    for (int i = 0; i < world_size; i++) {
-      all_buffer_ipc_handles[i] = ipc_handles[i];
+  void release_local_noexcept() noexcept {
+    if (has_imports() || launched) return;
+    int previous_device = -1;
+    if (device_index >= 0) {
+      if (hipGetDevice(&previous_device) != hipSuccess ||
+          hipSetDevice(device_index) != hipSuccess) return;
     }
-
-    // Open device memory access to the IPC communication buffers.
-    // Note: For our own rank, we do not need to open a handle.
-    for (int i = 0; i < world_size; i++) {
-      if (i != rank) {
-        HIP_CHECK(hipIpcOpenMemHandle((void**)&buffer_list[i],
-                                      all_buffer_ipc_handles[i],
-                                      hipIpcMemLazyEnablePeerAccess));
-      } else {
-        buffer_list[i] = dbuffer;
-      }
-    }
-
-    HIP_CHECK(hipMemcpy(dbuffer_list, buffer_list.data(),
-                        world_size * sizeof(uint8_t*), hipMemcpyHostToDevice));
+    if (d_flag_counters != nullptr) (void)hipFree(d_flag_counters);
+    if (dbuffer_list != nullptr) (void)hipFree(dbuffer_list);
+    if (dbuffer != nullptr) (void)hipFree(dbuffer);
+    if (completion != nullptr) (void)hipEventDestroy(completion);
+    if (previous_device >= 0) (void)hipSetDevice(previous_device);
   }
 
   template <typename T, bool cast_bf2half>
   void allreduce(T const* A, T* B, uint32_t N, int quant_level,
-                 hipStream_t stream) {
-    if (world_size != 2 && world_size != 4 && world_size != 8) {
-      throw std::runtime_error("All Reduce not supported for world_size = " +
-                               std::to_string(world_size));
+                 hipStream_t current_stream) {
+    if (!initialized || !peers_open || poisoned) {
+      throw std::runtime_error("QuickReduce: communicator is not ready");
     }
-
-    // Configuration.
-    uint32_t msg_size = N * sizeof(T);
-    uint32_t num_blocks = divceil(msg_size, kTileSize);
-    uint32_t grid = min(kMaxNumBlocks, num_blocks);
-    auto quant_level_ = static_cast<QuickReduceQuantLevel>(quant_level);
-    switch (quant_level_) {
-      case QuickReduceQuantLevel::INT8:
-        TWOSHOT_DISPATCH(CodecQ8)
-        break;
-      case QuickReduceQuantLevel::INT6:
-        TWOSHOT_DISPATCH(CodecQ6)
-        break;
-      case QuickReduceQuantLevel::INT4:
-        TWOSHOT_DISPATCH(CodecQ4)
-        break;
-      case QuickReduceQuantLevel::INT3:
-        TWOSHOT_DISPATCH_TP2_ONLY(CodecQ3)
-        break;
-      default:
-        TWOSHOT_DISPATCH(CodecFP)
-        break;
+    if (stream_bound && stream != current_stream) {
+      throw std::runtime_error("QuickReduce: changing streams is not supported");
     }
-    HIP_CHECK(cudaGetLastError());
+    stream = current_stream;
+    stream_bound = true;
+    launched = true;
+    event_recorded = false;
+    const uint32_t msg_size = N * sizeof(T);
+    const uint32_t num_blocks = divceil(msg_size, kTileSize);
+    const uint32_t grid = std::min<uint32_t>(kMaxNumBlocks, num_blocks);
+    try {
+      switch (quant_level) {
+        case QuickReduceQuantLevel::F16:
+          TWOSHOT_DISPATCH(CodecFP)
+          break;
+        case QuickReduceQuantLevel::INT8:
+          TWOSHOT_DISPATCH(CodecQ8)
+          break;
+        case QuickReduceQuantLevel::INT6:
+          TWOSHOT_DISPATCH(CodecQ6)
+          break;
+        case QuickReduceQuantLevel::INT4:
+          TWOSHOT_DISPATCH(CodecQ4)
+          break;
+        case QuickReduceQuantLevel::INT3:
+          TWOSHOT_DISPATCH_TP2_ONLY(CodecQ3)
+          break;
+        default:
+          throw std::invalid_argument("QuickReduce: invalid codec");
+      }
+      HIP_CHECK(hipGetLastError());
+      HIP_CHECK(hipEventRecord(completion, stream));
+      event_recorded = true;
+    } catch (...) {
+      poisoned = true;
+      throw;
+    }
   }
 };
-
 }  // namespace quickreduce

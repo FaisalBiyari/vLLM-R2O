@@ -4,6 +4,7 @@
 #include <torch/version.h>
 
 #include <optional>
+#include <string>
 #include <vector>
 
 #ifdef USE_ROCM
@@ -13,10 +14,17 @@ fptr_t init_custom_qr(int64_t rank, int64_t world_size,
                       std::optional<int64_t> qr_max_size = std::nullopt);
 void qr_destroy(fptr_t _fa);
 torch::Tensor qr_get_handle(fptr_t _fa);
-void qr_open_handles(fptr_t _fa, const std::vector<torch::Tensor>& handles);
+void qr_open_handles(fptr_t _fa, const std::vector<torch::Tensor>& handles,
+                     const std::vector<std::string>& peer_bus_ids);
+void qr_quiesce(fptr_t _fa);
+void qr_close_peers(fptr_t _fa);
 void qr_all_reduce(fptr_t _fa, torch::Tensor& inp, torch::Tensor& out,
                    int64_t quant_level, bool cast_bf2half = false);
 int64_t qr_max_size();
+int64_t qr_abi_version();
+std::string qr_profile();
+std::string qr_device_identity(int64_t device);
+bool qr_peer_access(int64_t device, const std::string& peer_bus_id);
 #endif
 
 // Note on op signatures:
@@ -33,7 +41,7 @@ int64_t qr_max_size();
 TORCH_LIBRARY_FRAGMENT(CONCAT(TORCH_EXTENSION_NAME, _custom_ar), custom_ar) {
   // Quick Reduce all-reduce kernels (ROCm-only; stays on legacy _C).
   custom_ar.def(
-      "qr_all_reduce(int fa, Tensor inp, Tensor out, int quant_level, bool "
+      "qr_all_reduce(int fa, Tensor inp, Tensor(a!) out, int quant_level, bool "
       "cast_bf2half) -> ()");
   custom_ar.impl("qr_all_reduce", torch::kCUDA, &qr_all_reduce);
 
@@ -41,10 +49,17 @@ TORCH_LIBRARY_FRAGMENT(CONCAT(TORCH_EXTENSION_NAME, _custom_ar), custom_ar) {
   custom_ar.def("qr_destroy", &qr_destroy);
   custom_ar.def("qr_get_handle", &qr_get_handle);
 
-  custom_ar.def("qr_open_handles(int _fa, Tensor[](b!) handles) -> ()");
+  custom_ar.def(
+      "qr_open_handles(int _fa, Tensor[] handles, str[] peer_bus_ids) -> ()");
   custom_ar.impl("qr_open_handles", torch::kCPU, &qr_open_handles);
 
   custom_ar.def("qr_max_size", &qr_max_size);
+  custom_ar.def("qr_abi_version", &qr_abi_version);
+  custom_ar.def("qr_profile", &qr_profile);
+  custom_ar.def("qr_device_identity", &qr_device_identity);
+  custom_ar.def("qr_peer_access", &qr_peer_access);
+  custom_ar.def("qr_quiesce", &qr_quiesce);
+  custom_ar.def("qr_close_peers", &qr_close_peers);
 }
 #endif
 
