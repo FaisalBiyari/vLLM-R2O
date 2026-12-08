@@ -314,20 +314,46 @@ def chunk_gated_delta_rule_fwd_h(
     H = u.shape[-2]
     BT = chunk_size
 
-    # R2O: ALU gdn_prefill drop-in (packed-B, fp16, K=V=128, BT=64, natural-log).
+    # The companion ABI has no sequence-boundary argument. A one-time
+    # check of a previous cu_seqlens tensor cannot establish the semantics
+    # of later packed batches (or graph replay). Admit only dense B=1.
+    # Packed input remains on the boundary-aware Triton implementation.
     global _ALU_GDN_PREFILL_CALL_N
     _alu_prefill_ok = (
-        _ALU_GDN_PREFILL is not None and gk is None
-        and not use_exp2 and K == 128 and V == 128 and BT == 64
-        and k.dtype == torch.float16 and g is not None and g.dtype == torch.float32
-        and B == 1 and (cu_seqlens is None or cu_seqlens.numel() == 2)
+        _ALU_GDN_PREFILL is not None
+        and gk is None
+        and not use_exp2
+        and K == V == 128
+        and BT == 64
+        and B == 1
+        and T > 0
+        and Hg > 0
+        and H > 0
+        and H % Hg == 0
+        and cu_seqlens is None
+        and chunk_indices is None
+        and chunk_offsets is None
+        and k.is_cuda
+        and torch.version.hip is not None
+        and torch.cuda.get_device_properties(k.device).gcnArchName.split(":")[0]
+        == "gfx1030"
+        and g is not None
+        and g.dtype == torch.float32
+        and g.shape == (B, T, H)
+        and w.shape == (B, T, H, K)
+        and u.shape == (B, T, H, V)
+        and all(t.dtype == torch.float16 for t in (k, w, u))
+        and all(t.device == k.device and t.is_contiguous() for t in (k, w, u, g))
+        and (
+            initial_state is None
+            or (
+                initial_state.shape == (B, H, V, K)
+                and initial_state.device == k.device
+                and initial_state.dtype in (torch.float16, torch.bfloat16, torch.float32)
+                and initial_state.is_contiguous()
+            )
+        )
     )
-    if _alu_prefill_ok and _ALU_GDN_PREFILL_CALL_N == 0 and cu_seqlens is not None:
-        # one-time invariant check (sync): [0, T] packed single-sequence
-        _cs1 = int(cu_seqlens[1])
-        if _cs1 != T or int(cu_seqlens[0]) != 0:
-            _alu_prefill_ok = False
-            print(f"[R2O-GDN-PREFILL-ALU] invariant fail: cu_seqlens[1]={_cs1} T={T} -> Triton fallback", flush=True)
     if _alu_prefill_ok:
         if _ALU_GDN_PREFILL_CALL_N == 0:
             print(f"[R2O-GDN-PREFILL-ALU] ACTIVE: first call B={B} T={T} H={H} Hg={Hg} K={K} V={V} "

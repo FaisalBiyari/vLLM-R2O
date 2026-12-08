@@ -2313,7 +2313,48 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         _gdn_alu_mode = os.environ.get("VLLM_ROCM_GFX1030_GDN_ALU", "0")
         if _gdn_alu_mode in ("1", "2"):
             _gdn_alu_fn = _ALU_GDN if _gdn_alu_mode == "1" else _ALU_GDN_V4
-            if _gdn_alu_fn is not None:
+            # The native ABI interprets activations as FP16 and recurrent
+            # state as FP32 [slots, HV, V, K]. Do not reinterpret BF16 or
+            # dispatch a different head/state layout through this kernel.
+            _gdn_alu_compatible = (
+                _gdn_alu_fn is not None
+                and torch.version.hip is not None
+                and mixed_qkv_non_spec.is_cuda
+                and torch.cuda.get_device_properties(
+                    mixed_qkv_non_spec.device
+                ).gcnArchName.split(":")[0] == "gfx1030"
+                and self.head_k_dim == self.head_v_dim == 128
+                and mixed_qkv_non_spec.ndim == 2
+                and all(
+                    t.dtype == torch.float16
+                    for t in (mixed_qkv_non_spec, a, b, out_buf)
+                )
+                and ssm_state.dtype == torch.float32
+                and ssm_state.ndim == 4
+                and ssm_state.shape[1:] == (out_buf.shape[2], 128, 128)
+                and out_buf.shape[-1] == 128
+                and ssm_state.stride(-1) == 1
+                and ssm_state.stride(-2) == 128
+                and ssm_state.stride(-3) == 128 * 128
+                and out_buf.stride(-1) == 1
+                and out_buf.stride(-2) == 128
+                and all(t.stride(-1) == 1 for t in (mixed_qkv_non_spec, a, b))
+                and _gdn_alu_idx.dtype == torch.int32
+                and _gdn_alu_idx.ndim == 1
+                and _gdn_alu_idx.is_contiguous()
+                and _gdn_alu_idx.numel() == num_actual_tokens
+                and all(
+                    t.device == mixed_qkv_non_spec.device
+                    for t in (a, b, out_buf, ssm_state, _gdn_alu_idx,
+                              self.A_log, self.dt_bias)
+                )
+                and all(
+                    t.dtype in (torch.float16, torch.float32)
+                    and t.is_contiguous()
+                    for t in (self.A_log, self.dt_bias)
+                )
+            )
+            if _gdn_alu_compatible:
                 global _ALU_GDN_CALL_N
                 _ALU_GDN_CALL_N += 1
                 if _ALU_GDN_CALL_N == 1:
