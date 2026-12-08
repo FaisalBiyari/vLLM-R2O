@@ -10,8 +10,10 @@ operations write into frozen capture storage. Global capture/freeze flags were
 not tied to an actual graph and could be left in the wrong state on errors.
 
 The new native output ABI (version 2) allocates and zero-initializes an
-independently owned PyTorch tensor for every native GPTQ call. The HIP kernel
-math, split-K selection, tile geometry and atomic accumulation remain unchanged.
+independently owned PyTorch tensor for every native GPTQ call. Correction 2
+preserved the original kernel arithmetic; Correction 3 subsequently changes
+split-K accumulation to FP32 with one final FP16 cast while retaining the tile
+geometry and selection. See [numerical validation](R2O_NUMERICAL_VALIDATION.md).
 PyTorch's allocator can recycle storage after its legitimate lifetime, while
 live tensors retain ownership. During capture PyTorch allocates from the
 appropriate graph-private pool. There are no static output tensors, unbounded

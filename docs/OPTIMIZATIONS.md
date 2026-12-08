@@ -41,7 +41,7 @@ Verified in-lab: 4× W6800X (XGMI TP4) and 4× V620 (TP4). Reference model: Qwen
 - **MTP speculative decoding**: `serve.sh MTP=K` (`MTP=0` off) — works with the full set above
 - **quick-reduce sources + provenance**: `experimental/gfx1030/quickreduce/`
 
-The eight switches above describe the original production profile. Native GPTQ graph eligibility is a separate, default-off qualification gate on current main; it does not change the eight existing switches.
+The eight switches above describe the original production profile. Native GPTQ graph eligibility remains a separate, default-off qualification gate. Current main also uses FP32 split-K accumulation, corrected attention addressing, boundary-aware Triton for packed GDN prefill and uncompressed FP16-only gfx1030 QuickReduce. See [numerical validation](R2O_NUMERICAL_VALIDATION.md); the historical measurements have not yet qualified these corrections.
 
 ## Getting the `alu_attn` companion wheel
 

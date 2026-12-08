@@ -69,6 +69,20 @@ reference serving path, are not disabled by this GPTQ-specific gate. See
 [graph safety and acceptance criteria](docs/R2O_GRAPH_SAFETY.md).
 The earlier release measurements do not qualify the new allocator behavior.
 
+### Numerical qualification (current main)
+
+Correction 3 fixes GPTQ scale rounding, FP32 split-K accumulation, fused
+Gemma RMSNorm residual precision, attention tile/cache addressing and GDN
+sequence/precision dispatch. Native GPTQ now accumulates split partials in
+FP32 and casts the final result once to FP16. Packed GDN prefill uses the
+boundary-aware Triton implementation; native ALU dense GDN prefill remains
+available for the supported dense layout. External gfx1030 QuickReduce is
+limited to uncompressed FP16 pending additional codec qualification.
+
+See [numerical validation and acceptance gates](docs/R2O_NUMERICAL_VALIDATION.md).
+Historical serving benchmarks do not establish the performance or correctness
+of the corrected source. Rebuild and qualify the exact current commit.
+
 ## The optimization switches
 
 All are **environment variables** (see `serve.sh` for the full set). Key ones:
