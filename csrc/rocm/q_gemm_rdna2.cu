@@ -303,7 +303,7 @@ void launch_gemm_q4(const T* a, const uint32_t* b_q_weight,
 //   b_q_weight[K/8, N]          uint32 (already shuffled via gptq_shuffle)
 //   b_qzeros  [groups, N/8]     uint32 (packed 4-bit zeros)
 //   b_scales  [groups, N]       half
-//   b_g_idx   [K] or empty      int32 (act-order permutation; empty=identity)
+//   b_g_idx   empty             act-order is unsupported by R2O
 //   use_v2_format                bool   (true = GPTQv2, no +1 zero offset)
 //
 // Output:
@@ -312,53 +312,33 @@ void launch_gemm_q4(const T* a, const uint32_t* b_q_weight,
 torch::Tensor gptq_gemm_rdna2(torch::Tensor a, torch::Tensor b_q_weight,
                               torch::Tensor b_qzeros, torch::Tensor b_scales,
                               torch::Tensor b_g_idx, bool use_v2_format) {
-  TORCH_CHECK(a.is_cuda(), "a must be a CUDA/HIP tensor");
-  TORCH_CHECK(b_q_weight.is_cuda(), "b_q_weight must be a CUDA/HIP tensor");
-  TORCH_CHECK(b_qzeros.is_cuda(), "b_qzeros must be a CUDA/HIP tensor");
-  TORCH_CHECK(b_scales.is_cuda(), "b_scales must be a CUDA/HIP tensor");
-  TORCH_CHECK(a.dim() == 2, "a must be 2D [M, K]");
-  TORCH_CHECK(b_q_weight.dim() == 2, "b_q_weight must be 2D [K/8, N]");
-  TORCH_CHECK(a.scalar_type() == torch::kHalf,
-              "gptq_gemm_rdna2 only supports fp16");
-  TORCH_CHECK(a.scalar_type() == b_scales.scalar_type(),
-              "b_scales dtype must match a");
-  // The kernel indexes a_row[offset_k + t] with a stride-1 assumption; a
-  // non-contiguous activation (strided view at TP>2) reads the wrong data.
+  const auto shape = vllm::gptq_rdna2::validate_rdna2_gptq(
+      a, b_q_weight, b_qzeros, b_scales, b_g_idx);
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(a));
+  const int size_m = shape.m, size_k = shape.k;
+  const int size_n = shape.n, groups = shape.groups;
+  if (size_m == 0) {
+    return torch::empty({0, size_n}, a.options());
+  }
+  // Preserve support for strided activations; packed weights are validated
+  // instead of copying them on every decode step.
   if (!a.is_contiguous()) {
     a = a.contiguous();
   }
-
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(a));
   auto stream = at::cuda::getCurrentCUDAStream();
-
-  int size_m = (int)a.size(0);
-  int size_k = (int)a.size(1);
-  int size_n = (int)b_q_weight.size(1);
-  int groups = (int)b_qzeros.size(0);
-
-  TORCH_CHECK(b_q_weight.size(0) * 8 == size_k,
-              "b_q_weight first dim must be K/8");
-  TORCH_CHECK(b_scales.size(0) == groups,
-              "b_scales must have same group count as qzeros");
-  TORCH_CHECK(b_scales.size(1) == size_n, "b_scales last dim must be N");
-  TORCH_CHECK(size_n % 8 == 0, "N must be a multiple of 8 (64-bit atomic CAS)");
 
   auto opts = torch::TensorOptions().dtype(a.dtype()).device(a.device());
   static Rdna2PersistBuf g_gemm_c;
   at::Tensor c = rdna2_persist_zeros(g_gemm_c, {size_m, size_n}, opts);
 
-  const int* g_idx_ptr = nullptr;
-  if (!b_g_idx.device().is_meta() && b_g_idx.numel() > 0) {
-    TORCH_CHECK(b_g_idx.scalar_type() == torch::kInt32,
-                "b_g_idx must be int32");
-    g_idx_ptr = (const int*)b_g_idx.data_ptr();
-  }
-
   vllm::gptq_rdna2::launch_gemm_q4<half>(
       (const half*)a.data_ptr(), (const uint32_t*)b_q_weight.data_ptr(),
       (const uint32_t*)b_qzeros.data_ptr(), (const half*)b_scales.data_ptr(),
-      g_idx_ptr, (half*)c.data_ptr(), size_m, size_n, size_k, groups,
+      nullptr, (half*)c.data_ptr(), size_m, size_n, size_k, groups,
       use_v2_format, stream);
+  const auto launch_error = hipGetLastError();
+  TORCH_CHECK(launch_error == hipSuccess, "RDNA2 GPTQ decode launch failed: ",
+              hipGetErrorString(launch_error));
 
   return rdna2_keep_if_capturing(c);
 }

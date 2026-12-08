@@ -162,6 +162,7 @@ class RDNA2W4A16LinearKernel(MPLinearKernel):
         if not (
             hasattr(torch.ops, "_rocm_C")
             and hasattr(torch.ops._rocm_C, "gptq_gemm_rdna2")
+            and hasattr(torch.ops._rocm_C, "gptq_gemm_rdna2_prefill")
         ):
             return (
                 False,
@@ -178,11 +179,20 @@ class RDNA2W4A16LinearKernel(MPLinearKernel):
                 f"RDNA2 W4A16 kernel; supported: {cls.SUPPORTED_QUANT_TYPES}",
             )
 
-        if c.group_size <= 0:
+        if c.group_size < 32 or c.group_size % 32 != 0:
             return (
                 False,
-                "RDNA2 W4A16 kernel does not support channelwise quantization",
+                "RDNA2 W4A16 requires a positive group size divisible by 32",
             )
+
+        k, n = c.partition_weight_shape
+        if k <= 0 or k % 32 != 0 or k % c.group_size != 0 or n <= 0:
+            return (
+                False,
+                "RDNA2 W4A16 requires positive tile-aligned rank-local K/N",
+            )
+        if (k // 8) * n > 2**31 - 1 or (k // c.group_size) * n > 2**31 - 1:
+            return False, "RDNA2 W4A16 packed shapes exceed int32 indexing limits"
 
         if c.full_weight_shape[0] % c.group_size != 0:
             return (

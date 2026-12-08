@@ -14,6 +14,8 @@
 #define _Q_GEMM_RDNA2_COMMON_CUH
 
 #include <cstdint>
+#include <limits>
+#include <torch/all.h>
 
 #include <hip/hip_fp16.h>
 
@@ -21,6 +23,67 @@
 
 namespace vllm {
 namespace gptq_rdna2 {
+
+// Host-side contract shared by both public GPTQ entry points. The kernels
+// use int32 indexing, vectorized int4 weight loads and 32-wide K steps.
+// Do not inspect GPU data or synchronize in this hot path.
+struct Rdna2GemmShape {
+  int m, k, n, groups;
+};
+
+inline Rdna2GemmShape validate_rdna2_gptq(
+    const at::Tensor& a, const at::Tensor& qweight,
+    const at::Tensor& qzeros, const at::Tensor& scales,
+    const at::Tensor& g_idx) {
+  TORCH_CHECK(a.is_cuda() && qweight.is_cuda() && qzeros.is_cuda() &&
+                  scales.is_cuda(),
+              "RDNA2 GPTQ: all input/weight tensors must be CUDA/HIP");
+  TORCH_CHECK(qweight.device() == a.device() && qzeros.device() == a.device() &&
+                  scales.device() == a.device(),
+              "RDNA2 GPTQ: tensors must be on the same device");
+  TORCH_CHECK(a.dim() == 2 && qweight.dim() == 2 && qzeros.dim() == 2 &&
+                  scales.dim() == 2,
+              "RDNA2 GPTQ: activation, weight, zeros and scales must be 2D");
+  TORCH_CHECK(a.scalar_type() == at::kHalf &&
+                  scales.scalar_type() == at::kHalf,
+              "RDNA2 GPTQ: activation and scales must be fp16");
+  TORCH_CHECK(qweight.scalar_type() == at::kInt &&
+                  qzeros.scalar_type() == at::kInt,
+              "RDNA2 GPTQ: packed weight and zeros must be int32");
+  TORCH_CHECK(qweight.is_contiguous() && qzeros.is_contiguous() &&
+                  scales.is_contiguous(),
+              "RDNA2 GPTQ: packed weight, zeros and scales must be contiguous");
+  const int64_t m = a.size(0), k = a.size(1), n = qweight.size(1);
+  const int64_t groups = qzeros.size(0);
+  TORCH_CHECK(k > 0 && k % 32 == 0,
+              "RDNA2 GPTQ: K must be positive and divisible by 32");
+  TORCH_CHECK(n > 0 && n % 8 == 0,
+              "RDNA2 GPTQ: N must be positive and divisible by 8");
+  TORCH_CHECK(groups > 0 && k % groups == 0,
+              "RDNA2 GPTQ: group count must be positive and divide K");
+  const int64_t group_size = k / groups;
+  TORCH_CHECK(group_size >= 32 && group_size % 32 == 0,
+              "RDNA2 GPTQ: group_size must be a positive multiple of 32");
+  TORCH_CHECK(qweight.size(0) == k / 8 &&
+                  qzeros.size(1) == n / 8 &&
+                  scales.size(0) == groups && scales.size(1) == n,
+              "RDNA2 GPTQ: inconsistent packed weight/zeros/scales shapes");
+  // The production GPTQv1 dispatch rejects desc_act; accepting an unchecked
+  // device permutation here would allow out-of-range activation reads.
+  TORCH_CHECK(g_idx.numel() == 0,
+              "RDNA2 GPTQ: nonempty g_idx (act-order) is unsupported");
+  constexpr int64_t limit = std::numeric_limits<int>::max();
+  // Leave room for the largest tile's ceil-div and padded LDS stride.
+  TORCH_CHECK(m <= limit - 2048 && k <= limit - 2048 && n <= limit - 2048 &&
+                  m <= limit / k && m <= limit / n &&
+                  k / 8 <= limit / n && groups <= limit / n,
+              "RDNA2 GPTQ: shape exceeds int32 indexing limits");
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(qweight.data_ptr()) % 16 == 0,
+              "RDNA2 GPTQ: packed weight must be 16-byte aligned");
+  return {static_cast<int>(m), static_cast<int>(k), static_cast<int>(n),
+          static_cast<int>(groups)};
+}
+
 
 // Type-generic zero — half in HIP/ROCm has a converting constructor from
 // float, but going through __float2half_rn is the unambiguously correct

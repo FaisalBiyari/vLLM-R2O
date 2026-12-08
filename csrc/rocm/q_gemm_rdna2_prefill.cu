@@ -400,13 +400,19 @@ inline void launch_for_config(
   constexpr int M_TILE = Config::M_TILE;
   constexpr int LDS_PAD = Config::LDS_PAD;
 
+  // Debug overrides must obey the same bounds as automatically chosen splits.
+  TORCH_CHECK(split_k > 0 && split_k <= 65535 && size_k % split_k == 0 &&
+                  (size_k / split_k) % Config::K_STEP == 0,
+              "RDNA2 GPTQ prefill: split_k must divide K in whole K_STEP tiles");
   const int zero_offset = use_v2_format ? 0 : 1;
   dim3 block(Config::THREADS);
   dim3 grid((size_n + N_TILE - 1) / N_TILE, (size_m + M_TILE - 1) / M_TILE,
             split_k);
   const int k_per_split = size_k / split_k;
   const int lds_k_stride = ((k_per_split + LDS_PAD + 7) / 8) * 8;
-  const size_t shmem = M_TILE * lds_k_stride * sizeof(half);
+  const size_t shmem = static_cast<size_t>(M_TILE) * lds_k_stride * sizeof(half);
+  TORCH_CHECK(shmem <= 64 * 1024,
+              "RDNA2 GPTQ prefill: split_k exceeds the 64 KiB LDS budget");
 
   switch (k_per_split) {
     case 256:
@@ -635,43 +641,36 @@ void launch_dispatch(
 torch::Tensor gptq_gemm_rdna2_prefill(
     torch::Tensor a, torch::Tensor b_q_weight, torch::Tensor b_qzeros,
     torch::Tensor b_scales, torch::Tensor b_g_idx, bool use_v2_format) {
-  TORCH_CHECK(a.is_cuda(), "a must be a CUDA/HIP tensor");
-  TORCH_CHECK(b_q_weight.is_cuda(), "b_q_weight must be a CUDA/HIP tensor");
-  TORCH_CHECK(b_qzeros.is_cuda(), "b_qzeros must be a CUDA/HIP tensor");
-  TORCH_CHECK(b_scales.is_cuda(), "b_scales must be a CUDA/HIP tensor");
-  TORCH_CHECK(a.dim() == 2, "a must be 2D [M, K]");
-  TORCH_CHECK(b_q_weight.dim() == 2, "b_q_weight must be 2D [K/8, N]");
-  TORCH_CHECK(a.scalar_type() == torch::kHalf,
-              "gptq_gemm_rdna2_prefill only supports fp16");
-  TORCH_CHECK(a.scalar_type() == b_scales.scalar_type(),
-              "b_scales dtype must match a");
-
-  const int size_m = a.size(0);
-  const int size_k = a.size(1);
-  const int size_n = b_q_weight.size(1);
-  const int groups = b_qzeros.size(0);
-  const int groupsize = size_k / groups;
-
-  TORCH_CHECK(size_k % 32 == 0, "K must be divisible by 32");
-  // N divisibility: the smallest config (ConfigC, N_PER_THREAD=4) requires
-  // N % 8 == 0 for aligned int4 loads.
-  TORCH_CHECK(size_n % 8 == 0, "N must be divisible by 8");
-  TORCH_CHECK(size_k % groups == 0, "K must be divisible by groups");
-  TORCH_CHECK(groupsize >= 32, "group_size must be >= 32");
-
+  const auto shape = vllm::gptq_rdna2::validate_rdna2_gptq(
+      a, b_q_weight, b_qzeros, b_scales, b_g_idx);
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(a));
+  const int size_m = shape.m, size_k = shape.k;
+  const int size_n = shape.n, groups = shape.groups;
+  if (size_m == 0) {
+    return torch::empty({0, size_n}, a.options());
+  }
+  // The prefill kernel stages vectorized half4 activation loads.
+  if (!a.is_contiguous()) {
+    a = a.contiguous();
+  }
+  if (reinterpret_cast<uintptr_t>(a.data_ptr()) % 8 != 0) {
+    a = a.clone();
+  }
+  auto stream = at::cuda::getCurrentCUDAStream();
   static Rdna2PersistBuf g_prefill_c;
   auto c = rdna2_persist_zeros(g_prefill_c, {size_m, size_n}, a.options());
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(a));
-  auto stream = at::cuda::getCurrentCUDAStream();
 
   vllm::gptq_rdna2_prefill::launch_dispatch(
       reinterpret_cast<const half*>(a.data_ptr()),
       reinterpret_cast<const uint32_t*>(b_q_weight.data_ptr()),
       reinterpret_cast<const uint32_t*>(b_qzeros.data_ptr()),
       reinterpret_cast<const half*>(b_scales.data_ptr()),
-      b_g_idx.numel() ? b_g_idx.data_ptr<int>() : nullptr,
+      nullptr,
       reinterpret_cast<half*>(c.data_ptr()), size_m, size_n, size_k, groups,
       use_v2_format, stream.stream());
+  const auto launch_error = hipGetLastError();
+  TORCH_CHECK(launch_error == hipSuccess, "RDNA2 GPTQ prefill launch failed: ",
+              hipGetErrorString(launch_error));
 
   return c;
 }
