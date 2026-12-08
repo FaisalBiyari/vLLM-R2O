@@ -10,20 +10,34 @@ a manual compiler line.
 
 Run:  VENV=/path/to/venv bash build.sh
 """
+
 import os
+
 import setuptools
+import torch
 from torch.utils.cpp_extension import BuildExtension, CUDAExtension
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+if torch.version.hip is None:
+    raise RuntimeError("QuickReduce requires a ROCm PyTorch build")
+os.environ["PYTORCH_ROCM_ARCH"] = "gfx1030"
 ext = CUDAExtension(
     name="qr_gfx1030_vllm031",
-    sources=[os.path.join(HERE, "src/qr_wrapper.cpp"),
-             os.path.join(HERE, "src/custom_quickreduce.cu")],
+    sources=[
+        os.path.join(HERE, "src/qr_wrapper.cpp"),
+        os.path.join(HERE, "src/custom_quickreduce.cu"),
+    ],
     include_dirs=[os.path.join(HERE, "src"), os.path.join(HERE, "src/quickreduce")],
-    extra_compile_args={"cxx": ["-O3"], "nvcc": ["-O3", "-std=c++20"]},
-    define_macros=[("WITH_ROCM", "1"), ("USE_ROCM", "1"),
-                   ("VLLM_TARGET_DEVICE", "rocm"),
-                   ("TORCH_EXTENSION_NAME", "qr_gfx1030_vllm031")],
+    extra_compile_args={
+        "cxx": ["-O3", "-std=c++20", "-fvisibility=hidden"],
+        "nvcc": ["-O3", "-std=c++20", "-fvisibility=hidden"],
+    },
+    define_macros=[
+        ("WITH_ROCM", "1"),
+        ("USE_ROCM", "1"),
+        ("VLLM_TARGET_DEVICE", "rocm"),
+        ("TORCH_EXTENSION_NAME", "qr_gfx1030_vllm031"),
+    ],
 )
 setuptools.setup(
     name="qr_gfx1030_vllm031",

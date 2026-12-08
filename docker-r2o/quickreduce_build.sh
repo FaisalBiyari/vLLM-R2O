@@ -26,7 +26,7 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VENV="${VENV:?set VENV=/path/to/your/venv (ROCm PyTorch venv)}"
-QR_SRC_ROOT="${QR_SRC_ROOT:-$HERE/experimental/gfx1030/quickreduce}"
+QR_SRC_ROOT="${QR_SRC_ROOT:-$HERE/../experimental/gfx1030/quickreduce}"
 QR_OUT="${QR_OUT:-$QR_SRC_ROOT}"
 SRC="$QR_SRC_ROOT/src"
 [ -f "$SRC/qr_wrapper.cpp" ] || { echo "ERROR: missing $SRC/qr_wrapper.cpp" >&2; exit 2; }
@@ -34,13 +34,15 @@ SRC="$QR_SRC_ROOT/src"
 mkdir -p "$QR_OUT"
 
 "$VENV/bin/python" - "$VENV" "$SRC" "$QR_OUT" <<'PY'
-import os, sys, glob, shutil, subprocess
+import os, sys, shutil, subprocess
+from pathlib import Path
 import torch
-from torch.utils.cpp_extension import load
 
 venv, src, out_dir = sys.argv[1], sys.argv[2], sys.argv[3]
-site = os.path.join(venv, "lib", "python3.13", "site-packages")
-torch_inc = os.path.join(site, "torch", "include")
+if torch.version.hip is None:
+    sys.exit("ERROR: QuickReduce requires ROCm PyTorch")
+site = str(Path(torch.__file__).resolve().parent.parent)
+torch_inc = str(Path(torch.__file__).resolve().parent / "include")
 # Resolve the ROCm compiler root. Prefer the venv's _rocm_sdk_devel (exact ABI
 # match for THIS venv's torch). Fall back to the base image's /opt/rocm — the
 # torch[device-gfx1030] wheel bundles only _rocm_sdk_core (runtime libs), NOT
@@ -55,11 +57,16 @@ elif os.path.isfile("/opt/rocm/bin/hipcc"):
 else:
     sys.exit("ERROR: no hipcc found (tried _rocm_sdk_devel and /opt/rocm)")
 hipcc = os.path.join(rocm, "bin", "hipcc")
+os.environ["ROCM_HOME"] = rocm
+os.environ["PYTORCH_ROCM_ARCH"] = "gfx1030"
+from torch.utils.cpp_extension import load
 
 build_dir = os.path.join(src, "build")
 os.makedirs(build_dir, exist_ok=True)
 obj_hip = os.path.join(build_dir, "custom_quickreduce.o")
-common = ["-c", "-std=c++20", "-O3", "-fPIC",
+common = ["-c", "-std=c++20", "-O3", "-fPIC", "-fvisibility=hidden",
+          "--offload-arch=gfx1030",
+          f"-D_GLIBCXX_USE_CXX11_ABI={int(torch._C._GLIBCXX_USE_CXX11_ABI)}",
           "-DWITH_ROCM", "-DUSE_ROCM", "-DVLLM_TARGET_DEVICE=rocm", "-D__HIP_PLATFORM_AMD__=1",
           f"-I{src}", f"-I{src}/quickreduce",
           f"-I{torch_inc}", f"-I{torch_inc}/torch/csrc/api/include", f"-I{rocm}/include"]
@@ -69,21 +76,24 @@ subprocess.run([hipcc, *common,
                 f"{src}/custom_quickreduce.hip", "-o", obj_hip], check=True)
 
 print(f"cpp_ext {src}/qr_wrapper.cpp (pybind glue) + link {obj_hip} ...", flush=True)
-load(
+module = load(
     name="qr_gfx1030_vllm031",
     sources=[src + "/qr_wrapper.cpp"],
     extra_include_paths=[src, src + "/quickreduce"],
-    extra_cflags=["-std=c++20", "-O3"],
+    extra_cflags=["-std=c++20", "-O3", "-fvisibility=hidden"],
     extra_ldflags=[obj_hip],
     is_python_module=True,
+    with_cuda=True,
     verbose=True,
     build_directory=build_dir,
 )
 out = os.path.join(out_dir, "qr_gfx1030_vllm031.so")
-cands = glob.glob(os.path.join(build_dir, "**", "qr_gfx1030_vllm031*.so"), recursive=True)
-if not cands:
-    sys.exit("ERROR: build did not produce the .so")
-shutil.copyfile(sorted(cands)[-1], out)
+if module.qr_abi_version() != 1 or module.qr_profile() != "gfx1030-fp16-fp-v1":
+    sys.exit("ERROR: built QuickReduce module has the wrong ABI or profile")
+required = ("qr_device_identity", "qr_peer_access", "qr_quiesce", "qr_close_peers")
+if not all(callable(getattr(module, method, None)) for method in required):
+    sys.exit("ERROR: built QuickReduce module is missing ABI 1 methods")
+shutil.copyfile(module.__file__, out)
 print("built:", out)
 PY
 echo "quickreduce .so ready: $QR_OUT/qr_gfx1030_vllm031.so"
