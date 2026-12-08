@@ -35,6 +35,7 @@ import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.config import get_current_vllm_config_or_none
 from vllm.config.compilation import CUDAGraphMode
+from vllm.logger import init_logger
 from vllm.model_executor.parameter import BasevLLMParameter, permute_param_layout_
 from vllm.platforms import current_platform
 from vllm.platforms.rocm import on_gfx1030
@@ -43,6 +44,7 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 from .MPLinearKernel import MPLinearKernel, MPLinearLayerConfig
 
+logger = init_logger(__name__)
 
 def _native_graph_policy(config, allow_graphs: bool) -> tuple[bool, str | None]:
     """Gate managed graph serving until independent outputs are qualified."""
@@ -196,13 +198,6 @@ class RDNA2W4A16LinearKernel(MPLinearKernel):
         if torch.ops._rocm_C.rdna2_graph_output_abi() != 2:
             return False, "RDNA2 native GPTQ requires independent-output ABI 2"
 
-        allowed, reason = _native_graph_policy(
-            get_current_vllm_config_or_none(),
-            envs.VLLM_ROCM_GFX1030_GPTQ_GRAPH,
-        )
-        if not allowed:
-            return False, reason
-
         if c.act_type != torch.float16:
             return False, "RDNA2 W4A16 kernel only supports fp16 on gfx1030"
 
@@ -245,6 +240,20 @@ class RDNA2W4A16LinearKernel(MPLinearKernel):
                 "W4A16 kernel (qzeros packing)",
             )
 
+        allowed, reason = _native_graph_policy(
+            get_current_vllm_config_or_none(),
+            envs.VLLM_ROCM_GFX1030_GPTQ_GRAPH,
+        )
+        if not allowed:
+            logger.warning_once(
+                "Skipping RDNA2 native GPTQ during kernel selection: %s", reason
+            )
+            return False, reason
+        if envs.VLLM_ROCM_GFX1030_GPTQ_GRAPH:
+            logger.warning_once(
+                "Experimental RDNA2 native GPTQ graph opt-in is active; "
+                "hardware qualification is required."
+            )
         return True, None
 
     # ----- Weight prep (identical layout/shuffle as ExllamaLinearKernel) ----
