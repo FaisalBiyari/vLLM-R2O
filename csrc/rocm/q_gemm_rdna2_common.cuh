@@ -15,7 +15,9 @@
 
 #include <cstdint>
 #include <limits>
+#include <string>
 #include <torch/all.h>
+#include <ATen/cuda/CUDAContext.h>
 
 #include <hip/hip_fp16.h>
 
@@ -41,6 +43,12 @@ inline Rdna2GemmShape validate_rdna2_gptq(
   TORCH_CHECK(qweight.device() == a.device() && qzeros.device() == a.device() &&
                   scales.device() == a.device(),
               "RDNA2 GPTQ: tensors must be on the same device");
+  // A multi-architecture build can contain no-op device stubs for other GPUs.
+  // Use the runtime-reported architecture (including an intentional HSA
+  // override), not the current device or the build-time architecture list.
+  const std::string arch = at::cuda::getDeviceProperties(a.get_device())->gcnArchName;
+  TORCH_CHECK(arch.substr(0, arch.find(':')) == "gfx1030",
+              "RDNA2 GPTQ: requires gfx1030; got ", arch);
   TORCH_CHECK(a.dim() == 2 && qweight.dim() == 2 && qzeros.dim() == 2 &&
                   scales.dim() == 2,
               "RDNA2 GPTQ: activation, weight, zeros and scales must be 2D");
