@@ -22,6 +22,8 @@
 //                                                   N <= 1024.
 
 #include <algorithm>
+#include <cerrno>
+#include <limits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -452,14 +454,14 @@ int compute_split_k(int size_m, int size_n, int size_k) {
   constexpr int LDS_PAD = Config::LDS_PAD;
   constexpr int K_STEP = Config::K_STEP;
 
-  const int blocks_per_k_split =
-      ((size_m + M_TILE - 1) / M_TILE) *
+  const int64_t blocks_per_k_split =
+      static_cast<int64_t>((size_m + M_TILE - 1) / M_TILE) *
       ((size_n + N_TILE - 1) / N_TILE);
 
   auto lds_bytes = [&](int split) {
     const int k_per_split = size_k / split;
     const int row_stride = ((k_per_split + LDS_PAD + 7) / 8) * 8;
-    return M_TILE * row_stride * sizeof(half);
+    return static_cast<size_t>(M_TILE) * row_stride * sizeof(half);
   };
   // 16 KiB when the grid is large (avoid HSA invalid-allocation crashes),
   // 64 KiB at medium scale (use full gfx1030 LDS capacity to cut atomic
@@ -556,12 +558,27 @@ int compute_split_k(int size_m, int size_n, int size_k) {
 //     AWQ/GPTQ prefill to this function only when M > 32. ConfigA is
 //     the right choice for Qwen3.8-27B-AWQ high-N shapes (intermediate
 //     projection per-rank N=8704, down-projection per-rank N=2560).
+// Parse experimental integer overrides without atoi overflow or silently
+// accepting malformed strings. Absent or -1 means automatic selection.
+inline int read_prefill_override(const char* name) {
+  const char* value = std::getenv(name);
+  if (value == nullptr) return -1;
+  char* end = nullptr;
+  errno = 0;
+  const long parsed = std::strtol(value, &end, 10);
+  TORCH_CHECK(errno == 0 && end != value && *end == '\0' &&
+                  parsed >= -1 && parsed <= std::numeric_limits<int>::max(),
+              "RDNA2 GPTQ prefill: invalid integer override ", name);
+  return static_cast<int>(parsed);
+}
+
 inline int select_config(int size_m, int size_n, int size_k) {
   // Debug override: force a specific config for kernel-level bisection.
-  static const int force_config = []() {
-    const char* e = std::getenv("VLLM_RDNA2_PREFILL_FORCE_CONFIG");
-    return e ? std::atoi(e) : -1;
-  }();
+  static const int force_config =
+      read_prefill_override("VLLM_RDNA2_PREFILL_FORCE_CONFIG");
+  TORCH_CHECK(force_config == -1 || force_config == ConfigId_V1 ||
+                  force_config == ConfigId_A || force_config == ConfigId_C,
+              "RDNA2 GPTQ prefill: unsupported forced config ID");
   if (force_config >= 0) return force_config;
 
   // Large-M prefill: prefer ConfigA (M_TILE=16, N_TILE=1024) for high N.
@@ -588,10 +605,9 @@ inline int select_config(int size_m, int size_n, int size_k) {
 // must ensure the forced split_k keeps k_per_split within the LDS budget —
 // this knob is for experiments, not production.
 inline int maybe_force_split_k(int computed) {
-  static const int force = []() {
-    const char* e = std::getenv("VLLM_RDNA2_PREFILL_FORCE_SPLIT_K");
-    return e ? std::atoi(e) : -1;
-  }();
+  static const int force =
+      read_prefill_override("VLLM_RDNA2_PREFILL_FORCE_SPLIT_K");
+  // Preserve the existing 0/-1 automatic-selection convention.
   return force > 0 ? force : computed;
 }
 
