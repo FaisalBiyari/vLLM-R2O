@@ -56,6 +56,10 @@ def _get_or_create_aiter_qr_rmsnorm_comm(
     lazily create one on the same TP CPU group and keep it on the vLLM device
     communicator for reuse.
     """
+    if getattr(device_comm, "_r2o_rocm", False):
+        # The fused AITER communicator has a separate, unversioned IPC
+        # lifecycle and cannot inherit qualification from R2O QuickReduce.
+        return None
     existing = getattr(device_comm, "_aiter_qr_rmsnorm_comm", None)
     if existing is False:
         return None
@@ -1182,15 +1186,19 @@ def _rocm_aiter_fused_allreduce_rmsnorm_impl(
     epsilon: float,
     gemma_norm: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    from vllm.distributed import get_tp_group
+
+    device_comm = get_tp_group().device_communicator
+    if getattr(device_comm, "_r2o_rocm", False):
+        return _unfused_allreduce_rmsnorm(
+            input_, residual, weight, epsilon, gemma_norm
+        )
     aiter_ar = rocm_aiter_ops.get_aiter_allreduce()
     assert aiter_ar is not None, "aiter allreduce must be initialized"
     ca = aiter_ar.aiter_ca
     use_1stage = aiter_ar.use_1stage_fused_ar_rms(input_)
 
     if not use_1stage:
-        from vllm.distributed import get_tp_group
-
-        device_comm = get_tp_group().device_communicator
         qr_comm = getattr(device_comm, "qr_comm", None)
         if qr_comm is not None and qr_comm.uses_flydsl_int4(input_):
             # FlyDSL QuickReduce has no fused RMSNorm kernel yet, so the fusion

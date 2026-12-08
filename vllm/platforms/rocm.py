@@ -15,8 +15,8 @@ from torch.distributed.distributed_c10d import is_nccl_available
 
 import vllm.envs as envs
 from vllm.logger import init_logger
-from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.backends.alu_policy import AluLayerConfig, layer_reason
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from .interface import DeviceCapability, Platform, PlatformEnum, in_wsl
 
@@ -908,7 +908,10 @@ class RocmPlatform(Platform):
                 [_TURBOQUANT_LAYOUT_REASON],
                 [_ULTRAQUANT_LAYOUT_REASON],
             )
-            if selected_backend == AttentionBackendEnum.ALU_ATTN or not is_packed_kv_fallback:
+            if (
+                selected_backend == AttentionBackendEnum.ALU_ATTN
+                or not is_packed_kv_fallback
+            ):
                 raise ValueError(
                     f"Selected backend {selected_backend} is not valid for "
                     f"this configuration. Reason: {sel_invalid_reasons}"
@@ -1369,14 +1372,18 @@ class RocmPlatform(Platform):
 
     @classmethod
     def use_custom_allreduce(cls) -> bool:
-        # Opt-in for the validated RDNA2/gfx1030 (XGMI) custom all-reduce path.
+        # Preserve the host opt-in for QuickReduce. The communicator separately
+        # agrees its ABI/topology; legacy custom AR cannot bypass that policy.
         if (
             "gfx1030" in _GCN_ARCH
-            and os.getenv("VLLM_ROCM_GFX1030_CUSTOM_AR", "0") == "1"
+            and (
+                os.getenv("VLLM_ROCM_GFX1030_CUSTOM_AR", "0") == "1"
+                or os.getenv("VLLM_ROCM_GFX1030_QUICK_REDUCE", "0") == "1"
+            )
         ):
             logger.warning_once(
-                "Custom all-reduce enabled on gfx1030 via "
-                "VLLM_ROCM_GFX1030_CUSTOM_AR=1."
+                "gfx1030 optional collectives requested; QuickReduce requires "
+                "group-wide native qualification and falls back to RCCL."
             )
             return True
 

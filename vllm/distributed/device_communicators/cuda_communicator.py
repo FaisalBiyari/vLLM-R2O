@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from typing import TYPE_CHECKING
 
 import torch
+import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
 import vllm.envs as envs
@@ -22,8 +24,14 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
 from ..utils import StatelessProcessGroup
-from .aiter_custom_all_reduce import AiterCustomAllreduce
 from .base_device_communicator import DeviceCommunicatorBase
+
+if TYPE_CHECKING:
+    from .aiter_custom_all_reduce import AiterCustomAllreduce
+    from .custom_all_reduce import CustomAllreduce
+    from .flashinfer_all_reduce import FlashInferAllReduce
+    from .flashinfer_pcie_ipc_all_reduce import FlashInferPcieIpcAllReduce
+    from .symm_mem import SymmMemCommunicator
 
 logger = init_logger(__name__)
 
@@ -88,26 +96,27 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.use_aiter_allreduce = use_aiter_allreduce
 
         # lazy import to avoid documentation build error
-        from vllm.distributed.device_communicators.custom_all_reduce import (
-            CustomAllreduce,
-        )
-        from vllm.distributed.device_communicators.flashinfer_all_reduce import (
-            FlashInferAllReduce,
-        )
-        from vllm.distributed.device_communicators.flashinfer_pcie_ipc_all_reduce import (  # noqa: E501
-            FlashInferPcieIpcAllReduce,
-        )
         from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
         from vllm.distributed.device_communicators.quick_all_reduce import (
             QuickAllReduce,
         )
-        from vllm.distributed.device_communicators.symm_mem import SymmMemCommunicator
+
+        self._r2o_rocm = current_platform.is_rocm() and self.world_size > 1
+        self._r2o_failed = False
+        self._r2o_qr_enabled = False
+        self._r2o_fallback: str | None = None
+        self._r2o_batch_invariant = bool(envs.VLLM_BATCH_INVARIANT)
+        self._r2o_control_group = tcp_store_group or self.cpu_group
+        if self._r2o_rocm:
+            self._configure_rocm_collectives()
+            use_custom_allreduce = self.use_custom_allreduce
 
         self.pynccl_comm: PyNcclCommunicator | None = None
         if self.world_size > 1:
             self.pynccl_comm = PyNcclCommunicator(
                 group=self.cpu_group if tcp_store_group is None else tcp_store_group,
                 device=self.device,
+                group_wide_init=self._r2o_rocm,
             )
             if is_symmetric_memory_enabled():
                 register_nccl_symmetric_ops(self.pynccl_comm)
@@ -121,18 +130,37 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.use_aiter_ag_rs: bool = False
         self.use_aiter_tp_all_gather: bool = False
 
+        if self._r2o_rocm:
+            from .quick_reduce_policy import fallback_transport
+
+            reports = self._rocm_exchange(
+                (
+                    self.pynccl_comm is not None and not self.pynccl_comm.disabled,
+                    tcp_store_group is None
+                    and self.device_group is not None
+                    and dist.get_backend(self.device_group) == dist.Backend.NCCL,
+                )
+            )
+            self._r2o_fallback = fallback_transport(reports)
+
         # cuMem graph buffers cannot be IPC-registered; capture copies them instead.
         config = get_current_vllm_config_or_none()
         register = config is None or not config.use_cumem_cudagraph_pool
 
         if use_torch_symm_mem and current_platform.is_cuda():
-            self.symm_mem_comm = SymmMemCommunicator(
+            from .symm_mem import SymmMemCommunicator as SymmMemCommunicatorImpl
+
+            self.symm_mem_comm = SymmMemCommunicatorImpl(
                 group=self.cpu_group,
                 device=self.device,
             )
 
         if self.use_flashinfer_allreduce and self.world_size > 1:
-            self.fi_ar_comm = FlashInferAllReduce(
+            from .flashinfer_all_reduce import (
+                FlashInferAllReduce as FlashInferAllReduceImpl,
+            )
+
+            self.fi_ar_comm = FlashInferAllReduceImpl(
                 group=self.cpu_group,
                 device=self.device,
             )
@@ -142,22 +170,32 @@ class CudaCommunicator(DeviceCommunicatorBase):
             and self.world_size > 1
             and self.device_group is not None
         ):
-            self.fi_pcie_ipc_ar_comm = FlashInferPcieIpcAllReduce(
+            from .flashinfer_pcie_ipc_all_reduce import (
+                FlashInferPcieIpcAllReduce as FlashInferPcieIpcAllReduceImpl,
+            )
+
+            self.fi_pcie_ipc_ar_comm = FlashInferPcieIpcAllReduceImpl(
                 group=self.device_group,
                 tune_group=self.cpu_group,
                 device=self.device,
             )
 
         if self.use_aiter_allreduce and self.world_size > 1:
-            self.aiter_ar_comm = AiterCustomAllreduce(
+            from .aiter_custom_all_reduce import (
+                AiterCustomAllreduce as AiterCustomAllreduceImpl,
+            )
+
+            self.aiter_ar_comm = AiterCustomAllreduceImpl(
                 group=self.cpu_group,
                 device=self.device,
                 register_graph_buffers=register,
             )
 
         if use_custom_allreduce and self.aiter_ar_comm is None and self.world_size > 1:
+            from .custom_all_reduce import CustomAllreduce as CustomAllreduceImpl
+
             # Initialize a custom fast all-reduce implementation.
-            self.ca_comm = CustomAllreduce(
+            self.ca_comm = CustomAllreduceImpl(
                 group=self.cpu_group,
                 device=self.device,
                 symm_mem_enabled=(
@@ -166,46 +204,17 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 register_graph_buffers=register,
             )
 
-        # AITER custom all-gather/reduce-scatter DP-attention dispatch/combine.
-        # AITER requires a torch.distributed-registered group and exchanges IPC
-        # handles via the default store; stateless groups satisfy neither.
-        # Only StatelessGroupCoordinator passes tcp_store_group, so this checks
-        # the property AITER depends on rather than the feature that currently
-        # creates stateless groups (elastic EP).
-        if (
-            "dp" in unique_name
-            and tcp_store_group is None
-            and self.world_size in (2, 4, 8)
-            and current_platform.is_rocm()
-            and rocm_aiter_ops.is_custom_all_reduce_enabled()
-        ):
-            self.aiter_ar_comm = AiterCustomAllreduce(
+        # ROCm IPC accelerators other than QuickReduce require their own
+        # staged native protocol. They cannot serve as an implicit fallback.
+
+        if self._r2o_rocm and tcp_store_group is None:
+            # Every rank enters the optional accelerator's startup votes,
+            # including ranks that locally disabled it.
+            self.qr_comm = QuickAllReduce(
                 group=self.cpu_group,
                 device=self.device,
-                register_graph_buffers=register,
+                enabled=self._r2o_qr_enabled,
             )
-            if self.aiter_ar_comm.disabled:
-                self.aiter_ar_comm = None
-            else:
-                self.use_aiter_ag_rs = True
-        elif self.aiter_ar_comm is not None and self.world_size in (2, 4, 8):
-            from vllm.platforms.rocm import get_cdna_version
-
-            self.use_aiter_tp_all_gather = get_cdna_version() in (3, 4)
-
-        if (
-            use_custom_allreduce
-            and self.world_size > 1
-            and current_platform.is_rocm()
-            and not envs.VLLM_BATCH_INVARIANT
-        ):
-            # Initialize a custom quick all-reduce implementation for AMD.
-            # Quick reduce is designed as a complement to custom allreduce
-            # (vLLM's or AITER's), so it is initialized for either backend.
-            # Based on quickreduce (https://github.com/mk1-project/quickreduce).
-            # On ROCm, 'use_custom_allreduce==True' means it must currently be
-            # an MI300 series.
-            self.qr_comm = QuickAllReduce(group=self.cpu_group, device=self.device)
 
         if self.world_size > 1:
             self._log_all_reduce_backend_selection()
@@ -305,6 +314,53 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 scope="global",
             )
 
+    def _rocm_exchange(self, value):
+        group = self._r2o_control_group
+        if isinstance(group, StatelessProcessGroup):
+            return group.all_gather_obj(value)
+        reports = [None] * self.world_size
+        dist.all_gather_object(reports, value, group=group)
+        return reports
+
+    def _configure_rocm_collectives(self) -> None:
+        reports = self._rocm_exchange(
+            (
+                self.use_custom_allreduce,
+                self._r2o_batch_invariant,
+                self.unique_name.split(":")[0],
+            )
+        )
+        if any(item[1:] != reports[0][1:] for item in reports):
+            raise RuntimeError("ROCm ranks disagree on group role or determinism")
+        self._r2o_qr_enabled = (
+            all(item[0] for item in reports) and not self._r2o_batch_invariant
+        )
+        # Each IPC backend needs its own group-wide startup/lifetime contract.
+        # QuickReduce's ABI does not certify legacy CustomAllreduce or AITER.
+        self.use_custom_allreduce = False
+        self.use_aiter_allreduce = False
+        self.use_flashinfer_allreduce = False
+        self.use_flashinfer_pcie_ipc_allreduce = False
+
+    def _rccl_all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
+        if self._r2o_fallback == "pynccl":
+            comm = self.pynccl_comm
+            if comm is None or comm.disabled:
+                raise RuntimeError(
+                    "the group-agreed PyNccl transport became unavailable"
+                )
+            result = comm.all_reduce(input_)
+            if result is None:
+                raise RuntimeError(
+                    "the group-agreed PyNccl transport returned no output"
+                )
+            return result
+        if self._r2o_fallback == "torch" and self.device_group is not None:
+            result = input_.clone()
+            dist.all_reduce(result, group=self.device_group)
+            return result
+        raise RuntimeError("no group-agreed RCCL fallback is available")
+
     @staticmethod
     def _mori_ep_v2() -> bool:
         config = get_current_vllm_config_or_none()
@@ -320,6 +376,20 @@ class CudaCommunicator(DeviceCommunicatorBase):
         chosen at dispatch time for this group; the actual per-call choice
         depends on the input tensor.
         """
+        if self._r2o_rocm:
+            enabled = []
+            if self._r2o_batch_invariant:
+                enabled.append("BATCH_INVARIANT")
+            if self.qr_comm is not None and not self.qr_comm.disabled:
+                enabled.append("QUICK_REDUCE")
+            enabled.append(f"RCCL_{self._r2o_fallback}")
+            logger.info_once(
+                "ROCm group '%s' agreed all-reduce routes: %s",
+                self.unique_name or "<unnamed>",
+                ", ".join(enabled),
+                scope="global",
+            )
+            return
         all_potential_ar_backends = [
             "FLASHINFER_PCIE_IPC",
             "FLASHINFER",
@@ -386,7 +456,30 @@ class CudaCommunicator(DeviceCommunicatorBase):
             scope="global",
         )
 
+    def _rocm_all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
+        if self._r2o_batch_invariant and input_.is_floating_point():
+            from vllm.model_executor.determinism.batch_invariant import (
+                all_reduce_batch_invariant,
+            )
+
+            return all_reduce_batch_invariant(input_, self.device_group)
+        qr = self.qr_comm
+        if qr is not None and qr.should_quick_allreduce(input_):
+            return qr.quick_all_reduce(input_)
+        normalized = input_.contiguous()
+        if normalized.data_ptr() % 16:
+            normalized = normalized.clone()
+        return self._rccl_all_reduce(normalized)
+
     def all_reduce(self, input_):
+        if self._r2o_rocm:
+            if self._r2o_failed:
+                raise RuntimeError("ROCm collective failed; restart the worker group")
+            try:
+                return self._rocm_all_reduce(input_)
+            except Exception:
+                self._r2o_failed = True
+                raise
         fi_ar_comm = self.fi_ar_comm
         use_fi_ar = (
             fi_ar_comm is not None
@@ -419,25 +512,6 @@ class CudaCommunicator(DeviceCommunicatorBase):
             assert out is not None
             return out
 
-        # Explicit gfx1030 measured complement to QuickReduce. Preserve all
-        # vLLM 0.30 backends below this point for non-experimental runs.
-        if qr_comm is not None and getattr(
-            qr_comm, "_gfx1030_experimental", False
-        ):
-            logger.warning_once(
-                "gfx1030 experimental router dispatched RCCL for %d bytes.",
-                input_.numel() * input_.element_size(),
-            )
-            pynccl_comm = self.pynccl_comm
-            if pynccl_comm is None or pynccl_comm.disabled:
-                out = input_.clone()
-                torch.distributed.all_reduce(out, group=self.device_group)
-                return out
-            out = pynccl_comm.all_reduce(input_)
-            if out is None:
-                out = input_.clone()
-                torch.distributed.all_reduce(out, group=self.device_group)
-            return out
         fi_pcie_ipc_ar_comm = self.fi_pcie_ipc_ar_comm
         if fi_pcie_ipc_ar_comm is not None and fi_pcie_ipc_ar_comm.should_use(input_):
             return fi_pcie_ipc_ar_comm.all_reduce(input_)
@@ -885,6 +959,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
             raise ValueError("No PyNCCL communicator found")
 
     def destroy(self):
+        if self._r2o_rocm and self._r2o_failed:
+            raise RuntimeError("failed ROCm collective group requires worker exit")
+        if self.qr_comm is not None:
+            self.qr_comm.close()
+            self.qr_comm = None
         if self.pynccl_comm is not None:
             self.pynccl_comm.destroy()
             self.pynccl_comm = None

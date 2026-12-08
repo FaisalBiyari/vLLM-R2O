@@ -97,6 +97,8 @@ class PyNcclCommunicator:
         group: ProcessGroup | StatelessProcessGroup,
         device: int | str | torch.device,
         library_path: str | None = None,
+        *,
+        group_wide_init: bool = False,
     ):
         """Args:
             group: the process group to work on. If None, it will use the
@@ -105,6 +107,8 @@ class PyNcclCommunicator:
                 it will be bound to f"cuda:{local_rank}".
             library_path: the path to the NCCL library. If None, it will
                 use the default library path.
+            group_wide_init: agree on library availability before bootstrapping
+                a CPU or store group. Used by ROCm's RCCL fallback policy.
         It is the caller's responsibility to make sure each communicator
         is bind to a unique device.
 
@@ -124,29 +128,50 @@ class PyNcclCommunicator:
         self.group = group
 
         # if world_size == 1, no need to create communicator
-        if self.world_size == 1 or envs.VLLM_DISABLE_PYNCCL:
+        if self.world_size == 1:
             self.available = False
             self.disabled = True
             return
+        self.available = False
+        self.disabled = True
         try:
-            self.nccl = NCCLLibrary(library_path)
+            if not envs.VLLM_DISABLE_PYNCCL:
+                self.nccl = NCCLLibrary(library_path)
+                if group_wide_init:
+                    self.nccl_version = self.nccl.ncclGetRawVersion()
+                    self.unique_id = (
+                        self.nccl.ncclGetUniqueId()
+                        if self.rank == 0
+                        else ncclUniqueId()
+                    )
+                self.available = True
         except Exception:
-            # disable because of missing NCCL library
-            # e.g. in a non-GPU environment
             self.available = False
-            self.disabled = True
+        if group_wide_init:
+            readiness = (self.available, getattr(self, "nccl_version", None))
+            if isinstance(group, StatelessProcessGroup):
+                reports = group.all_gather_obj(readiness)
+            else:
+                reports = [None] * self.world_size
+                dist.all_gather_object(reports, readiness, group=group)
+            self.available = all(item[0] for item in reports) and all(
+                item[1] == reports[0][1] for item in reports
+            )
+        if not self.available:
             return
 
         self.available = True
         self.disabled = False
         self._suspended = False
 
-        self.nccl_version = self.nccl.ncclGetRawVersion()
+        if not group_wide_init:
+            self.nccl_version = self.nccl.ncclGetRawVersion()
         if self.rank == 0:
             # get the unique id from NCCL
-            self.unique_id = self.nccl.ncclGetUniqueId()
+            if not group_wide_init:
+                self.unique_id = self.nccl.ncclGetUniqueId()
             logger.info_once("vLLM is using nccl==%s", self.nccl.ncclGetVersion())
-        else:
+        elif not group_wide_init:
             # construct an empty unique id
             self.unique_id = ncclUniqueId()
 
