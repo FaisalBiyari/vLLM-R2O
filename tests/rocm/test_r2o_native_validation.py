@@ -142,10 +142,21 @@ def test_gptq_empty_rows(device, gemm):
     assert gemm(a, q, z, s, idx, False).shape == (0, 64)
 
 
-@pytest.mark.parametrize("split", ["3", "256"])
-def test_prefill_rejects_unsafe_debug_split(device, split):
+@pytest.mark.parametrize(
+    "override,value,match",
+    [
+        ("FORCE_SPLIT_K", "3", "split_k must divide K"),
+        ("FORCE_SPLIT_K", "256", "split_k must divide K"),
+        ("FORCE_SPLIT_K", "bad", "invalid integer override"),
+        ("FORCE_SPLIT_K", "999999999999999999999999", "invalid integer override"),
+        ("FORCE_CONFIG", "2", "unsupported forced config ID"),
+        ("FORCE_CONFIG", "1oops", "invalid integer override"),
+    ],
+)
+def test_prefill_rejects_unsafe_debug_override(device, override, value, match):
     # Debug overrides are cached per process by the native launcher.
     code = """
+import sys
 import torch
 import vllm._custom_ops
 a = torch.ones((2, 128), device="cuda", dtype=torch.float16)
@@ -156,16 +167,17 @@ idx = torch.empty(0, device="cuda", dtype=torch.int32)
 try:
     torch.ops._rocm_C.gptq_gemm_rdna2_prefill(a, q, z, s, idx, False)
 except RuntimeError as exc:
-    if "split_k must divide K" not in str(exc):
+    if sys.argv[1] not in str(exc):
         raise
 else:
-    raise AssertionError("unsafe split was accepted")
+    raise AssertionError("unsafe prefill override was accepted")
 """
     env = os.environ.copy()
     env.pop("VLLM_RDNA2_PREFILL_FORCE_CONFIG", None)
-    env["VLLM_RDNA2_PREFILL_FORCE_SPLIT_K"] = split
+    env.pop("VLLM_RDNA2_PREFILL_FORCE_SPLIT_K", None)
+    env[f"VLLM_RDNA2_PREFILL_{override}"] = value
     proc = subprocess.run(
-        [sys.executable, "-c", code], env=env, capture_output=True,
+        [sys.executable, "-c", code, match], env=env, capture_output=True,
         text=True, timeout=120,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -262,3 +274,25 @@ def test_wvsplitk_valid(device, rows):
     out = torch.ops._rocm_C.wvSplitK(a, b, None, 4)
     torch.cuda.synchronize(device)
     torch.testing.assert_close(out, torch.full((rows, 64), 128, dtype=a.dtype, device=device))
+
+@pytest.mark.parametrize("fused", [False, True])
+def test_gemma_cross_device(device, fused):
+    if torch.cuda.device_count() < 2:
+        pytest.skip("requires two GPUs")
+    x = torch.ones((2, 64), dtype=torch.float16, device=device)
+    other = torch.empty_like(x)
+    w = torch.zeros(64, dtype=x.dtype, device="cuda:1")
+    with pytest.raises(RuntimeError, match="same device"):
+        if fused:
+            torch.ops._rocm_C.fused_add_gemma_rms_norm(x, other, w, 1e-6)
+        else:
+            torch.ops._rocm_C.gemma_rms_norm(other, x, w, 1e-6)
+
+
+def test_wvsplitk_cross_device(device):
+    if torch.cuda.device_count() < 2:
+        pytest.skip("requires two GPUs")
+    a = torch.ones((64, 128), dtype=torch.float16, device=device)
+    b = torch.ones((2, 128), dtype=a.dtype, device="cuda:1")
+    with pytest.raises(RuntimeError, match="same CUDA/HIP device"):
+        torch.ops._rocm_C.wvSplitK(a, b, None, 4)
