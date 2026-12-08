@@ -149,9 +149,9 @@ __global__ void gemm_q4_kernel_rdna2(
   // (z1, z16, y) triplet per column, FMA done in fp32 inside
   // dequant_4bit_8_fp16_fp32 — see qdq_4_rdna2.cuh for the derivation.
   float z1_f32[4], z16_f32[4];
-  half2 y1y16[4];
+  float scale_f32[4];
   refresh_group_fp32<4>(group, n, b_qzeros, b_scales, size_n, zero_offset,
-                        z1_f32, z16_f32, y1y16);
+                        z1_f32, z16_f32, scale_f32);
 
   float block_c[M_COUNT][4];
   #pragma unroll
@@ -178,7 +178,7 @@ __global__ void gemm_q4_kernel_rdna2(
       group++;
       nextgroup += groupsize;
       refresh_group_fp32<4>(group, n, b_qzeros, b_scales, size_n, zero_offset,
-                            z1_f32, z16_f32, y1y16);
+                            z1_f32, z16_f32, scale_f32);
     }
 
     // Prefetch all four j-iterations' weight words. The compiler emits 4
@@ -196,10 +196,10 @@ __global__ void gemm_q4_kernel_rdna2(
       const int a_off = (k - offset_k) + 8 * j;
 
       half2 dq[4][4];
-      dequant_4bit_8_fp16_fp32((uint32_t)b_w[j].x, dq[0], z1_f32[0], z16_f32[0], y1y16[0]);
-      dequant_4bit_8_fp16_fp32((uint32_t)b_w[j].y, dq[1], z1_f32[1], z16_f32[1], y1y16[1]);
-      dequant_4bit_8_fp16_fp32((uint32_t)b_w[j].z, dq[2], z1_f32[2], z16_f32[2], y1y16[2]);
-      dequant_4bit_8_fp16_fp32((uint32_t)b_w[j].w, dq[3], z1_f32[3], z16_f32[3], y1y16[3]);
+      dequant_4bit_8_fp16_fp32((uint32_t)b_w[j].x, dq[0], z1_f32[0], z16_f32[0], scale_f32[0]);
+      dequant_4bit_8_fp16_fp32((uint32_t)b_w[j].y, dq[1], z1_f32[1], z16_f32[1], scale_f32[1]);
+      dequant_4bit_8_fp16_fp32((uint32_t)b_w[j].z, dq[2], z1_f32[2], z16_f32[2], scale_f32[2]);
+      dequant_4bit_8_fp16_fp32((uint32_t)b_w[j].w, dq[3], z1_f32[3], z16_f32[3], scale_f32[3]);
 
   #pragma unroll
       for (int m = 0; m < M_COUNT; ++m) {

@@ -115,11 +115,11 @@ __global__ __launch_bounds__(Config::THREADS) void gemm_static_kernel(
   int nextgroup = (group + 1) * groupsize;
 
   float z1_f32[Config::N_PER_THREAD], z16_f32[Config::N_PER_THREAD];
-  half2 y1y16[Config::N_PER_THREAD];
+  float scale_f32[Config::N_PER_THREAD];
 
   if (active) {
     refresh_group_fp32<Config::N_PER_THREAD>(group, n, b_qzeros, b_scales, size_n, zero_offset,
-                          z1_f32, z16_f32, y1y16);
+                          z1_f32, z16_f32, scale_f32);
   }
 
   float block_c[M_TILE][N_PER_THREAD];
@@ -179,7 +179,7 @@ __global__ __launch_bounds__(Config::THREADS) void gemm_static_kernel(
           nextgroup += groupsize;
           refresh_group_fp32<Config::N_PER_THREAD>(group, n, b_qzeros, b_scales,
                                               size_n, zero_offset, z1_f32,
-                                              z16_f32, y1y16);
+                                              z16_f32, scale_f32);
         }
         const int a_off = 8 * j;
         half2 dq[N_PER_THREAD][4];
@@ -191,7 +191,7 @@ __global__ __launch_bounds__(Config::THREADS) void gemm_static_kernel(
         #pragma unroll
         for (int col = 0; col < N_PER_THREAD; ++col) {
           vllm::gptq_rdna2::dequant_4bit_8_fp16_fp32(
-              w[col], dq[col], z1_f32[col], z16_f32[col], y1y16[col]);
+              w[col], dq[col], z1_f32[col], z16_f32[col], scale_f32[col]);
         }
 
         #pragma unroll
@@ -249,11 +249,11 @@ __global__ __launch_bounds__(Config::THREADS) void gemm_dynamic_kernel(
   int nextgroup = (group + 1) * groupsize;
 
   float z1_f32[Config::N_PER_THREAD], z16_f32[Config::N_PER_THREAD];
-  half2 y1y16[Config::N_PER_THREAD];
+  float scale_f32[Config::N_PER_THREAD];
 
   if (active) {
     refresh_group_fp32<Config::N_PER_THREAD>(group, n, b_qzeros, b_scales, size_n, zero_offset,
-                          z1_f32, z16_f32, y1y16);
+                          z1_f32, z16_f32, scale_f32);
   }
 
   float block_c[M_TILE][N_PER_THREAD];
@@ -329,7 +329,7 @@ __global__ __launch_bounds__(Config::THREADS) void gemm_dynamic_kernel(
           nextgroup += groupsize;
           refresh_group_fp32<Config::N_PER_THREAD>(group, n, b_qzeros, b_scales,
                                               size_n, zero_offset, z1_f32,
-                                              z16_f32, y1y16);
+                                              z16_f32, scale_f32);
         }
         const int a_off = 8 * j;
         half2 dq[N_PER_THREAD][4];
@@ -341,7 +341,7 @@ __global__ __launch_bounds__(Config::THREADS) void gemm_dynamic_kernel(
         #pragma unroll
         for (int col = 0; col < N_PER_THREAD; ++col) {
           vllm::gptq_rdna2::dequant_4bit_8_fp16_fp32(
-              w[col], dq[col], z1_f32[col], z16_f32[col], y1y16[col]);
+              w[col], dq[col], z1_f32[col], z16_f32[col], scale_f32[col]);
         }
 
         #pragma unroll

@@ -203,14 +203,14 @@ __forceinline__ __device__ void refresh_group(
 }
 
 // fp32-precision variant (see qdq_4_rdna2.cuh for the derivation). Same
-// loads as refresh_group; fills the (z1_f32, z16_f32, y1y16) triplet per
+// loads as refresh_group; fills the (z1_f32, z16_f32, scale_f32) triplet per
 // column. Call sites pick ONE of the two — do not mix within a kernel.
 template <int N_COLS>
 __forceinline__ __device__ void refresh_group_fp32(
     int g, int n, const uint32_t* b_qzeros, const half* b_scales,
     int size_n, int zero_offset,
     float (&z1_f32)[N_COLS], float (&z16_f32)[N_COLS],
-    half2 (&y1y16)[N_COLS]) {
+    float (&scale_f32)[N_COLS]) {
   const uint32_t* qz_row = b_qzeros + g * (size_n / 8);
   const half* sc_row = b_scales + g * size_n;
   int zeros[N_COLS];
@@ -220,7 +220,7 @@ __forceinline__ __device__ void refresh_group_fp32(
   #pragma unroll
   for (int i = 0; i < N_COLS; ++i) {
     prep_zero_scale_fp32(static_cast<uint32_t>(zeros[i] + zero_offset),
-                         scales[i], z1_f32[i], z16_f32[i], y1y16[i]);
+                         scales[i], z1_f32[i], z16_f32[i], scale_f32[i]);
   }
 }
 

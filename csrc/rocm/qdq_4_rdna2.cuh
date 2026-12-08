@@ -97,17 +97,16 @@ __forceinline__ __device__ void dequant_4bit_8_fp16(uint32_t qa, half2 (&dq)[4],
 
 // z1_f32  = -(1024+zero)*scale   (fp32, exact)
 // z16_f32 = -(64+zero)*scale     (fp32, exact; high *16 pair)
-// y1y16   = (scale, scale/16)    (fp16, unchanged)
+// scale_f32 = original fp16 scale promoted exactly to fp32.
+// Compute scale/16 in fp32 too: fp16 subnormal rounding here destroys
+// cancellation of the 1024 bias, even for otherwise normal fp16 scales.
 __forceinline__ __device__ void prep_zero_scale_fp32(uint32_t zero, half scale,
                                                      float& z1_f32,
                                                      float& z16_f32,
-                                                     half2& y1y16) {
-  const float s = __half2float(scale);
-  z1_f32 = -(1024.0f + (float)zero) * s;
-  z16_f32 = -(64.0f + (float)zero) * s;
-  half2 s2 = __half2half2(scale);
-  y1y16 = __hmul2(s2, __halves2half2(__float2half_rn(1.0f),
-                                     __float2half_rn(1.0f / 16.0f)));
+                                                     float& scale_f32) {
+  scale_f32 = __half2float(scale);
+  z1_f32 = -(1024.0f + (float)zero) * scale_f32;
+  z16_f32 = -(64.0f + (float)zero) * scale_f32;
 }
 
 // Dequantize one int32 (8 shuffled 4-bit weights) into 4 half2 pairs with
@@ -116,7 +115,7 @@ __forceinline__ __device__ void dequant_4bit_8_fp16_fp32(uint32_t qa,
                                                          half2 (&dq)[4],
                                                          float z1_f32,
                                                          float z16_f32,
-                                                         half2 y1y16) {
+                                                         float scale_f32) {
   const uint32_t c0 = 0x64006400;
   union {
     uint32_t u;
@@ -128,8 +127,8 @@ __forceinline__ __device__ void dequant_4bit_8_fp16_fp32(uint32_t qa,
   q2.u = (qa_hi & 0x000F000F) | c0;  // half2(q[4]+1024, q[5]+1024)
   q3.u = (qa_hi & 0x00F000F0) | c0;  // half2(q[6]*16+1024, q[7]*16+1024)
 
-  const float y_lo = __half2float(__low2half(y1y16));   // scale
-  const float y_hi = __half2float(__high2half(y1y16));  // scale/16
+  const float y_lo = scale_f32;
+  const float y_hi = scale_f32 * (1.0f / 16.0f);
   dq[0] = __floats2half2_rn(
       fmaf(__half2float(__low2half(q0.h2)), y_lo, z1_f32),
       fmaf(__half2float(__high2half(q0.h2)), y_lo, z1_f32));
