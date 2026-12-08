@@ -170,7 +170,13 @@ class PyNcclCommunicator:
             # get the unique id from NCCL
             if not group_wide_init:
                 self.unique_id = self.nccl.ncclGetUniqueId()
-            logger.info_once("vLLM is using nccl==%s", self.nccl.ncclGetVersion())
+                logger.info_once("vLLM is using nccl==%s", self.nccl.ncclGetVersion())
+            else:
+                # Do not issue another native query after the readiness vote:
+                # a rank-local logging failure would strand peers in broadcast.
+                logger.info_once(
+                    "vLLM is using nccl version code %d", self.nccl_version
+                )
         elif not group_wide_init:
             # construct an empty unique id
             self.unique_id = ncclUniqueId()

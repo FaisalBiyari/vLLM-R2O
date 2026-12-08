@@ -1586,9 +1586,8 @@ class RocmAiterAllReduceFusionPass(VllmFusionPatternMatcherPass):
         if ca_comm is None:
             logger.warning_once(
                 "AITER allreduce fusions are disabled "
-                "because AITER Custom All Reduce is not enabled. "
-                "Set VLLM_ROCM_USE_AITER_CUSTOM_AR=1 "
-                "to enable it."
+                "because an eligible AITER Custom All Reduce "
+                "communicator is unavailable."
             )
             return
         self.ca_comm = ca_comm

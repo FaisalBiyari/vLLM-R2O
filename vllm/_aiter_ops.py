@@ -1168,14 +1168,17 @@ def _unfused_allreduce_rmsnorm(
     epsilon: float,
     gemma_norm: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    from vllm import ir
     from vllm.distributed import tensor_model_parallel_all_reduce
 
-    return torch.ops.vllm_aiter.fused_add_rms_norm(
+    # Match the current RMSNorm/GemmaRMSNorm IR contract. Gemma applies its
+    # unit offset and multiplication in FP32 before restoring the input dtype.
+    effective_weight = weight.float() + 1.0 if gemma_norm else weight
+    return ir.ops.fused_add_rms_norm(
         tensor_model_parallel_all_reduce(input_),
         residual,
-        weight,
+        effective_weight,
         epsilon,
-        gemma_norm,
     )
 
 
