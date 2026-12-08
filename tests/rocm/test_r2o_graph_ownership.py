@@ -3,6 +3,7 @@
 """Qualification for independent GPTQ output ownership on gfx1030."""
 import gc
 from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
@@ -58,11 +59,15 @@ def test_live_outputs_do_not_alias(device, gemm, second_shape):
 def test_concurrent_streams_and_host_threads(device, gemm):
     # Each thread owns its inputs, output and HIP stream. No cross-stream
     # input hazards or implicit reliance on the current/default stream.
+    ready = Barrier(2, timeout=30)
+
     def run(value):
         with torch.cuda.device(device):
             stream = torch.cuda.Stream(device=device)
             with torch.cuda.stream(stream):
-                out = gemm(*_inputs(device, m=32, value=value), False)
+                inputs = _inputs(device, m=32, value=value)
+                ready.wait()
+                out = gemm(*inputs, False)
             stream.synchronize()
             return out
 
@@ -156,6 +161,25 @@ def test_graph_replay_after_mixed_eager_work(device, gemm, shared_pool):
         _check(out_b, 128 * (value + 1))
 
 
+def test_concurrent_replay_separate_pools(device, gemm):
+    inputs_a = _inputs(device, m=5, value=1)
+    inputs_b = _inputs(device, m=5, value=2)
+    graph_a, out_a = _capture(gemm, inputs_a)
+    graph_b, out_b = _capture(gemm, inputs_b)
+    streams = [torch.cuda.Stream(device=device) for _ in range(2)]
+    for value in (1, 2, 3):
+        inputs_a[0].fill_(value)
+        inputs_b[0].fill_(value + 1)
+        for stream, graph in zip(streams, (graph_a, graph_b)):
+            stream.wait_stream(torch.cuda.current_stream(device))
+            with torch.cuda.stream(stream):
+                graph.replay()
+        torch.cuda.synchronize(device)
+        assert out_a.data_ptr() != out_b.data_ptr()
+        _check(out_a, 128 * value)
+        _check(out_b, 128 * (value + 1))
+
+
 def test_repeated_eager_allocations_are_released(device, gemm):
     # Warm up before measuring. memory_allocated measures live tensors, not
     # normal allocator reservations; the old immortal slots would grow it.
@@ -176,7 +200,7 @@ def test_repeated_eager_allocations_are_released(device, gemm):
 
 
 def test_graph_pool_released_and_recaptured(device, gemm):
-    inputs = _inputs(device, m=32, n=512)
+    inputs = _inputs(device, m=256, n=1024)
     warm = gemm(*inputs, False)
     del warm
     torch.cuda.synchronize(device)
