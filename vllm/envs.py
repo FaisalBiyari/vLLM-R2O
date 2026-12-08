@@ -162,6 +162,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS: bool = False
     VLLM_ROCM_USE_AITER_TRITON_GEMM: bool = True
     VLLM_ROCM_USE_SKINNY_GEMM: bool = True
+    VLLM_ROCM_GFX1030_GPTQ_GRAPH: bool = False
     VLLM_ROCM_GFX1030_WVSPLITK: bool = False
     VLLM_ROCM_GFX1030_WVSPLITK_EXT: str = "1"
     VLLM_ROCM_GFX1030_WVSPLITK_EXT_MAX: str = "25"
@@ -2430,6 +2431,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # back to the eager path when they do not hold.
     "VLLM_ENABLE_HPC_OPS": lambda: bool(int(os.getenv("VLLM_ENABLE_HPC_OPS", "0"))),
     # ================= gfx1030 / RDNA2 Runtime Env Vars =================
+    # Opt in only for qualification of independent-output native GPTQ graphs.
+    "VLLM_ROCM_GFX1030_GPTQ_GRAPH": lambda: (
+        os.getenv("VLLM_ROCM_GFX1030_GPTQ_GRAPH", "0").strip().lower()
+        in ("1", "true")
+    ),
     # gfx1030 / RDNA2: opt-in Triton Unified Attention
     # long-prefill tuning. Retained for explicit Triton backend use.
     "VLLM_ROCM_GFX1030_WIDE_UA": lambda: bool(

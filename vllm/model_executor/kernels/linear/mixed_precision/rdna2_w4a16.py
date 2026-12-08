@@ -31,7 +31,10 @@ import os
 
 import torch
 
+import vllm.envs as envs
 from vllm import _custom_ops as ops
+from vllm.config import get_current_vllm_config_or_none
+from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.parameter import BasevLLMParameter, permute_param_layout_
 from vllm.platforms import current_platform
 from vllm.platforms.rocm import on_gfx1030
@@ -39,6 +42,29 @@ from vllm.scalar_type import scalar_types
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from .MPLinearKernel import MPLinearKernel, MPLinearLayerConfig
+
+
+def _native_graph_policy(config, allow_graphs: bool) -> tuple[bool, str | None]:
+    """Gate managed graph serving until independent outputs are qualified."""
+    if allow_graphs:
+        return True, None
+    if config is not None:
+        model = config.model_config
+        compilation = config.compilation_config
+        if model is not None and model.enforce_eager:
+            return True, None
+        if (
+            compilation is not None
+            and compilation.cudagraph_mode == CUDAGraphMode.NONE
+            and not compilation.cudagraph_mm_encoder
+        ):
+            return True, None
+    return (
+        False,
+        "RDNA2 native GPTQ graph execution is experimental; use --enforce-eager "
+        "for native kernels or explicitly set VLLM_ROCM_GFX1030_GPTQ_GRAPH=1 "
+        "for hardware qualification",
+    )
 
 
 def _rdna2_w4a16_select_kernel(m: int, k: int, n: int, group_size: int = 32) -> str:
@@ -163,11 +189,19 @@ class RDNA2W4A16LinearKernel(MPLinearKernel):
             hasattr(torch.ops, "_rocm_C")
             and hasattr(torch.ops._rocm_C, "gptq_gemm_rdna2")
             and hasattr(torch.ops._rocm_C, "gptq_gemm_rdna2_prefill")
+            and hasattr(torch.ops._rocm_C, "rdna2_graph_output_abi")
         ):
-            return (
-                False,
-                "torch.ops._rocm_C.gptq_gemm_rdna2 missing — rebuild C++ extension",
-            )
+            return False, "RDNA2 native GPTQ output ABI missing; rebuild extension"
+
+        if torch.ops._rocm_C.rdna2_graph_output_abi() != 2:
+            return False, "RDNA2 native GPTQ requires independent-output ABI 2"
+
+        allowed, reason = _native_graph_policy(
+            get_current_vllm_config_or_none(),
+            envs.VLLM_ROCM_GFX1030_GPTQ_GRAPH,
+        )
+        if not allowed:
+            return False, reason
 
         if c.act_type != torch.float16:
             return False, "RDNA2 W4A16 kernel only supports fp16 on gfx1030"

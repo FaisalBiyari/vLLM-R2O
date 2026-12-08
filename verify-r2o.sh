@@ -19,10 +19,13 @@ PY
 echo "== 2. R2O kernels in vllm._rocm_C =="
 NAMES=$("$PY" -c "import vllm._rocm_C as c; print(c.__file__)")
 NM=$(nm -D "$NAMES" 2>/dev/null)
-for sym in wvSplitK gptq_gemm_rdna2 rdna2_set_graph_capturing gemma_rms_norm; do
+for sym in wvSplitK gptq_gemm_rdna2 rdna2_graph_output_abi gemma_rms_norm; do
   n=$(grep -c "$sym" <<<"$NM")
   [ "$n" -gt 0 ] && ok "$sym present ($n)" || bad "$sym MISSING"
 done
+
+"$PY" -c 'import torch, vllm._rocm_C; assert torch.ops._rocm_C.rdna2_graph_output_abi() == 2' \
+  && ok "RDNA2 independent-output ABI 2" || bad "RDNA2 independent-output ABI 2 missing"
 
 echo "== 3. in-tree R2O python modules =="
 "$PY" -c "import vllm.v1.attention.backends.alu_attn" 2>/dev/null && ok "alu_attn backend module" || bad "alu_attn backend module"
@@ -39,7 +42,8 @@ fi
 echo "== 5. gfx1030 environment switches =="
 for v in VLLM_ROCM_GFX1030_WVSPLITK VLLM_ROCM_GFX1030_WIDE_UA VLLM_ROCM_GFX1030_SPLITKV \
          VLLM_ROCM_GFX1030_CUSTOM_AR VLLM_ROCM_GFX1030_QUICK_REDUCE VLLM_ROCM_USE_SKINNY_GEMM \
-         VLLM_TRITON_FORCE_FIRST_CONFIG VLLM_ROCM_GFX1030_GDN_STATIC_WINNERS; do
+         VLLM_TRITON_FORCE_FIRST_CONFIG VLLM_ROCM_GFX1030_GDN_STATIC_WINNERS \
+         VLLM_ROCM_GFX1030_GPTQ_GRAPH; do
   "$PY" -c "import vllm.envs as e; getattr(e, '$v')" 2>/dev/null && ok "$v" || bad "$v unknown to vllm.envs"
 done
 

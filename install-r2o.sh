@@ -164,10 +164,10 @@ ROCM_SO="$SP_DIR/vllm/_rocm_C.abi3.so"
 NMSYM=$(nm -D "$ROCM_SO" | grep -cE "wvSplitK" || true)
 echo "wvSplitK symbols: $NMSYM"
 [ "$NMSYM" -gt 0 ] || die "KERNEL GATE FAILED — R2O wvSplitK kernels missing from _rocm_C (built without WVSPLITK=1?)"
-for sym in gptq_gemm_rdna2 rdna2_set_graph_capturing gemma_rms_norm; do
+for sym in gptq_gemm_rdna2 rdna2_graph_output_abi gemma_rms_norm; do
   echo "$sym: $(nm -D "$ROCM_SO" | grep -c "$sym" || true)"
 done
-( cd /tmp && "$VP" -c "import vllm, vllm._rocm_C; print('import ok:', vllm.__version__)" ) || die "installed-package import failed"
+( cd /tmp && "$VP" -c "import vllm, vllm._rocm_C, torch; assert torch.ops._rocm_C.rdna2_graph_output_abi() == 2; print('import ok:', vllm.__version__)" ) || die "installed-package import or RDNA2 independent-output ABI gate failed"
 
 log "step 12: alu_attn (attention/GDN kernels + platform plugin)"
 if [ "$SKIP_ALU" = "1" ]; then
