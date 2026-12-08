@@ -302,6 +302,17 @@ class QuickAllReduce:
                 )
 
         if self._gfx1030_experimental:
+            # Only the uncompressed FP16 profile has an existing gfx1030
+            # deployment baseline. BF16->FP16 can overflow finite BF16
+            # values; compressed codecs need their own numerical budgets.
+            # Do not apply the CDNA codec assumptions to this external ABI.
+            if self.qr_quant_level != QuickReduceRegime.FP:
+                logger.warning(
+                    "gfx1030 QuickReduce: only uncompressed FP is eligible "
+                    "pending numerical qualification; using RCCL."
+                )
+                return
+            self.use_fp16_kernels = False
             # Measured TP4 FP16 router boundary on the gfx1030 XGMI clique:
             # QUICK <= 327680 bytes; RCCL above the boundary.
             qr_max_size = 327680
@@ -441,6 +452,10 @@ class QuickAllReduce:
             return False
         if inp.dtype not in self._SUPPORTED_DTYPES:
             return False
+        if getattr(self, "_gfx1030_experimental", False) and (
+            inp.dtype != torch.float16 or self.qr_quant_level != QuickReduceRegime.FP
+        ):
+            return False
         inp_size = inp.numel() * inp.element_size()
         # custom quick allreduce requires input byte size to be
         # multiples of 16
@@ -462,6 +477,10 @@ class QuickAllReduce:
         """Performs an out-of-place custom quick all reduce."""
         # quick allreduce doesn't require a separate graph mode,
         # as QR uses static IPC buffer.
+        if getattr(self, "_gfx1030_experimental", False) and not (
+            self.should_quick_allreduce(inp)
+        ):
+            raise RuntimeError("gfx1030 QuickReduce: input is not eligible for FP16 FP")
         if out is None:
             out = torch.empty_like(inp)
         if self._use_flydsl_int4(inp):
