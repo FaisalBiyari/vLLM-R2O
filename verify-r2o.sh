@@ -33,10 +33,27 @@ echo "== 3. in-tree R2O python modules =="
 "$PY" -c "import vllm.triton_utils.force_first_config" 2>/dev/null && ok "force-first Triton config" || bad "force-first config"
 
 echo "== 4. alu_attn package (full optimizations dependency) =="
-if "$PY" -c "import alu_attn" 2>/dev/null; then
-  ok "alu_attn $("$PY" -c 'import alu_attn;print(alu_attn.__version__)')"
+if "$PY" - <<'PY'
+from vllm.v1.attention.backends.alu_policy import load_native
+import torch
+
+native, reason = load_native()
+if native is None:
+    raise SystemExit(f"ALU attention unavailable: {reason}")
+from vllm.v1.attention.backends.alu_policy import device_reason
+if not torch.cuda.is_available():
+    raise SystemExit("ALU runtime qualification requires visible ROCm GPUs")
+for i in range(torch.cuda.device_count()):
+    reason = device_reason(torch.device("cuda", i))
+    if reason:
+        raise SystemExit(reason)
+import alu_attn
+print(f"  alu_attn {alu_attn.__version__}: decode ABI 3, integration ABI 1")
+PY
+then
+  ok "ALU native attention ABI and visible GPU architecture"
 else
-  bad "alu_attn NOT installed — attention/GDN/QR run in degraded or stock mode (see README)"
+  bad "ALU full-profile gate unavailable (automatic attention selection may fall back)"
 fi
 
 echo "== 5. gfx1030 environment switches =="
@@ -57,7 +74,7 @@ fi
 
 echo
 echo "RESULT: $pass pass / $fail fail"
-echo "Runtime proof of engagement (after 'bash serve.sh'): watch the server log for the"
-echo "ALU capability report — BACKEND/QUICK_REDUCE/CUSTOM_AR/TRITON_PIN/NORM/GDN_* lines"
-echo "must read ON, and a temp=0 request must return a deterministic correct answer."
+echo "Runtime qualification is separate: check actual selected layer backends and"
+echo "native kernel traces, differential outputs, graph replay and performance."
+echo "A capability report, import or native ABI match alone does not prove execution."
 [ "$fail" -eq 0 ]

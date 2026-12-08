@@ -36,7 +36,7 @@ Verified in-lab: 4× W6800X (XGMI TP4) and 4× V620 (TP4). Reference model: Qwen
 - **Gemma fused layer-norm**: `csrc/rocm/layernorm_gemma.cu`
 - **Independent native GPTQ output ownership**: `csrc/rocm/rdna2_graph_keepalive.cuh` (ABI 2). The historical keepalive slots are retired. Managed graph serving with native GPTQ is experimental and requires `VLLM_ROCM_GFX1030_GPTQ_GRAPH=1`; otherwise graph-enabled configurations use another eligible backend. See [graph safety](R2O_GRAPH_SAFETY.md).
 - **GDN ops tuning**: `chunk_delta_h.py`, `chunked_prefill_paged_decode.py` (+615-line SPP/DEC path)
-- **ALU_ATTN attention backend**: in-tree module; the alu_attn platform plugin (wheel) claims gfx1030 by priority — **no `--attention-backend` flag needed**
+- **ALU_ATTN attention backend**: R2O's in-tree integration is eligible automatically for compatible gfx1030 layers. Unsupported features, BF16 paged attention and incompatible native ABIs are excluded before selection. See [ALU compatibility](R2O_ALU_COMPATIBILITY.md).
 - **Vendored `triton_kernels`**: `vllm/third_party/triton_kernels/` (build never reaches out to git)
 - **MTP speculative decoding**: `serve.sh MTP=K` (`MTP=0` off) — works with the full set above
 - **quick-reduce sources + provenance**: `experimental/gfx1030/quickreduce/`
@@ -45,13 +45,15 @@ The eight switches above describe the original production profile. Native GPTQ g
 
 ## Getting the `alu_attn` companion wheel
 
-Attached as an asset on **this repo's Releases page** (cp312 · rocm 10.1 stack),
-also published in the ALU repository releases.
+The historical companion asset was published on this repository's Releases page
+(cp312, ROCm 10.1). Current main requires the explicit ABI checks described
+in [ALU compatibility](R2O_ALU_COMPATIBILITY.md); rebuild and qualify a
+compatible companion instead of assuming the old asset is suitable.
 
 ## Proof of engagement (do this — don't trust boot lines)
 
 1. **Build gate**: `bash verify-r2o.sh` → nm symbols (`wvSplitK`, `gptq_gemm_rdna2`, `rdna2_graph_output_abi`, `gemma_rms_norm`)
-2. **Runtime gate**: server log shows the ALU capability report, all lines `ON [source: wheel]`, QR router active on every rank
+2. **Runtime gate**: verify selected layer backends, actual native kernel names in a trace, and QR router eligibility on each rank. A capability report or `ALU_DISPATCH_DEBUG=1` attempted-route count alone does not prove execution or correctness.
 3. **Correctness gate**: temp=0 known-answer probe (e.g. `17*23` → `391`) — throughput numbers on garbage output mean nothing
 4. Lab reference (2026-12-05, 4× W6800X XGMI, fp16, MTP:2): **51.5 t/s @ 1K**, 240K+ context decode OK, tool-calling OK
 

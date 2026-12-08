@@ -17,7 +17,7 @@ MODEL=/path/to/your-model bash serve.sh     # env-overridable: MODEL PORT TP GMU
 
 ⚠️ **Hardware reality:** every R2O kernel targets **gfx1030 / Navi 21** (RX 6800/6800 XT/6900 XT/6900 XTX, Radeon Pro V620/W6800X/W6900X). The build works on any Linux x86_64 PC; the *optimizations* engage only on gfx1030 — elsewhere you run stock vLLM. Full matrix + every optimization: **`docs/OPTIMIZATIONS.md`**.
 
-The full optimization set (all 8 switches from 0.11.1 production) is active by default via `serve.sh`. `alu_attn` (attention/GDN kernels + platform plugin) is a **required companion wheel — attached on the Releases page**; the installer consumes it via `--alu-wheel` (see step 12).
+The historical production profile sets all 8 optimization switches via `serve.sh`. Full acceleration requires a compatible `alu_attn` companion wheel; the installer consumes it via `--alu-wheel` (see step 12). Current main checks the native attention ABI before selecting ALU; the historical release asset is not evidence of compatibility.
 
 ## Versions (read this first)
 
@@ -25,7 +25,7 @@ The full optimization set (all 8 switches from 0.11.1 production) is active by d
 |---|---|---|
 | **R2O** (this tree) | **0.12.0** | The RDNA2 optimization line (vLLM-side). |
 | **vLLM** | 0.34.0 line (`0.34.1.dev0+g62d4bc3c7`) | The upstream base this is applied to. |
-| **ALU Attention** | 0.13.1 | The `alu_attn` kernel/platform package this tree runs with (pip install). |
+| **ALU Attention** | 0.13.1 (historical release) | Current main requires decode ABI 3 and attention integration ABI 1; rebuild/verify the companion. |
 
 - **R2O** = the optimization work on top of vLLM → this tree.
 - **ALU Attention** = the attention/kernel package + platform plugin → separate repo (`ALU`).
@@ -33,10 +33,10 @@ The full optimization set (all 8 switches from 0.11.1 production) is active by d
 
 ## What R2O 0.12.0 adds (over stock vLLM 0.34)
 
-- **ALU Attention backend, auto-activated** — the `alu_attn` platform plugin
-  claims gfx1030 by priority; no `--attention-backend` flag needed. The in-tree
-  `ALU_ATTN` backend (`vllm/v1/attention/backends/alu_attn.py`) supplies the
-  FRESH / SPP / DEC forward paths on HIP kernels.
+- **ALU Attention backend, automatically eligible** — R2O selects its in-tree
+  `ALU_ATTN` backend for compatible gfx1030 layers, with or without the
+  companion platform plugin. FRESH / SPP / DEC use native HIP kernels.
+  Unsupported configurations select another eligible backend automatically.
 - **RDNA2 GPTQ 4-bit W4A16 kernels** — native decode + prefill GEMMs
   (`csrc/rocm/q_gemm_rdna2*.cu`, `qdq_4_rdna2.cuh`,
   `vllm/model_executor/kernels/linear/mixed_precision/rdna2_w4a16.py`).
@@ -83,6 +83,18 @@ See [numerical validation and acceptance gates](docs/R2O_NUMERICAL_VALIDATION.md
 Historical serving benchmarks do not establish the performance or correctness
 of the corrected source. Rebuild and qualify the exact current commit.
 
+### ALU attention compatibility (current main)
+
+The in-tree ALU integration requires runtime-reported gfx1030, matching FP16
+or FP32 query/cache precision, supported rank-local head geometry, and native
+decode ABI 3 / attention integration ABI 1. BF16 paged attention, quantized
+KV, noncausal attention, sinks and other unsupported features are not admitted.
+`ALU_DISABLE`, `ALU_DISABLE_BACKEND`, and `ALU_PLATFORM_COMPAT_ONLY` disable
+this attention route. Automatic selection falls back before allocating the
+backend; explicitly selecting incompatible `ALU_ATTN` fails at selection.
+Uniform decode and verification graphs use paged device metadata, not captured
+eager prefill decisions. See [ALU compatibility and qualification](docs/R2O_ALU_COMPATIBILITY.md).
+
 ## The optimization switches
 
 All are **environment variables** (see `serve.sh` for the full set). Key ones:
@@ -107,7 +119,7 @@ Build-time: `VLLM_ROCM_GFX1030_WVSPLITK=1` at compile enables the C++ path too.
   AMD fork `triton==3.8.0+git669b31ac.rocm10.0.0` (prebuilt wheel picked automatically).
 - ~15 GB disk for the venv + build, 1–2 CPU-hours for the HIP compile.
 - 4× gfx1030 GPU for the reference config (W6800X / V620 / W6900X).
-- **`alu_attn` 0.13.1** wheel — **attached as an asset on this repo's Releases page** (also in the ALU repository releases). The attention kernels live there, not in this tree.
+- A companion `alu_attn` wheel meeting the ABI gates above. The historical 0.13.1 release wheel is not yet qualified against current main; use a source-built, verified companion. The attention kernels live in the ALU repository.
 
 ## Build (manual path — what `install-r2o.sh` automates)
 
@@ -128,8 +140,9 @@ export TRITON_KERNELS_SRC_DIR=$(pwd)/vllm/third_party/triton_kernels
 CCACHE_NOHASHDIR=true \
   python -m pip install --no-build-isolation --no-deps .
 
-# 3) ALU Attention 0.13.1 (separate repo, wheel install into the same venv)
-python -m pip install alu_attn-0.13.1-*.whl
+# 3) ALU Attention (separate repo, build and verify a compatible wheel)
+python -m pip install /absolute/path/to/compatible_alu_attn.whl
+python -c "from vllm.v1.attention.backends.alu_policy import load_native; native, reason = load_native(); assert native is not None, reason"
 
 # 4) quick-reduce .so — on 0.12.0 the QR .so ships inside the alu_attn wheel
 #    (qr_gfx1030_vllm034.so); experimental/gfx1030/quickreduce/ keeps the source
@@ -206,6 +219,6 @@ contribute the port.
 ## Lineage
 
 - Base: vLLM 0.34.0 line (Apache-2.0, see `LICENSE`).
-- Consumes: ALU Attention 0.13.1 (Apache-2.0, separate repo).
+- Consumes: the separately distributed ALU Attention companion; consult its own LICENSE and NOTICE. The historical release used 0.13.1.
 - Vendored `triton_kernels`: from the upstream Triton project (see its own
   license in `vllm/third_party/triton_kernels/`).
