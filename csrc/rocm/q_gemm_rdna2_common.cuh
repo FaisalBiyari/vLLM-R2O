@@ -118,48 +118,6 @@ __forceinline__ __device__ float dot22_8_f(half2 (&dq)[4], const half* a_ptr) {
   return result;
 }
 
-// Packed atomic-add via CAS-loop on a 64-bit word (4 fp16 lanes per CAS).
-// RDNA2 (gfx1030) does NOT have native v_global_atomic_pk_add_f16 (that
-// landed on gfx940), so this lowers to global_atomic_cmpswap_b64 plus retry.
-// Writes 4 output columns per row in one atomic op. The (m, n) target is
-// 8-byte aligned because n is a multiple of 4 and N is a multiple of 8.
-__forceinline__ __device__ void atomic_add_pk4_f16(half* addr, half2 v01,
-                                                   half2 v23) {
-  unsigned long long* addr_u = reinterpret_cast<unsigned long long*>(addr);
-  unsigned long long old = *addr_u;
-  while (true) {
-    union {
-      unsigned long long u;
-      half2 h2[2];
-    } cur, sum;
-    cur.u = old;
-    sum.h2[0] = __hadd2(cur.h2[0], v01);
-    sum.h2[1] = __hadd2(cur.h2[1], v23);
-    unsigned long long prev = atomicCAS(addr_u, old, sum.u);
-    if (prev == old) break;
-    old = prev;
-  }
-}
-
-// Scalar fp16 atomic-add via CAS-loop on a 16-bit word. HIP on gfx1030
-// does NOT expose atomicAdd(__half*, __half), so we lower to
-// global_atomic_cmpswap_b16 plus retry. Use this only for the tail of an
-// N-tile that falls short of the 4-column aligned bulk path. Relies on
-// __half being layout-compatible with unsigned short (true on both CUDA
-// and HIP).
-__forceinline__ __device__ void atomic_add_f16(half* addr, half v) {
-  unsigned short* addr_u = reinterpret_cast<unsigned short*>(addr);
-  unsigned short old = *addr_u;
-  while (true) {
-    half cur = *reinterpret_cast<half*>(&old);
-    half sum = __hadd(cur, v);
-    unsigned short sum_u = *reinterpret_cast<unsigned short*>(&sum);
-    unsigned short prev = atomicCAS(addr_u, old, sum_u);
-    if (prev == old) break;
-    old = prev;
-  }
-}
-
 // Precondition: n is a multiple of 4, so the 4 nibbles for columns n..n+3
 // fit in one uint32 from the [groups, N/8] packed-zeros tensor.
 __forceinline__ __device__ void load4_zeros(const uint32_t* qzeros_row, int n,
@@ -224,22 +182,26 @@ __forceinline__ __device__ void refresh_group_fp32(
   }
 }
 
-// Epilogue: write M_TILE rows of 4 consecutive N-columns via packed f16 CAS.
-// Output tensor c must be zero-initialized.
+// Accumulate split-K partials in FP32 and cast once after all blocks finish.
+// Rounding every partial to FP16 loses cancellation and can overflow even
+// when the final result fits in FP16. One split has a unique output owner.
 template <int M_TILE>
 __forceinline__ __device__ void epilogue(
     const float block_c[M_TILE][4], int m_tile, int size_m, int size_n,
-    int n, half* c) {
+    int n, float* c) {
   #pragma unroll
   for (int m = 0; m < M_TILE; ++m) {
     const int m_row = m_tile + m;
     if (m_row >= size_m) continue;
-    half* c_row = c + m_row * size_n + n;
-    half2 r01 = __halves2half2(__float2half_rn(block_c[m][0]),
-                               __float2half_rn(block_c[m][1]));
-    half2 r23 = __halves2half2(__float2half_rn(block_c[m][2]),
-                               __float2half_rn(block_c[m][3]));
-    atomic_add_pk4_f16(c_row, r01, r23);
+    float* c_row = c + m_row * size_n + n;
+    #pragma unroll
+    for (int col = 0; col < 4; ++col) {
+      if (gridDim.z == 1) {
+        c_row[col] = block_c[m][col];
+      } else {
+        atomicAdd(c_row + col, block_c[m][col]);
+      }
+    }
   }
 }
 

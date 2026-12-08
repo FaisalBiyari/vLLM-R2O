@@ -10,14 +10,8 @@
 //      Triton W4A16. gfx1030 has no WMMA ISA (that landed on RDNA3,
 //      gfx1100+), so the prefill path on gfx1030 is Triton regardless.
 //
-//   2. Direct write to f16 output via packed CAS-loop on a 64-bit
-//      word (atomic_add_pk4_f16). gfx1030 has no native
-//      v_global_atomic_pk_add_f16, so the kernel emulates one with
-//      global_atomic_cmpswap_b64. This avoids the M*N*4-byte FP32 scratch
-//      buffer + memset + cast-pass that an fp32-accumulator design would
-//      need; the caller passes a zero-initialised f16 output tensor
-//      and every block atomically adds its partial sum into it.
-//
+//   2. FP32 split-K accumulation followed by a single FP16 output cast.
+//      This avoids intermediate FP16 overflow and repeated rounding.
 //   3. Wave32 geometry sized for high CU saturation: THREADS_X=256
 //      (8 waves per block) and BLOCK_KN_SIZE=256, with each thread
 //      computing 4 N output columns. gridDim.z = K / BLOCK_KN_SIZE
@@ -68,7 +62,7 @@ namespace gptq_rdna2 {
 #if defined(__HIP__RDNA2__) || !defined(__HIP_DEVICE_COMPILE__)
 
 // Shared per-dtype helpers are in q_gemm_rdna2_common.cuh (tzero, dot22_8_f,
-// atomic_add_pk4_f16, load4_zeros, load4_scales, refresh_group, epilogue).
+// load4_zeros, load4_scales, refresh_group, epilogue).
 
 // ---------------------------------------------------------------------------
 // Main kernel.
@@ -78,7 +72,7 @@ template <typename T, int M_COUNT>
 __global__ void gemm_q4_kernel_rdna2(
     const T* __restrict__ a, const uint32_t* __restrict__ b_q_weight,
     const uint32_t* __restrict__ b_qzeros, const T* __restrict__ b_scales,
-    T* __restrict__ c, const int size_m, const int size_n, const int size_k,
+    float* __restrict__ c, const int size_m, const int size_n, const int size_k,
     const int groups, const int zero_offset, const int* __restrict__ b_q_perm) {
   const int t = threadIdx.x;
   const int offset_n = blockIdx.x * BLOCK_KN_SIZE * 4;
@@ -213,8 +207,7 @@ __global__ void gemm_q4_kernel_rdna2(
     k += 32;  // 4 weight words * 8 nibbles = 32 K elements
   }
 
-// Pack partial sums into two half2 pairs and atomically add to the
-  // zero-initialized fp16 output.
+  // Accumulate FP32 partials before the final FP16 conversion.
   epilogue<M_COUNT>(block_c, offset_m, size_m, size_n, n, c);
 }
 
@@ -222,7 +215,7 @@ __global__ void gemm_q4_kernel_rdna2(
 
 template <typename T, int M_COUNT>
 __global__ void gemm_q4_kernel_rdna2(const T*, const uint32_t*, const uint32_t*,
-    const T*, T*, const int, const int,
+    const T*, float*, const int, const int,
     const int, const int, const int,
     const int*) {}
 
@@ -235,7 +228,7 @@ __global__ void gemm_q4_kernel_rdna2(const T*, const uint32_t*, const uint32_t*,
 template <typename T, int M_COUNT>
 void launch_gemm_q4_for_mcount(const T* a, const uint32_t* b_q_weight,
                                const uint32_t* b_qzeros, const T* b_scales,
-                               const int* b_q_perm, T* c, int size_m,
+                               const int* b_q_perm, float* c, int size_m,
                                int size_n, int size_k, int groups,
                                int zero_offset, cudaStream_t stream) {
   dim3 block(THREADS_X);
@@ -263,7 +256,7 @@ void launch_gemm_q4_for_mcount(const T* a, const uint32_t* b_q_weight,
 template <typename T>
 void launch_gemm_q4(const T* a, const uint32_t* b_q_weight,
                     const uint32_t* b_qzeros, const T* b_scales,
-                    const int* b_q_perm, T* c, int size_m, int size_n,
+                    const int* b_q_perm, float* c, int size_m, int size_n,
                     int size_k, int groups, bool use_v2_format,
                     cudaStream_t stream) {
   const int zero_offset = use_v2_format ? 0 : 1;
@@ -327,17 +320,17 @@ torch::Tensor gptq_gemm_rdna2(torch::Tensor a, torch::Tensor b_q_weight,
   }
   auto stream = at::cuda::getCurrentCUDAStream();
 
-  auto opts = torch::TensorOptions().dtype(a.dtype()).device(a.device());
+  auto opts = a.options().dtype(at::kFloat);
   at::Tensor c = rdna2_owned_zeros({size_m, size_n}, opts);
 
   vllm::gptq_rdna2::launch_gemm_q4<half>(
       (const half*)a.data_ptr(), (const uint32_t*)b_q_weight.data_ptr(),
       (const uint32_t*)b_qzeros.data_ptr(), (const half*)b_scales.data_ptr(),
-      nullptr, (half*)c.data_ptr(), size_m, size_n, size_k, groups,
+      nullptr, c.data_ptr<float>(), size_m, size_n, size_k, groups,
       use_v2_format, stream);
   const auto launch_error = hipGetLastError();
   TORCH_CHECK(launch_error == hipSuccess, "RDNA2 GPTQ decode launch failed: ",
               hipGetErrorString(launch_error));
 
-  return c;
+  return c.to(a.scalar_type());
 }

@@ -8,7 +8,7 @@
 //   * Activations (A) are staged in LDS; weights (B, int4) are read directly
 //     from global and dequantized on the fly.
 //   * Inner dot uses __builtin_amdgcn_fdot2 (RDNA2's native fp16 dot).
-//   * Epilogue uses a 64-bit packed CAS atomic-add on fp16.
+//   * Epilogue accumulates split-K in FP32, then casts to FP16 once.
 //   * K_PER_SPLIT is templated so the LDS array is a true 2-D static shared
 //     array (lets the backend emit ds_read_b128 for A).
 //   * Dynamic fallback for odd K-per-split values.
@@ -78,7 +78,7 @@ using ConfigC  = Config<128, 4, 32, 16,  0>;   // small N (N_TILE=512)
 #if defined(__HIP__RDNA2__) || !defined(__HIP_DEVICE_COMPILE__)
 
 // ---------------------------------------------------------------------------
-// Device-side helpers (dot22_8_f, atomic_add_pk4_f16, load4_zeros,
+// Device-side helpers (dot22_8_f, load4_zeros,
 // load4_scales, refresh_group, epilogue) live in q_gemm_rdna2_common.cuh.
 // ---------------------------------------------------------------------------
 
@@ -90,7 +90,7 @@ template <typename Config, int K_PER_SPLIT>
 __global__ __launch_bounds__(Config::THREADS) void gemm_static_kernel(
     const half* __restrict__ a, const uint32_t* __restrict__ b_q_weight,
     const uint32_t* __restrict__ b_qzeros, const half* __restrict__ b_scales,
-    half* __restrict__ c, const int size_m, const int size_n,
+    float* __restrict__ c, const int size_m, const int size_n,
     const int size_k, const int groups, const int zero_offset,
     const int* __restrict__ b_q_perm, const int split_k) {
   constexpr int k_per_split = K_PER_SPLIT;
@@ -221,7 +221,7 @@ template <typename Config>
 __global__ __launch_bounds__(Config::THREADS) void gemm_dynamic_kernel(
     const half* __restrict__ a, const uint32_t* __restrict__ b_q_weight,
     const uint32_t* __restrict__ b_qzeros, const half* __restrict__ b_scales,
-    half* __restrict__ c, const int size_m, const int size_n,
+    float* __restrict__ c, const int size_m, const int size_n,
     const int size_k, const int groups, const int zero_offset,
     const int* __restrict__ b_q_perm, const int split_k) {
   constexpr int THREADS = Config::THREADS;
@@ -372,12 +372,12 @@ __global__ __launch_bounds__(Config::THREADS) void gemm_dynamic_kernel(
 // Unused at runtime (the dispatch path is gated by on_gfx10x() in Python).
 template <typename Config, int K_PER_SPLIT>
 __global__ __launch_bounds__(Config::THREADS) void gemm_static_kernel(
-    const half*, const uint32_t*, const uint32_t*, const half*, half*, const int,
+    const half*, const uint32_t*, const uint32_t*, const half*, float*, const int,
     const int, const int, const int, const int, const int*, const int) {}
 
 template <typename Config>
 __global__ __launch_bounds__(Config::THREADS) void gemm_dynamic_kernel(
-    const half*, const uint32_t*, const uint32_t*, const half*, half*, const int,
+    const half*, const uint32_t*, const uint32_t*, const half*, float*, const int,
     const int, const int, const int, const int, const int*, const int) {}
 
 #endif  // __HIP__RDNA2__ || !__HIP_DEVICE_COMPILE__
@@ -395,7 +395,7 @@ enum ConfigId : int { ConfigId_V1 = 0, ConfigId_A = 1, ConfigId_C = 3 };
 template <typename Config>
 inline void launch_for_config(
     const half* a, const uint32_t* b_q_weight, const uint32_t* b_qzeros,
-    const half* b_scales, const int* b_q_perm, half* c, int size_m,
+    const half* b_scales, const int* b_q_perm, float* c, int size_m,
     int size_n, int size_k, int groups, int split_k, bool use_v2_format,
     cudaStream_t stream) {
   constexpr int N_TILE = Config::N_TILE;
@@ -419,19 +419,19 @@ inline void launch_for_config(
   switch (k_per_split) {
     case 256:
       gemm_static_kernel<Config, 256>
-          <<<grid, block, shmem, stream>>>(a, b_q_weight, b_qzeros, b_scales, c,
+          <<<grid, block, 0, stream>>>(a, b_q_weight, b_qzeros, b_scales, c,
                                            size_m, size_n, size_k, groups,
                                            zero_offset, b_q_perm, split_k);
       break;
     case 512:
       gemm_static_kernel<Config, 512>
-          <<<grid, block, shmem, stream>>>(a, b_q_weight, b_qzeros, b_scales, c,
+          <<<grid, block, 0, stream>>>(a, b_q_weight, b_qzeros, b_scales, c,
                                            size_m, size_n, size_k, groups,
                                            zero_offset, b_q_perm, split_k);
       break;
     case 1024:
       gemm_static_kernel<Config, 1024>
-          <<<grid, block, shmem, stream>>>(a, b_q_weight, b_qzeros, b_scales, c,
+          <<<grid, block, 0, stream>>>(a, b_q_weight, b_qzeros, b_scales, c,
                                            size_m, size_n, size_k, groups,
                                            zero_offset, b_q_perm, split_k);
       break;
@@ -613,7 +613,7 @@ inline int maybe_force_split_k(int computed) {
 
 void launch_dispatch(
     const half* a, const uint32_t* b_q_weight, const uint32_t* b_qzeros,
-    const half* b_scales, const int* b_q_perm, half* c, int size_m,
+    const half* b_scales, const int* b_q_perm, float* c, int size_m,
     int size_n, int size_k, int groups, bool use_v2_format,
     cudaStream_t stream) {
   switch (select_config(size_m, size_n, size_k)) {
@@ -673,7 +673,7 @@ torch::Tensor gptq_gemm_rdna2_prefill(
     a = a.clone();
   }
   auto stream = at::cuda::getCurrentCUDAStream();
-  auto c = rdna2_owned_zeros({size_m, size_n}, a.options());
+  auto c = rdna2_owned_zeros({size_m, size_n}, a.options().dtype(at::kFloat));
 
   vllm::gptq_rdna2_prefill::launch_dispatch(
       reinterpret_cast<const half*>(a.data_ptr()),
@@ -681,13 +681,13 @@ torch::Tensor gptq_gemm_rdna2_prefill(
       reinterpret_cast<const uint32_t*>(b_qzeros.data_ptr()),
       reinterpret_cast<const half*>(b_scales.data_ptr()),
       nullptr,
-      reinterpret_cast<half*>(c.data_ptr()), size_m, size_n, size_k, groups,
+      c.data_ptr<float>(), size_m, size_n, size_k, groups,
       use_v2_format, stream.stream());
   const auto launch_error = hipGetLastError();
   TORCH_CHECK(launch_error == hipSuccess, "RDNA2 GPTQ prefill launch failed: ",
               hipGetErrorString(launch_error));
 
-  return c;
+  return c.to(a.scalar_type());
 }
 
 // ---------------------------------------------------------------------------
