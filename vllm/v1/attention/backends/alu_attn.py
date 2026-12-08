@@ -10,12 +10,21 @@ and the existing KV-cache update contract; Triton attention computation is
 not used by this backend's forward path.
 """
 
+import math
+import os
+
 import torch
 
-from alu_attn import _C
-from alu_attn.concurrency import SUPPORTED_GQA, SUPPORTED_HEAD_DIMS
-
 from vllm.v1.attention.backend import AttentionType
+from vllm.v1.attention.backends.alu_policy import (
+    KERNEL_PAGE_SIZES,
+    SUPPORTED_CACHE_DTYPES,
+    SUPPORTED_DTYPES,
+    SUPPORTED_GQA,
+    SUPPORTED_HEAD_DIMS,
+    device_reason,
+    load_native,
+)
 from vllm.v1.attention.backends.triton_attn import (
     TritonAttentionBackend,
     TritonAttentionImpl,
@@ -24,6 +33,95 @@ from vllm.v1.attention.backends.triton_attn import (
 
 
 class AluAttentionBackend(TritonAttentionBackend):
+    # Inherit cache representation/update and metadata, NOT Triton's wider
+    # attention semantics or BF16/quantized query support.
+    supported_dtypes = list(SUPPORTED_DTYPES)
+    supported_kv_cache_dtypes = list(SUPPORTED_CACHE_DTYPES)
+    supports_kv_cache_update_bypass = True
+
+    @staticmethod
+    def get_supported_kernel_block_sizes(kv_cache_spec=None):
+        return list(KERNEL_PAGE_SIZES)
+
+    @classmethod
+    def supports_block_size(cls, block_size):
+        return block_size is None or block_size in KERNEL_PAGE_SIZES
+
+    @classmethod
+    def get_supported_head_sizes(cls):
+        return list(SUPPORTED_HEAD_DIMS)
+
+    @classmethod
+    def supports_head_size(cls, head_size):
+        return head_size in SUPPORTED_HEAD_DIMS
+
+    @classmethod
+    def supports_attn_type(cls, attn_type):
+        return attn_type == AttentionType.DECODER
+
+    @classmethod
+    def supports_sink(cls):
+        return False
+
+    @classmethod
+    def supports_mm_prefix(cls):
+        return False
+
+    @classmethod
+    def supports_non_causal(cls):
+        return False
+
+    @classmethod
+    def supports_rswa(cls):
+        return False
+
+    @classmethod
+    def supports_alibi_sqrt(cls):
+        return False
+
+    @classmethod
+    def supports_per_head_quant_scales(cls):
+        return False
+
+    @classmethod
+    def supports_kv_connector(cls):
+        return False
+
+    @classmethod
+    def supports_pcp(cls):
+        return False
+
+    @classmethod
+    def supports_dcp(cls):
+        return False
+
+    @classmethod
+    def supports_device_cpu_query_lens_mismatch(cls):
+        return False
+
+    @classmethod
+    def supports_compute_capability(cls, capability):
+        # Capability (10,3) is not sufficient on its own (CUDA is not HIP).
+        if not torch.version.hip or capability != (10, 3):
+            return False
+        from vllm.platforms.rocm import on_gfx1030
+
+        return on_gfx1030()
+
+    @classmethod
+    def supports_combination(
+        cls, head_size, dtype, kv_cache_dtype, block_size, use_mla,
+        has_sink, use_sparse, use_mm_prefix, device_capability,
+    ):
+        if not cls.supports_compute_capability(device_capability):
+            return "ALU requires ROCm gfx1030"
+        if dtype not in SUPPORTED_DTYPES:
+            return "ALU paged attention requires FP16 or FP32"
+        if kv_cache_dtype not in (None, "auto"):
+            expected = "float16" if dtype == torch.float16 else "float32"
+            if kv_cache_dtype != expected:
+                return "ALU requires equal query and KV cache dtypes"
+        return load_native()[1]
 
     @staticmethod
     def get_name():
@@ -174,31 +272,31 @@ class AluAttentionImpl(TritonAttentionImpl):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._native, reason = load_native()
+        if reason:
+            raise RuntimeError(f"ALU_ATTN unavailable: {reason}")
+        reason = device_reason(torch.device("cuda", torch.cuda.current_device()))
+        if reason:
+            raise RuntimeError(reason)
+        if (
+            self.attn_type != AttentionType.DECODER
+            or self.num_heads <= 0 or self.num_kv_heads <= 0
+            or self.num_heads > 65535 or self.num_kv_heads > 65535
+            or self.num_heads % self.num_kv_heads
+            or self.num_heads // self.num_kv_heads not in SUPPORTED_GQA
+            or self.head_size not in SUPPORTED_HEAD_DIMS
+            or self.kv_cache_dtype not in SUPPORTED_CACHE_DTYPES
+            or self.alibi_slopes is not None or self.sinks is not None
+            or self.use_alibi_sqrt or self.chunk_lookback != -1
+            or not math.isfinite(self.scale)
+            or not math.isfinite(self.logits_soft_cap)
+            or self.logits_soft_cap < 0
+        ):
+            raise ValueError("ALU_ATTN: unsupported layer configuration")
+        self.supports_quant_query_input = False
 
-        if getattr(_C, "DECODE_ABI_VERSION", 0) < 3:
-            raise RuntimeError(
-                "ALU Attention requires native decode ABI 3 or newer"
-            )
-
-        if not torch.version.hip:
-            raise RuntimeError(
-                "ALU Attention requires ROCm PyTorch"
-            )
-
-        props = torch.cuda.get_device_properties(
-            torch.cuda.current_device()
-        )
-
-        arch = getattr(
-            props,
-            "gcnArchName",
-            "",
-        ).split(":", 1)[0]
-
-        if arch != "gfx1030":
-            raise RuntimeError(
-                f"ALU_ATTN currently supports gfx1030 only; got {arch!r}"
-            )
+    def fused_output_quant_supported(self, quant_key):
+        return False
 
     def _unsupported_reason(
         self,
@@ -222,7 +320,6 @@ class AluAttentionImpl(TritonAttentionImpl):
         if self.kv_cache_dtype not in (
             "auto",
             "float16",
-            "bfloat16",
             "float32",
         ):
             return (
@@ -300,7 +397,6 @@ class AluAttentionImpl(TritonAttentionImpl):
 
         if query.dtype not in (
             torch.float16,
-            torch.bfloat16,
             torch.float32,
         ):
             return (
@@ -513,7 +609,7 @@ class AluAttentionImpl(TritonAttentionImpl):
             if not v.is_contiguous():
                 v = v.contiguous()
 
-            result = _C.fwd_varlen(
+            result = self._native.fwd_varlen(
                 q,
                 k,
                 v,
@@ -707,7 +803,7 @@ class AluAttentionImpl(TritonAttentionImpl):
                 device=q.device,
             )
 
-            result = _C.fwd_varlen(
+            result = self._native.fwd_varlen(
                 q,
                 k_dense,
                 v_dense,
@@ -746,7 +842,7 @@ class AluAttentionImpl(TritonAttentionImpl):
         # paged KV cache directly through native ALU decode.
         cache = kv_cache.transpose(1, 2)
 
-        _C.dec(
+        self._native.dec(
             query,
             cache,
             cache,
