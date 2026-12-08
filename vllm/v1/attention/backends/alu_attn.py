@@ -15,13 +15,14 @@ import os
 
 import torch
 
-from vllm.v1.attention.backend import AttentionType
+from vllm.v1.attention.backend import AttentionCGSupport, AttentionType
 from vllm.v1.attention.backends.alu_policy import (
     KERNEL_PAGE_SIZES,
     SUPPORTED_CACHE_DTYPES,
     SUPPORTED_DTYPES,
     SUPPORTED_GQA,
     SUPPORTED_HEAD_DIMS,
+    classify_prefill,
     device_reason,
     load_native,
 )
@@ -142,130 +143,33 @@ class AluAttentionBackend(TritonAttentionBackend):
 
 
 class AluAttentionMetadataBuilder(TritonAttentionMetadataBuilder):
-    """Add CPU-derived ALU dispatch state to Triton-compatible metadata."""
+    """Use host planning only for eager prefill, device metadata for replay."""
 
-    def build(
-        self,
-        common_prefix_len,
-        common_attn_metadata,
-        fast_build=False,
-    ):
-        metadata = super().build(
-            common_prefix_len,
-            common_attn_metadata,
-            fast_build,
-        )
+    # FULL decode and uniform multi-token verification keep the existing
+    # paged native route. Mixed/prefill full graphs need separate qualification.
+    _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
+    supports_draft_decode_metadata_update = False
 
-        # This classification is performed entirely from vLLM's CPU-side
-        # scheduler metadata. It introduces no device synchronization.
-        #
-        # seq_lens_cpu_upper_bound is exact for prefill rows. A request is a
-        # fresh prefill iff its sequence length equals its current query
-        # length. We require the entire batch to be fresh before using the
-        # dense ALU forward kernel; mixed decode/extend/prefill batches remain
-        # on the native paged path.
-        all_fresh_prefill = False
-
-        # Single-request prompt metadata used by the native ALU
-        # paged-KV gather -> fwd_varlen path.
-        #
-        # These values come from vLLM's CPU-side scheduler metadata.
-        # No GPU-resident scalar is read and no device synchronization
-        # is introduced here.
-        single_prefill = False
-        single_q_len = 0
-        single_seq_len = 0
-
-        if (
-            common_attn_metadata.num_reqs > 0
-            and common_attn_metadata.max_query_len > 16
-            and common_attn_metadata.seq_lens_cpu_upper_bound is not None
-        ):
-            query_start_loc_cpu = (
-                common_attn_metadata.query_start_loc_cpu
-            )
-
-            query_lens = (
-                query_start_loc_cpu[1:]
-                - query_start_loc_cpu[:-1]
-            )
-
-            seq_lens = (
-                common_attn_metadata.seq_lens_cpu_upper_bound[
-                    : common_attn_metadata.num_reqs
-                ]
-            )
-
-            all_fresh_prefill = bool(
-                (seq_lens == query_lens).all().item()
-            )
-
-            if common_attn_metadata.num_reqs == 1:
-                # .item() here reads CPU scheduler tensors, not GPU tensors.
-                single_q_len = int(query_lens[0].item())
-                single_seq_len = int(seq_lens[0].item())
-
-                single_prefill = (
-                    single_q_len > 16
-                    and single_seq_len >= single_q_len
-                    and single_q_len
-                    == int(common_attn_metadata.num_actual_tokens)
-                )
-
-        metadata.alu_all_fresh_prefill = (
-            all_fresh_prefill
-        )
-
-        metadata.alu_single_prefill = single_prefill
-        metadata.alu_single_q_len = single_q_len
-        metadata.alu_single_seq_len = single_seq_len
-
-        # ALU_DISPATCH_DEBUG (0.6.3 concurrency dev): CPU-side dispatch
-        # counter. The metadata builder runs in Python for EVERY step
-        # (prefill + decode), including CUDA-graph decode replays (only
-        # the model forward is captured, the builder is not), so this is
-        # the runtime route proof for graph mode. Classification mirrors
-        # forward(): FRESH = all-new-prefill batch (_C.fwd_varlen),
-        # SPP = single-request paged prefill (_C.fwd_varlen),
-        # DEC = native paged decode (_C.dec). All three are native ALU
-        # kernels; Triton is inherited for metadata only.
-        if __import__("os").environ.get("ALU_DISPATCH_DEBUG") == "1":
-            _sw = getattr(self, "sliding_window", (-1, -1))
-            if isinstance(_sw, (tuple, list)):
-                _sw0, _sw1 = _sw[0], _sw[1]
-            else:
-                _sw0 = _sw1 = _sw
-            _b_fresh = bool(all_fresh_prefill) and _sw0 < 0 and _sw1 < 0
-            _b_spp = bool(single_prefill) and not _b_fresh and _sw0 < 0 and _sw1 < 0
-            _route = "FRESH" if _b_fresh else ("SPP" if _b_spp else "DEC")
-            _bst = getattr(self, "_alu_bdisp", None)
-            if _bst is None:
-                _bst = self._alu_bdisp = {"FRESH": 0, "SPP": 0, "DEC": 0,
-                                          "n": 0, "np_hi": 0}
-            _bst[_route] += 1
-            try:
-                _bst["n"] += 1
-                _bst["np_hi"] = max(_bst["np_hi"],
-                                    int(common_attn_metadata.num_reqs))
-                if _bst["n"] % 200 == 0:
-                    import torch as _t
-                    try:
-                        _rank = (_t.distributed.get_rank()
-                                 if _t.distributed.is_initialized() else 0)
-                    except Exception:
-                        _rank = "?"
-                    import sys as _s
-                    _bn, _bf, _bs, _bd, _bh = (_bst["n"], _bst["FRESH"],
-                                               _bst["SPP"], _bst["DEC"],
-                                               _bst["np_hi"])
-                    print(f"[ALU_BUILD] rank={_rank} steps={_bn} "
-                          f"FRESH={_bf} SPP={_bs} DEC={_bd} "
-                          f"num_reqs_hi={_bh}",
-                          file=_s.stderr, flush=True)
-            except Exception:
-                pass
-
+    @staticmethod
+    def _set_route(metadata, route):
+        (metadata.alu_all_fresh_prefill, metadata.alu_single_prefill,
+         metadata.alu_single_q_len, metadata.alu_single_seq_len) = route
         return metadata
+
+    def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
+        metadata = super().build(
+            common_prefix_len, common_attn_metadata, fast_build
+        )
+        return self._set_route(
+            metadata, classify_prefill(common_attn_metadata, fast_build)
+        )
+
+    def build_for_cudagraph_capture(self, common_attn_metadata):
+        # Do not use Triton's seq_lens.fill_(1): that can invalidate a
+        # multi-token verification row. Keep the runner's dummy device
+        # metadata and capture only the dynamic paged route.
+        metadata = super().build(0, common_attn_metadata)
+        return self._set_route(metadata, (False, False, 0, 0))
 
 
 class AluAttentionImpl(TritonAttentionImpl):
@@ -299,176 +203,115 @@ class AluAttentionImpl(TritonAttentionImpl):
         return False
 
     def _unsupported_reason(
-        self,
-        layer,
-        query,
-        kv_cache,
-        meta,
-        output,
-        output_scale,
+        self, layer, query, kv_cache, meta, output, output_scale,
         output_block_scale,
     ):
         if self.attn_type != AttentionType.DECODER:
             return "only decoder self-attention is supported"
-
-        if meta.use_cascade:
-            return "cascade attention is not supported"
-
-        if not isinstance(meta.causal, bool) or not meta.causal:
-            return "standard causal decoder attention is required"
-
-        if self.kv_cache_dtype not in (
-            "auto",
-            "float16",
-            "float32",
-        ):
-            return (
-                "unsupported KV cache dtype: "
-                f"{self.kv_cache_dtype}"
-            )
-
+        if getattr(meta, "use_cascade", False) or meta.causal is not True:
+            return "standard causal decoder attention without cascade is required"
+        if self.kv_cache_dtype not in SUPPORTED_CACHE_DTYPES:
+            return "unsupported KV cache dtype"
         if getattr(self, "_is_per_token_head_quant", False):
             return "per-token/head KV quantization is not supported"
-
-        if output_scale is not None:
-            return "fused output scaling is not supported"
-
-        if output_block_scale is not None:
-            return "fused output block scaling is not supported"
-
-        if self.alibi_slopes is not None:
-            return "ALiBi is not supported"
-
-        if self.sinks is not None:
-            return "attention sinks are not supported"
-
-        if self.use_alibi_sqrt:
-            return "ALiBi sqrt mode is not supported"
-
+        if output_scale is not None or output_block_scale is not None:
+            return "fused output quantization is not supported"
+        if self.alibi_slopes is not None or self.sinks is not None or self.use_alibi_sqrt:
+            return "ALiBi and sinks are not supported"
         if self.chunk_lookback != -1:
             return "chunk lookback is not supported"
-
-        for name in (
-            "mm_prefix_range_tensor",
-            "rswa_prefix_lens",
-            "rswa_window",
-        ):
+        for name in ("mm_prefix_range", "mm_prefix_range_tensor",
+                     "rswa_prefix_lens", "rswa_window"):
             if getattr(meta, name, None) is not None:
-                return (
-                    "unsupported attention metadata: "
-                    f"{name}"
-                )
-
-        # D512_ENABLEMENT_MARKER (tree-local, d512 validation stack):
-        # Gemma4 sets mm_prefix_clamp_sliding_window statically on its sliding
-        # layers (gemma4.py:531) even in pure-text --language-model-only
-        # serving. The in-kernel clamp only acts on bidirectional mm ranges,
-        # which exist only when the mm metadata tensors below are non-None —
-        # already rejected by the loop above. Co-firing on the static flag
-        # alone false-positives for all text requests (server crash during
-        # cudagraph profiling). Co-firing with actual mm metadata is a
-        # provable no-op (the loop above guarantees all tensors are None when
-        # it passes) and keeps the guard intact for any future path where the
-        # flag could matter.
-        if getattr(
-            layer,
-            "mm_prefix_clamp_sliding_window",
-            False,
-        ) and any(
-            getattr(meta, n, None) is not None
-            for n in (
-                "mm_prefix_range_tensor",
-                "rswa_prefix_lens",
-                "rswa_window",
-            )
+                return f"unsupported attention metadata: {name}"
+        reason = device_reason(query.device)
+        if reason:
+            return reason
+        if (
+            query.ndim != 3 or not query.is_contiguous()
+            or query.shape[1:] != (self.num_heads, self.head_size)
+            or query.dtype not in SUPPORTED_DTYPES
         ):
-            return (
-                "multimodal prefix window adjustment "
-                "is not supported"
-            )
-
-        if query.dim() != 3:
-            return (
-                "packed query [T,H,D] is required"
-            )
-
-        if not query.is_contiguous():
-            return "query must be contiguous"
-
-        if query.dtype not in (
-            torch.float16,
-            torch.float32,
+            return "query must be contiguous supported [T,H,D]"
+        if (
+            self.num_heads <= 0 or self.num_kv_heads <= 0
+            or self.num_heads % self.num_kv_heads
+            or self.num_heads // self.num_kv_heads not in SUPPORTED_GQA
+            or self.head_size not in SUPPORTED_HEAD_DIMS
         ):
-            return (
-                "unsupported query dtype: "
-                f"{query.dtype}"
-            )
-
-        if self.head_size not in SUPPORTED_HEAD_DIMS:
-            return (
-                "unsupported ALU head size: "
-                f"{self.head_size}"
-            )
-
-        if self.num_heads % self.num_kv_heads:
-            return (
-                "query heads must be divisible "
-                "by KV heads"
-            )
-
-        gqa = self.num_heads // self.num_kv_heads
-
-        if gqa not in SUPPORTED_GQA:
-            return (
-                "unsupported rank-local GQA ratio: "
-                f"{gqa}"
-            )
-
-        if kv_cache.dim() != 4:
-            return "expected 4-D paged KV cache"
-
-        if kv_cache.shape[1] != self.num_kv_heads:
-            return (
-                "KV cache head count does not match "
-                "local KV heads"
-            )
-
-        if kv_cache.shape[-1] != 2 * self.head_size:
-            return (
-                "ALU requires interleaved [K|V] "
-                "cache rows"
-            )
-
-        if kv_cache.dtype != query.dtype:
-            return "query/cache dtype mismatch"
-
-        page = int(kv_cache.shape[2])
-
-        if page < 1 or (page & (page - 1)):
-            return (
-                "ALU requires a power-of-two "
-                "cache page size"
-            )
-
-        if meta.query_start_loc is None:
-            return "query_start_loc is required"
-
-        if meta.seq_lens is None:
-            return "seq_lens is required"
-
-        if meta.block_table is None:
-            return "block_table is required"
-
-        if not output.is_contiguous():
-            return "output must be contiguous"
-
-        if output.numel() != query.numel():
-            return (
-                "output buffer does not match "
-                "query size"
-            )
-
+            return "unsupported rank-local head geometry"
+        if (
+            kv_cache.ndim != 4 or kv_cache.device != query.device
+            or kv_cache.dtype != query.dtype
+            or kv_cache.shape[0] <= 0
+            or kv_cache.shape[1] != self.num_kv_heads
+            or kv_cache.shape[2] not in KERNEL_PAGE_SIZES
+            or kv_cache.shape[-1] != 2 * self.head_size
+            or kv_cache.stride(-1) != 1
+            or any(stride <= 0 for stride in kv_cache.stride())
+        ):
+            return "incompatible [blocks,heads,page,K|V] cache layout or dtype"
+        if query.dtype == torch.float16 and (
+            kv_cache.data_ptr() % 16
+            or any(size > 1 and stride * 2 % 16
+                   for size, stride in zip(kv_cache.shape[:-1], kv_cache.stride()[:-1]))
+        ):
+            return "FP16 cache row bases and strides must be 16-byte aligned"
+        if self.kv_cache_dtype != "auto" and (
+            self.kv_cache_dtype != ("float16" if query.dtype == torch.float16 else "float32")
+        ):
+            return "query dtype disagrees with configured KV cache dtype"
+        for name, rank in (("query_start_loc", 1), ("seq_lens", 1), ("block_table", 2)):
+            value = getattr(meta, name, None)
+            if (
+                not isinstance(value, torch.Tensor) or value.ndim != rank
+                or value.device != query.device or value.dtype != torch.int32
+            ):
+                return f"{name} must be same-device int32 with rank {rank}"
+            if rank == 1 and not value.is_contiguous():
+                return f"{name} must be contiguous"
+        batch = meta.seq_lens.numel()
+        table = meta.block_table
+        if (
+            batch <= 0 or meta.query_start_loc.numel() != batch + 1
+            or table.shape[0] != batch or table.shape[1] <= 0
+            or table.stride(1) != 1 or table.stride(0) < table.shape[1]
+            or table.stride(0) > 2**31 - 1
+            or table.shape[1] * kv_cache.shape[2] > (2**31 - 1) // 4
+            or not 0 <= meta.num_actual_tokens <= query.shape[0]
+            or not 0 <= meta.max_query_len <= query.shape[0]
+            or not 0 <= meta.max_seq_len <= table.shape[1] * kv_cache.shape[2]
+        ):
+            return "inconsistent batch, token bounds or page-table geometry"
+        if (
+            output.device != query.device or output.dtype != query.dtype
+            or not output.is_contiguous()
+            or output.shape not in (query.shape,
+                                    (query.shape[0], self.num_heads * self.head_size))
+        ):
+            return "output must be same-device, same-dtype contiguous query shape"
+        # GPU metadata values are the runner's contract. Do not copy or inspect
+        # them on the host, especially during graph capture/replay.
         return None
+
+    def _record_route(self, route, metadata):
+        # Count actual attempted native routes, not CPU metadata candidates.
+        if os.getenv("ALU_DISPATCH_DEBUG") != "1":
+            return
+        state = getattr(self, "_alu_disp", None)
+        if state is None:
+            state = self._alu_disp = {"FRESH": 0, "SPP": 0, "DEC": 0, "n": 0}
+        state[route] += 1
+        state["n"] += 1
+        if state["n"] % 100 == 0:
+            import sys
+
+            rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+            print(
+                f"[ALU_DISPATCH] rank={rank} steps={state['n']} "
+                f"FRESH={state['FRESH']} SPP={state['SPP']} DEC={state['DEC']}",
+                file=sys.stderr, flush=True,
+            )
 
     def forward(
         self,
@@ -482,7 +325,7 @@ class AluAttentionImpl(TritonAttentionImpl):
         output_scale=None,
         output_block_scale=None,
     ):
-        if attn_metadata is None:
+        if attn_metadata is None or query.numel() == 0:
             return output.fill_(0)
 
         reason = self._unsupported_reason(
@@ -501,58 +344,10 @@ class AluAttentionImpl(TritonAttentionImpl):
                 f"{reason}"
             )
 
-        # ALU_DISPATCH_DEBUG (0.6.3 concurrency dev): per-step dispatch
-        # counter, printed to stderr every 1000 forwards per worker.
-        # Inert unless the env var is set to "1". It resolves the actual
-        # route exactly as forward() does below (FRESH/SPP = _C.fwd_varlen,
-        # DEC = _C.dec; all native ALU, no Triton) including the
-        # fresh-prefill demotions (key/value None, sliding-window layers,
-        # non-fp16, capture).
-        if __import__("os").environ.get("ALU_DISPATCH_DEBUG") == "1":
-            _sw = self.sliding_window
-            _fresh_r = (
-                bool(getattr(attn_metadata, "alu_all_fresh_prefill", False))
-                and key is not None and value is not None
-                and _sw[0] < 0 and _sw[1] < 0
-            )
-            _spp_r = (
-                bool(getattr(attn_metadata, "alu_single_prefill", False))
-                and not _fresh_r
-                and _sw[0] < 0 and _sw[1] < 0
-                and query.dtype == torch.float16
-                and not torch.cuda.is_current_stream_capturing()
-            )
-            _route = "FRESH" if _fresh_r else ("SPP" if _spp_r else "DEC")
-            _st = getattr(self, "_alu_disp", None)
-            if _st is None:
-                _st = self._alu_disp = {
-                    "FRESH": 0, "SPP": 0, "DEC": 0, "n": 0,
-                    "np_lo": 10 ** 9, "np_hi": 0, "nq_lo": 10 ** 9, "nq_hi": 0,
-                }
-            _st[_route] += 1
-            _np = int(getattr(attn_metadata, "num_reqs", -1))
-            if _np < 0 and attn_metadata.query_start_loc is not None:
-                _np = int(attn_metadata.query_start_loc.shape[0] - 1)
-            _nq = int(attn_metadata.num_actual_tokens)
-            _st["np_lo"] = min(_st["np_lo"], _np)
-            _st["np_hi"] = max(_st["np_hi"], _np)
-            _st["nq_lo"] = min(_st["nq_lo"], _nq)
-            _st["nq_hi"] = max(_st["nq_hi"], _nq)
-            _st["n"] += 1
-            if _st["n"] % 100 == 0:
-                try:
-                    _rank = (torch.distributed.get_rank()
-                             if torch.distributed.is_initialized() else 0)
-                except Exception:
-                    _rank = "?"
-                import sys as _s
-                print(
-                    f"[ALU_DISPATCH] rank={_rank} steps={_st['n']} "
-                    f"FRESH={_st['FRESH']} SPP={_st['SPP']} DEC={_st['DEC']} "
-                    f"num_reqs=[{_st['np_lo']},{_st['np_hi']}] "
-                    f"num_tokens=[{_st['nq_lo']},{_st['nq_hi']}]",
-                    file=_s.stderr, flush=True,
-                )
+        # A captured Python branch cannot be reclassified on replay.
+        # Always use the device-metadata paged route during capture.
+        with torch.cuda.device(query.device):
+            capturing = torch.cuda.is_current_stream_capturing()
 
         # Fresh prompt processing uses ALU's tiled Flash-Attention-style
         # forward kernel. This avoids using the decode-oriented paged kernel
@@ -587,8 +382,20 @@ class AluAttentionImpl(TritonAttentionImpl):
         # documented "MTP verification" path. Previously this raised and
         # crashed EngineCore the first time a KV-shared draft layer hit a
         # fresh-prefill batch.
-        if use_fresh_prefill and (key is None or value is None):
-            use_fresh_prefill = False
+        if use_fresh_prefill:
+            n = attn_metadata.num_actual_tokens
+            use_fresh_prefill = (
+                not capturing
+                and 0 < n <= query.shape[0]
+                and 0 < attn_metadata.max_query_len <= n
+                and all(
+                    t is not None and t.ndim == 3
+                    and t.shape[0] >= n
+                    and t.shape[1:] == (self.num_kv_heads, self.head_size)
+                    and t.device == query.device and t.dtype == query.dtype
+                    for t in (key, value)
+                )
+            )
 
         if use_fresh_prefill and no_sliding_window:
 
@@ -609,6 +416,7 @@ class AluAttentionImpl(TritonAttentionImpl):
             if not v.is_contiguous():
                 v = v.contiguous()
 
+            self._record_route("FRESH", attn_metadata)
             result = self._native.fwd_varlen(
                 q,
                 k,
@@ -616,7 +424,7 @@ class AluAttentionImpl(TritonAttentionImpl):
                 attn_metadata.query_start_loc,
                 attn_metadata.query_start_loc,
                 attn_metadata.max_query_len,
-                attn_metadata.max_seq_len,
+                attn_metadata.max_query_len,
                 self.scale,
                 True,
                 -1,
@@ -680,7 +488,7 @@ class AluAttentionImpl(TritonAttentionImpl):
             and not use_fresh_prefill
             and no_sliding_window
             and query.dtype == torch.float16
-            and not torch.cuda.is_current_stream_capturing()
+            and not capturing
         ):
             q_len = int(
                 getattr(
@@ -803,6 +611,7 @@ class AluAttentionImpl(TritonAttentionImpl):
                 device=q.device,
             )
 
+            self._record_route("SPP", attn_metadata)
             result = self._native.fwd_varlen(
                 q,
                 k_dense,
@@ -842,6 +651,7 @@ class AluAttentionImpl(TritonAttentionImpl):
         # paged KV cache directly through native ALU decode.
         cache = kv_cache.transpose(1, 2)
 
+        self._record_route("DEC", attn_metadata)
         self._native.dec(
             query,
             cache,

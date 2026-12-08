@@ -109,3 +109,47 @@ def device_reason(device: torch.device) -> str | None:
     if arch != "gfx1030":
         return f"ALU requires runtime-reported gfx1030, got {arch}"
     return None
+
+
+def classify_prefill(common, fast_build=False):
+    """Return eager-only (fresh, single, q_len, seq_len) from CPU facts.
+
+    CPU seq_lens are upper bounds for asynchronous verification. Require
+    actual prefill rows, never infer freshness merely from equal lengths.
+    Missing, padded, stale or non-CPU facts demote to paged attention.
+    """
+    paged = (False, False, 0, 0)
+    if (
+        fast_build or common.num_reqs <= 0 or common.max_query_len <= 16
+        or common.causal is not True
+    ):
+        return paged
+    n = common.num_reqs
+    starts = common.query_start_loc_cpu
+    seq = common.seq_lens_cpu_upper_bound
+    prefill = common.is_prefilling
+    if (
+        not all(isinstance(t, torch.Tensor) and t.device.type == "cpu"
+                and t.ndim == 1 for t in (starts, seq, prefill))
+        or starts.numel() != n + 1
+        or seq.numel() < n or prefill.numel() < n
+        or starts.dtype not in (torch.int32, torch.int64)
+        or seq.dtype not in (torch.int32, torch.int64)
+        or prefill.dtype != torch.bool
+    ):
+        return paged
+    if int(starts[0]) != 0 or int(starts[-1]) != common.num_actual_tokens:
+        return paged
+    q = starts[1:].to(torch.int64) - starts[:-1].to(torch.int64)
+    seq = seq[:n]
+    if (
+        not bool(prefill[:n].all())
+        or not bool(((q > 0) & (seq >= q)).all())
+        or int(q.max()) != common.max_query_len
+        or int(seq.max()) > common.max_seq_len
+    ):
+        return paged
+    fresh = bool((q == seq).all())
+    if n == 1:
+        return fresh, True, int(q[0]), int(seq[0])
+    return fresh, False, 0, 0
