@@ -44,6 +44,7 @@ from vllm.v1.attention.backend import (
     AttentionType,
 )
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.attention.backends.alu_policy import AluLayerConfig, layer_reason
 from vllm.v1.attention.selector import get_attn_backend
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
@@ -368,6 +369,13 @@ class Attention(nn.Module, AttentionLayerBase):
         # weight and activation dtype.
         dtype = torch.get_default_dtype()
         self.act_dtype = dtype
+        alu_layer_config = AluLayerConfig(
+            num_heads, num_kv_heads, self.head_size_v, self.kv_cache_torch_dtype,
+            has_alibi=alibi_slopes is not None,
+            use_alibi_sqrt=bool(use_alibi_sqrt),
+            chunk_lookback=extra_impl_args.get("chunk_lookback", -1),
+            query_pre_quantized=query_pre_quantized,
+        )
         if attn_backend is None:
             self.attn_backend = get_attn_backend(
                 head_size,
@@ -379,9 +387,17 @@ class Attention(nn.Module, AttentionLayerBase):
                 use_per_head_quant_scales=use_per_head_quant_scales,
                 attn_type=attn_type,
                 has_sliding_window=sliding_window is not None,
+                alu_layer_config=alu_layer_config,
             )
         else:
             self.attn_backend = attn_backend
+        if self.attn_backend.get_name() == "ALU_ATTN":
+            reason = layer_reason(alu_layer_config, head_size, dtype)
+            if reason or not self.attn_backend.supports_dtype(dtype):
+                raise ValueError(
+                    f"ALU_ATTN incompatible layer {prefix}: "
+                    f"{reason or 'dtype not supported'}"
+                )
         backend_supports_alibi_sqrt = self.attn_backend.supports_alibi_sqrt()
         use_alibi_sqrt = use_alibi_sqrt if use_alibi_sqrt else False
         if use_alibi_sqrt and not backend_supports_alibi_sqrt:

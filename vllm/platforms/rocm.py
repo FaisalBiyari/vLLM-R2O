@@ -16,6 +16,7 @@ from torch.distributed.distributed_c10d import is_nccl_available
 import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.attention.backends.alu_policy import AluLayerConfig, layer_reason
 
 from .interface import DeviceCapability, Platform, PlatformEnum, in_wsl
 
@@ -641,12 +642,35 @@ def _get_invalid_reasons(
     *,
     is_turboquant_run: bool,
     is_ultraquant_run: bool = False,
+    alu_layer_config: AluLayerConfig | None = None,
 ) -> list[str]:
     """Why this backend cannot serve the layer, empty when it can."""
     invalid_reasons = backend_class.validate_configuration(
         device_capability=device_capability,
         **attn_selector_config._asdict(),
     )
+    if backend_class.get_name() == "ALU_ATTN":
+        reason = layer_reason(
+            alu_layer_config, attn_selector_config.head_size,
+            attn_selector_config.dtype,
+        )
+        if reason:
+            invalid_reasons.append(reason)
+    if alu_layer_config is not None:
+        if (
+            alu_layer_config.use_alibi_sqrt
+            and not backend_class.supports_alibi_sqrt()
+        ):
+            invalid_reasons.append("ALiBi sqrt not supported")
+        if (
+            alu_layer_config.chunk_lookback != -1
+            and backend_class.get_name() != "TRITON_ATTN"
+        ):
+            invalid_reasons.append("chunk lookback requires TRITON_ATTN")
+        if not backend_class.supports_head_size_v(
+            attn_selector_config.head_size, alu_layer_config.head_size_v
+        ):
+            invalid_reasons.append("V head size not supported")
     if (
         not invalid_reasons
         and is_turboquant_run
@@ -743,6 +767,8 @@ class RocmPlatform(Platform):
         device_capability: DeviceCapability,
         attn_selector_config: "AttentionSelectorConfig",
         num_heads: int | None = None,
+        *,
+        alu_layer_config: AluLayerConfig | None = None,
     ) -> tuple[
         list[tuple["AttentionBackendEnum", int]],
         dict["AttentionBackendEnum", list[str]],
@@ -809,6 +835,7 @@ class RocmPlatform(Platform):
                 AttentionBackendEnum.ROCM_ATTN,
             )
         is_turboquant_run = _uses_turboquant(vllm_config)
+        is_ultraquant_run = _uses_ultraquant(vllm_config)
         for priority, backend in enumerate(backend_priorities):
             try:
                 invalid_reasons_i = _get_invalid_reasons(
@@ -816,6 +843,8 @@ class RocmPlatform(Platform):
                     device_capability,
                     attn_selector_config,
                     is_turboquant_run=is_turboquant_run,
+                    is_ultraquant_run=is_ultraquant_run,
+                    alu_layer_config=alu_layer_config,
                 )
             except ImportError:
                 invalid_reasons_i = ["ImportError"]
@@ -832,6 +861,8 @@ class RocmPlatform(Platform):
         selected_backend: "AttentionBackendEnum | None",
         attn_selector_config: "AttentionSelectorConfig",
         num_heads: int | None = None,
+        *,
+        alu_layer_config: AluLayerConfig | None = None,
     ) -> str:
         device_capability = cls.get_device_capability()
         assert device_capability is not None
@@ -851,6 +882,7 @@ class RocmPlatform(Platform):
                     attn_selector_config,
                     is_turboquant_run=is_turboquant_run,
                     is_ultraquant_run=is_ultraquant_run,
+                    alu_layer_config=alu_layer_config,
                 )
             except ImportError:
                 sel_invalid_reasons = ["ImportError"]
@@ -876,7 +908,7 @@ class RocmPlatform(Platform):
                 [_TURBOQUANT_LAYOUT_REASON],
                 [_ULTRAQUANT_LAYOUT_REASON],
             )
-            if not is_packed_kv_fallback:
+            if selected_backend == AttentionBackendEnum.ALU_ATTN or not is_packed_kv_fallback:
                 raise ValueError(
                     f"Selected backend {selected_backend} is not valid for "
                     f"this configuration. Reason: {sel_invalid_reasons}"
@@ -898,6 +930,7 @@ class RocmPlatform(Platform):
             device_capability=device_capability,
             attn_selector_config=attn_selector_config,
             num_heads=num_heads,
+            alu_layer_config=alu_layer_config,
         )
         reasons_str = (
             "{"

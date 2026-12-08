@@ -14,6 +14,7 @@ from vllm.config.cache import (
 )
 from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.v1.attention.backend import AttentionBackend, AttentionType
+from vllm.v1.attention.backends.alu_policy import AluLayerConfig
 from vllm.v1.attention.backends.registry import (
     MambaAttentionBackendEnum,
 )
@@ -118,6 +119,7 @@ def get_attn_backend(
     attn_type: str | None = None,
     num_heads: int | None = None,
     has_sliding_window: bool = False,
+    alu_layer_config: AluLayerConfig | None = None,
 ) -> type[AttentionBackend]:
     """Selects which attention backend to use and lazily imports it."""
     if kv_cache_dtype is not None:
@@ -197,6 +199,7 @@ def get_attn_backend(
         backend=backend,
         attn_selector_config=attn_selector_config,
         num_heads=num_heads,
+        alu_layer_config=alu_layer_config,
         _run_kv_cache_dtype=(
             cache_config.cache_dtype if cache_config is not None else None
         ),
@@ -210,16 +213,46 @@ def _cached_get_attn_backend(
     num_heads: int | None = None,
     *,
     _run_kv_cache_dtype: CacheDType | None = None,
+    alu_layer_config: AluLayerConfig | None = None,
 ) -> type[AttentionBackend]:
     # Some platform selectors inspect the run-wide cache dtype. Keep it in the
     # cache key even though they read the value from the current config.
     from vllm.platforms import current_platform
 
-    attention_cls = current_platform.get_attn_backend_cls(
-        backend,
-        attn_selector_config=attn_selector_config,
-        num_heads=num_heads,
-    )
+    # R2O owns the in-tree ALU attention integration. The companion's
+    # optional platform plugin may otherwise select its out-of-tree backend
+    # before our compatibility checks. Leave all its other platform methods
+    # (including communications) and unrelated plugins untouched.
+    platform_type = type(current_platform)
+    if current_platform.is_rocm() and (
+        (platform_type.__module__, platform_type.__name__)
+        in (
+            ("vllm.platforms.rocm", "RocmPlatform"),
+            ("alu_attn.alu_platform", "ALUPlatform"),
+        )
+    ):
+        from vllm.platforms.rocm import RocmPlatform
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        # Treat the ALU-owned CUSTOM alias as an explicit ALU request, not
+        # as permission to silently select another backend. Foreign CUSTOM
+        # owners remain subject to normal host selection.
+        if (
+            backend == AttentionBackendEnum.CUSTOM
+            and backend.get_path()
+            == "alu_attn.vllm_backend.AluAttentionBackend"
+        ):
+            backend = AttentionBackendEnum.ALU_ATTN
+        attention_cls = RocmPlatform.get_attn_backend_cls(
+            backend, attn_selector_config=attn_selector_config,
+            num_heads=num_heads, alu_layer_config=alu_layer_config,
+        )
+    else:
+        attention_cls = current_platform.get_attn_backend_cls(
+            backend,
+            attn_selector_config=attn_selector_config,
+            num_heads=num_heads,
+        )
     if not attention_cls:
         raise ValueError(
             f"Invalid attention backend for {current_platform.device_name}"

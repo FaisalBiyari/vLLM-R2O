@@ -82,7 +82,7 @@ def load_native():
     if not torch.version.hip:
         return None, "ALU requires ROCm PyTorch"
     try:
-        native = import_module("alu_attn._C")
+        native = getattr(import_module("alu_attn"), "_C")
         capability = import_module("alu_attn.concurrency")
         if getattr(native, "DECODE_ABI_VERSION", None) != DECODE_ABI:
             return None, f"ALU requires decode ABI {DECODE_ABI}"
