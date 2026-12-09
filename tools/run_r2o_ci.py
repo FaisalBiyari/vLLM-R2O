@@ -36,13 +36,17 @@ def digest(path):
 def clean_env():
     env = dict(os.environ)
     for key in tuple(env):
-        if (key.startswith(("VLLM_", "ALU_", "R2O_TEST_", "PYTEST_", "AWS_", "S3_"))
+        if (key.startswith(("VLLM_", "ALU_", "R2O_TEST_", "PYTEST_", "AWS_", "S3_",
+                            "NCCL_", "RCCL_"))
                 or key in ("PYTHONPATH", "PYTHONHOME", "LD_PRELOAD", "HF_TOKEN",
                            "HUGGING_FACE_HUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")):
             env.pop(key)
     env.update(PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", HF_HUB_OFFLINE="1",
                TRANSFORMERS_OFFLINE="1", VLLM_NO_USAGE_STATS="1", DO_NOT_TRACK="1",
-               VLLM_SERVER_DEV_MODE="0", VLLM_SKIP_P2P_CHECK="0")
+               VLLM_SERVER_DEV_MODE="0", VLLM_SKIP_P2P_CHECK="0",
+               VLLM_HOST_IP="127.0.0.1", VLLM_DP_MASTER_IP="127.0.0.1",
+               VLLM_NIXL_SIDE_CHANNEL_HOST="127.0.0.1",
+               RAY_ADDRESS="local", RAY_USAGE_STATS_ENABLED="0")
     return env
 
 
@@ -59,6 +63,10 @@ def runtime_preflight(args, stage, env, revision):
     require((record / "INSTALL_COMPLETE").is_file()
             and (record / "source-commit.txt").read_text().strip() == revision,
             "runtime install/build record must match this exact source revision")
+    if args.profile in ARCHES:
+        require(args.arch in ARCHES[args.profile], "unsupported expected architecture")
+        require(not any(key.startswith("HSA_OVERRIDE_GFX_VERSION") for key in env),
+                "baseline hardware qualification must not spoof architecture")
     paths = ["vllm/r2o_env.py", "vllm/envs.py", "vllm/platforms/rocm_arch.py",
              "vllm/triton_utils/force_first_config.py",
              "vllm/distributed/device_communicators/quick_reduce_policy.py",
@@ -80,10 +88,8 @@ print(json.dumps({"package": str(package), "torch": torch.__version__,
                 f"installed Python source differs from reviewed revision: {name}")
     info["record"] = str(record)
     info["source_commit"] = revision
+    info["runtime_record_sha256"] = digest(record / "source-commit.txt")
     if args.profile in ARCHES:
-        require(args.arch in ARCHES[args.profile], "unsupported expected architecture")
-        require("HSA_OVERRIDE_GFX_VERSION" not in env,
-                "baseline hardware qualification must not spoof architecture")
         devices = info["devices"]
         require(args.devices is not None and len(devices) == args.devices
                 and bool(devices) and all(d == args.arch for d in devices),
@@ -138,7 +144,8 @@ def run_suite(profile, suite, cwd, report, env):
            "import sys; sys.path.insert(0, sys.argv[1]); import pytest; "
            "raise SystemExit(pytest.main(sys.argv[2:]))",
            str(cwd), "-c", str(cwd / "pyproject.toml"), "-q", "-ra",
-           "-o", "addopts=", "-o", "junit_family=xunit2", "-p", "no:cacheprovider",
+           "-o", "addopts=", "-o", "junit_family=xunit2", "-o", "xfail_strict=true",
+           "-p", "no:cacheprovider",
            "--junitxml", str(xml)]
     # Only the real model fixture and upstream CDNA suite use root conftest.
     if profile not in ("architecture-model", "cdna-qr"):
@@ -189,6 +196,7 @@ def main():
     require(args.report is not None, "new report directory required")
     report = args.report.resolve()
     require(not report.is_relative_to(ROOT), "report must be outside source checkout")
+    os.umask(0o077)
     report.mkdir(mode=0o700, parents=False, exist_ok=False)
     summary = {"profile": args.profile, "revision": args.revision,
                "tree": git("rev-parse", "HEAD^{tree}"), "python": sys.version,
@@ -201,6 +209,10 @@ def main():
             if args.profile != "offline":
                 stage_tests(stage, args.revision)
                 cwd = stage
+                rpc = stage / "rpc"
+                rpc.mkdir(mode=0o700)
+                env["VLLM_RPC_BASE_PATH"] = str(rpc)
+                env["RAY_TMPDIR"] = str(stage / "ray")
                 summary["runtime"] = runtime_preflight(args, stage, env, args.revision)
             else:
                 for executable in ("git", "bash", "c++", "cmake", "openssl"):
