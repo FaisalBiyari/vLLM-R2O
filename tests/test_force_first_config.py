@@ -248,7 +248,6 @@ def test_bounded_cache_and_fork_reset(policy, selection, monkeypatch):
         selector.run()
     assert len(selector.cache) == 2
     old_lock = selector.lock
-    monkeypatch.setattr(policy.os, "getpid", lambda: selector.pid + 1)
     # Change simulated process identity once, not on each getpid call.
     new_pid = selector.pid + 1
     monkeypatch.setattr(policy.os, "getpid", lambda: new_pid)
@@ -355,3 +354,85 @@ def test_compile_only_preflight_never_invokes_launcher(policy, monkeypatch):
     fn.run = unexpected
     with pytest.raises(RuntimeError, match="compiler bug"):
         policy._preflight(fn, (), {}, Config(), 32)
+
+
+def test_scoped_decorator_does_not_modify_class(policy, monkeypatch):
+    class JITFunction:
+        def __init__(self, module, name):
+            self.base = NS(__module__=module, __qualname__=name)
+
+    class Autotuner:
+        def __init__(self, fn):
+            self.fn = fn
+            self.base_fn = fn.base
+
+        def run(self, *args, **kwargs):
+            return "stock"
+
+    stock = Autotuner.run
+    monkeypatch.setitem(sys.modules, "triton.runtime.autotuner", NS(Autotuner=Autotuner))
+    monkeypatch.setitem(sys.modules, "triton.runtime.jit", NS(JITFunction=JITFunction))
+    monkeypatch.setitem(sys.modules, "vllm.triton_utils", NS(
+        triton=NS(autotune=lambda **options: Autotuner),
+    ))
+    monkeypatch.setattr(policy, "_supported_triton", lambda: True)
+    fn = JITFunction(policy._PREFIX + "cumsum", "chunk_local_cumsum_scalar_kernel")
+    decorate = policy.r2o_autotune(configs=[], key=[])
+    assert isinstance(decorate(fn).run.__self__, policy._Selector)
+    assert Autotuner.run is stock
+    assert decorate(JITFunction("other", fn.base.__qualname__)).run.__func__ is stock
+    assert policy.r2o_autotune(configs=[], key=[], pre_hook=lambda: None)(fn).run.__func__ is stock
+    policy.envs.VLLM_TRITON_FORCE_FIRST_CONFIG = False
+    assert decorate(fn).run.__func__ is stock
+    policy.envs.VLLM_TRITON_FORCE_FIRST_CONFIG = True
+    monkeypatch.setattr(policy, "_supported_triton", lambda: False)
+    assert decorate(fn).run.__func__ is stock
+
+
+def test_empty_amd_hook_chains_are_not_truthy_vetoes(policy, monkeypatch):
+    # The pinned AMD HookChain has no __bool__ or __len__.
+    runtime = NS(interpret=False, jit_cache_hook=None, jit_post_compile_hook=None,
+                 add_stages_inspection_hook=None, kernel_load_start_hook=NS(calls=[]),
+                 kernel_load_end_hook=NS(calls=[]))
+    compilation = NS(listener=None, override=False, always_compile=False)
+    knobs = NS(runtime=runtime, compilation=compilation, autotuning=NS(listener=None))
+    active = NS(get=lambda: None)
+    monkeypatch.setitem(sys.modules, "triton", NS(knobs=knobs))
+    monkeypatch.setitem(sys.modules, "triton.runtime._async_compile", NS(active_mode=active))
+    assert not policy._stock_runtime_required()
+    runtime.kernel_load_start_hook.calls.append(object())
+    assert policy._stock_runtime_required()
+    runtime.kernel_load_start_hook.calls.clear()
+    active.get = lambda: object()
+    assert policy._stock_runtime_required()
+
+
+def test_exact_jit_cache_check_does_not_compile(policy, monkeypatch):
+    class CompiledKernel:
+        function = object()
+        metadata = NS(num_warps=4)
+        n_max_threads = 256
+
+    kernel = CompiledKernel()
+    knobs = NS(runtime=NS(debug=True), compilation=NS(instrumentation_mode="trace"))
+    monkeypatch.setitem(sys.modules, "triton", NS(knobs=knobs))
+    monkeypatch.setitem(sys.modules, "triton.compiler.compiler", NS(CompiledKernel=CompiledKernel))
+    monkeypatch.setitem(sys.modules, "triton.runtime.jit",
+                        NS(compute_cache_key=lambda cache, spec, options: (tuple(spec), options)))
+
+    def binder(*args, **kwargs):
+        assert args == (64,)
+        assert kwargs["debug"] is True
+        assert kwargs["instrumentation_mode"] == "trace"
+        assert "grid" not in kwargs and "warmup" not in kwargs
+        return {}, [kwargs["num_warps"]], "options"
+
+    target = NS(backend="hip", arch="gfx1030")
+    kernels = {((4,), "options"): kernel}
+    fn = NS(device_caches={0: (kernels, {}, target, None, binder)}, debug=False)
+    kwargs = {"grid": (1,), "warmup": False}
+    assert policy._ready_for_capture(fn, (64,), kwargs, Config(), 0, 32)
+    assert not policy._ready_for_capture(fn, (64,), kwargs, Config(warps=2), 0, 32)
+    assert not policy._ready_for_capture(fn, (64,), kwargs, Config(), 1, 32)
+    kernel.function = None
+    assert not policy._ready_for_capture(fn, (64,), kwargs, Config(), 0, 32)
