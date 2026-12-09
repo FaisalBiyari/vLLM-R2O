@@ -32,7 +32,8 @@ The installer uses a committed dependency lock, or an explicitly trusted
 external lock and SHA-256. Each wheel must be locally available or have an
 exact HTTPS URL in that lock. No live package-index resolution is performed.
 An existing trusted Python 3.12 interpreter (system or managed) is required.
---check-only stages and verifies artifacts without installing or building.
+--check-only stages and verifies artifacts without installing or building;
+it also accepts a trusted newer CPython for artifact validation only.
 USAGE
 }
 need_value() { [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || die "$1 requires a value"; }
@@ -88,14 +89,22 @@ done
 if [[ -z "$PYTHON" ]]; then
   PYTHON=$(command -v python3.12 || true)
   if [[ -z "$PYTHON" ]] && command -v uv >/dev/null; then
-    PYTHON=$(UV_OFFLINE=1 UV_PYTHON_DOWNLOADS=never uv python find 3.12 2>/dev/null || true)
+    PYTHON=$(UV_NO_CONFIG=1 UV_OFFLINE=1 UV_PYTHON_DOWNLOADS=never uv python find 3.12 2>/dev/null || true)
+  fi
+  if [[ -z "$PYTHON" && $CHECK_ONLY == 1 ]]; then
+    PYTHON=$(command -v python3 || true)
   fi
 fi
 [[ -n "$PYTHON" ]] || die "install trusted Python 3.12 first or supply --python"
 PYTHON=$(command -v -- "$PYTHON") || die "Python executable not found"
 PYTHON=$(realpath -e -- "$PYTHON") || die "Python executable not found"
-"$PYTHON" -I -c 'import sys; assert sys.version_info[:2] == (3, 12)' ||
-  die "Python 3.12 required"
+if [[ $CHECK_ONLY == 1 ]]; then
+  "$PYTHON" -I -c 'import sys; sys.exit(not (sys.implementation.name == "cpython" and sys.version_info[:2] >= (3, 12)))' ||
+    die "artifact preflight requires CPython 3.12 or newer"
+else
+  "$PYTHON" -I -c 'import sys; sys.exit(not (sys.implementation.name == "cpython" and sys.version_info[:2] == (3, 12)))' ||
+    die "installation requires CPython 3.12"
+fi
 
 COMMIT=$(git -C "$REPO" rev-parse --verify HEAD) || die "a Git source checkout is required"
 [[ -z "$(git -C "$REPO" status --porcelain --untracked-files=no)" ]] ||
