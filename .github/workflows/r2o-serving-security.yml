@@ -1,0 +1,38 @@
+name: R2O serving security
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - serve.sh
+      - scripts/**
+      - docker-r2o/**
+      - tools/r2o_serve_supervisor.py
+      - vllm/entrypoints/common/cli_args.py
+      - vllm/entrypoints/cli/serve.py
+      - vllm/entrypoints/launchers/app.py
+      - vllm/entrypoints/serve/middleware/**
+      - tests/standalone_tests/test_r2o_serving_security.py
+      - tests/rocm/test_r2o_launch_environment.py
+      - .github/workflows/r2o-serving-security.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  managed-serving:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check shell syntax and execute GPU-free security regressions
+        run: |
+          test "$(id -u)" != 0
+          command -v openssl
+          /usr/bin/python3 -I -c 'import os, signal, sys; assert sys.version_info[:2] == (3, 12); assert hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")'
+          bash -n serve.sh
+          for file in scripts/*.sh docker-r2o/entrypoint.sh; do bash -n "$file"; done
+          /usr/bin/python3 -I tests/standalone_tests/test_r2o_serving_security.py -v
