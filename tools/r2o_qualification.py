@@ -11,7 +11,10 @@ import statistics
 import sys
 from pathlib import Path
 
-from r2o_ci_policy import PROFILES, require
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from r2o_ci_policy import (  # noqa: E402
+    PROFILES, require, validate_junit, validate_subtest_audit,
+)
 
 BASE = "62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
 SCOPES = ("v620", "w6800x-duo", "alu", "gfx1030-qr", "gfx942-qr",
@@ -104,7 +107,8 @@ def check_profile(report, row, revision, tree):
             and runtime["devices"] == [row["arch"]] * row["devices"],
             "runtime architecture/count/source mismatch")
     if "tp" in row:
-        require(runtime.get("tp") == row["tp"], "runtime TP mismatch")
+        require(type(runtime.get("tp")) is int and runtime["tp"] == row["tp"],
+                "runtime TP mismatch")
     if row["profile"] == "gfx1030-qr":
         require(hexid(runtime.get("qr_sha256"), 64), "QR binary identity absent")
     suites = report["suites"]
@@ -176,8 +180,10 @@ def check_benchmarks(report, row, revision, tree, gate):
 
 def check_bundle(index, root, revision, tree, scopes):
     require(hexid(revision, 40) and hexid(tree, 40), "invalid expected source identity")
-    require(index["schema"] == 1 and index["revision"] == revision and index["tree"] == tree
-            and sorted(index["scope"]) == sorted(scopes), "candidate or approved scope mismatch")
+    require(type(index["schema"]) is int and index["schema"] == 1
+            and index["revision"] == revision and index["tree"] == tree
+            and isinstance(index["scope"], list) and sorted(index["scope"]) == sorted(scopes),
+            "candidate or approved scope mismatch")
     expected = matrix(scopes)
     require(set(index["gates"]) == set(expected), "missing or unexpected qualification gates")
     used = set()
@@ -200,12 +206,31 @@ def check_bundle(index, root, revision, tree, scopes):
                         f"{gate}: evidence hash mismatch")
             used.add(name)
             paths.append(path)
-        # For typed gates the first attachment is the actual report; remaining
-        # attachments retain raw logs/identity/topology evidence for owner review.
+        # For a profile, require its raw XML and independent hook audit in
+        # suite order, as well as the summary. Never rely on counts alone.
         if "profile" in row:
-            check_profile(read_json(paths[0]), row, revision, tree)
+            report = read_json(paths[0])
+            check_profile(report, row, revision, tree)
+            suites = report["suites"]
+            require(len(paths) >= 1 + 2 * len(suites), "profile JUnit/hook evidence missing")
+            for i, suite in enumerate(suites):
+                xml, audit_path = paths[1 + 2 * i:3 + 2 * i]
+                audit = validate_subtest_audit(audit_path)
+                actual = validate_junit(xml, row["profile"], suite["suite"], audit)
+                require(all(suite[k] == v for k, v in actual.items())
+                        and suite["passed_subtests"] == audit["passed_subtests"],
+                        "raw JUnit/hook results differ from profile summary")
         elif "benchmark_tps" in row:
+            require(len(paths) >= 2, "raw benchmark evidence missing")
             check_benchmarks(read_json(paths[0]), row, revision, tree, gate)
+        else:
+            require(len(paths) >= 2, "manual gate requires attestation and underlying evidence")
+            attestation = read_json(paths[0])
+            require(attestation["revision"] == revision and attestation["tree"] == tree
+                    and attestation["gate"] == gate and attestation["status"] == "PASS"
+                    and isinstance(attestation["reviewer"], str) and attestation["reviewer"].strip()
+                    and isinstance(attestation["checks"], str) and attestation["checks"].strip(),
+                    "manual gate attestation identity or review missing")
     return len(expected)
 
 

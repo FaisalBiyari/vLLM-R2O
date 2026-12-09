@@ -4,6 +4,7 @@
 
 import importlib.util
 import hashlib
+import json
 import os
 import subprocess
 import tempfile
@@ -216,21 +217,39 @@ class QualificationEvidenceTests(unittest.TestCase):
             root = Path(directory)
             file = root / "review.txt"
             file.write_text("synthetic fixture only")
-            item = {"file": file.name, "sha256": hashlib.sha256(file.read_bytes()).hexdigest()}
+            note = root / "attestation.json"
+            note.write_text(json.dumps({"revision": "a" * 40, "tree": "b" * 40,
+                                        "gate": "probe", "status": "PASS",
+                                        "reviewer": "fixture", "checks": "synthetic"}))
+            items = [{"file": p.name, "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
+                     for p in (note, file)]
             index = {"schema": 1, "revision": "a" * 40, "tree": "b" * 40,
-                     "scope": [], "gates": {"probe": {"status": "PASS", "evidence": [item]}}}
+                     "scope": [], "gates": {"probe": {"status": "PASS", "evidence": items}}}
             with patch.object(q, "matrix", return_value={"probe": {}}):
                 self.assertEqual(q.check_bundle(index, root, "a" * 40, "b" * 40, []), 1)
                 index["gates"]["probe"]["status"] = "NOT RUN"
                 with self.assertRaises(ValueError):
                     q.check_bundle(index, root, "a" * 40, "b" * 40, [])
                 index["gates"]["probe"]["status"] = "PASS"
+                index["gates"]["probe"]["evidence"] = items[:1]
+                with self.assertRaisesRegex(ValueError, "underlying evidence"):
+                    q.check_bundle(index, root, "a" * 40, "b" * 40, [])
+                index["gates"]["probe"]["evidence"] = items
                 file.write_text("changed")
                 with self.assertRaises(ValueError):
                     q.check_bundle(index, root, "a" * 40, "b" * 40, [])
                 index["gates"].clear()
                 with self.assertRaises(ValueError):
                     q.check_bundle(index, root, "a" * 40, "b" * 40, [])
+
+    def test_isolated_cli_plan(self):
+        import sys
+        result = subprocess.run([sys.executable, "-I", "-B",
+                                 str(ROOT / "tools/r2o_qualification.py"), "plan",
+                                 "--scope", "alu"], check=True, capture_output=True, text=True)
+        plan = json.loads(result.stdout)
+        self.assertIn("w6800x-alu", plan)
+        self.assertIn("mi250-model-tp2", plan)
 
     def test_duplicate_json_keys_rejected(self):
         import r2o_qualification as q

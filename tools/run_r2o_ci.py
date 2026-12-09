@@ -72,10 +72,10 @@ def runtime_preflight(args, stage, env, revision):
     require((record / "INSTALL_COMPLETE").is_file()
             and (record / "source-commit.txt").read_text().strip() == revision,
             "runtime install/build record must match this exact source revision")
+    require(not any(key.startswith("HSA_OVERRIDE_GFX_VERSION") for key in env),
+            "baseline hardware qualification must not spoof architecture")
     if args.profile in ARCHES:
         require(args.arch in ARCHES[args.profile], "unsupported expected architecture")
-        require(not any(key.startswith("HSA_OVERRIDE_GFX_VERSION") for key in env),
-                "baseline hardware qualification must not spoof architecture")
     paths = ["vllm/r2o_env.py", "vllm/envs.py", "vllm/platforms/rocm_arch.py",
              "vllm/triton_utils/force_first_config.py",
              "vllm/distributed/device_communicators/quick_reduce_policy.py",
