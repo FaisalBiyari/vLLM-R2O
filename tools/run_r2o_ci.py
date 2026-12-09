@@ -109,6 +109,8 @@ print(json.dumps({"package": str(package), "torch": torch.__version__,
             require(args.peer_qualified, "physical peer/atomic qualification must be acknowledged")
             require(args.tp in (2, 4) and len(devices) == args.tp,
                     "peer profile requires exactly the requested TP2/TP4 group")
+        if args.profile in PEER_PROFILES:
+            info["tp"] = args.tp
         if args.profile == "cdna-qr":
             require(args.tp == 2, "built-in QR test matrix currently targets TP2")
         if args.profile == "architecture-model":

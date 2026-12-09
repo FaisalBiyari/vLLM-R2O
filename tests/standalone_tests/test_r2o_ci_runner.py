@@ -3,6 +3,7 @@
 """Exercise the qualification runner with actual pytest and Git subprocesses."""
 
 import importlib.util
+import hashlib
 import os
 import subprocess
 import tempfile
@@ -134,6 +135,110 @@ class Probe(unittest.TestCase):
                 runner.runtime_preflight(args, self.root, {"HSA_OVERRIDE_GFX_VERSION_0": "10.3.0"},
                                          revision)
             probe.assert_not_called()
+
+
+class QualificationEvidenceTests(unittest.TestCase):
+    def test_matrix_never_substitutes_cdna_or_unqualified_qr(self):
+        import r2o_qualification as q
+        base = q.matrix([])
+        self.assertEqual(base["mi250-model-tp2"]["arch"], "gfx90a")
+        self.assertEqual(base["mi250-performance"]["benchmark_tps"], [1, 2, 4, 8])
+        self.assertNotIn("w6800x-qr-tp2", base)
+        full = q.matrix(["v620", "alu", "gfx1030-qr", "gfx942-qr"])
+        self.assertIn("v620-alu", full)
+        self.assertEqual(full["w6800x-qr-tp4"]["tp"], 4)
+        self.assertNotIn("v620-qr-tp4", full)
+        self.assertEqual(full["gfx942-qr-tp2"]["arch"], "gfx942")
+        with self.assertRaises(ValueError):
+            q.matrix(["alu", "alu"])
+
+    def test_profile_rejects_stale_wrong_arch_and_incomplete_results(self):
+        import r2o_qualification as q
+        row = q.matrix([])["mi250-model-tp2"]
+        report = {"revision": "a" * 40, "tree": "b" * 40, "status": "PASS",
+                  "profile": "architecture-model",
+                  "runtime": {"source_commit": "a" * 40, "tp": 2, "devices": ["gfx90a"] * 2},
+                  "suites": [{"suite": name, "files": list(files), "selection": selection,
+                              "passed": 1, "expected_skips": 0, "selected": 1,
+                              "passed_subtests": 0}
+                             for name, files, selection in q.PROFILES["architecture-model"]]}
+        q.check_profile(report, row, "a" * 40, "b" * 40)
+        for patch_value in ({"tp": 1}, {"devices": ["gfx1030"] * 2}, {"source_commit": "c" * 40}):
+            bad = {**report, "runtime": {**report["runtime"], **patch_value}}
+            with self.assertRaises(ValueError):
+                q.check_profile(bad, row, "a" * 40, "b" * 40)
+        with self.assertRaises(ValueError):
+            q.check_profile({**report, "suites": []}, row, "a" * 40, "b" * 40)
+
+    def test_benchmark_rejects_slow_failed_and_missing_runs(self):
+        import copy
+        import r2o_qualification as q
+        row = {"benchmark_tps": [1]}
+        cases = {}
+        for key in q.benchmark_cases([1]):
+            concurrency = 1 if key.endswith("single") else 4
+            run = {**dict.fromkeys(q.METRICS, 100), "errors": 0,
+                   "requests": concurrency, "completed": concurrency,
+                   "generated_tokens": concurrency * 512}
+            cases[key] = {"workload_sha256": "a" * 64,
+                          "baseline_config_sha256": "b" * 64,
+                          "candidate_config_sha256": "c" * 64,
+                          "prompt_tokens": 1024 if "-short-" in key else 16384,
+                          "output_tokens": 512, "concurrency": concurrency,
+                          "baseline": [dict(run) for _ in range(5)],
+                          "candidate": [dict(run) for _ in range(5)]}
+        report = {"revision": "a" * 40, "tree": "b" * 40, "gate": "probe",
+                  "baseline_kind": "stock-upstream", "baseline_revision": q.BASE,
+                  "cases": cases}
+        def check(data):
+            q.check_benchmarks(data, row, "a" * 40, "b" * 40, "probe")
+        check(report)
+        for metric, value in (("decode_tok_s", 94), ("ttft_p95_ms", 111),
+                              ("peak_vram_bytes", 111), ("errors", 1),
+                              ("prefill_tok_s", float("nan")), ("generated_tokens", 1)):
+            bad = copy.deepcopy(report)
+            for run in bad["cases"]["tp1-short-single"]["candidate"]:
+                run[metric] = value
+            with self.subTest(metric=metric), self.assertRaises(ValueError):
+                check(bad)
+        bad = copy.deepcopy(report)
+        bad["cases"]["tp1-short-single"]["candidate"].pop()
+        with self.assertRaises(ValueError):
+            check(bad)
+        bad = copy.deepcopy(report)
+        del bad["cases"]["tp1-long-load"]
+        with self.assertRaises(ValueError):
+            check(bad)
+
+    def test_bundle_blocks_missing_failed_and_tampered_evidence(self):
+        import r2o_qualification as q
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            file = root / "review.txt"
+            file.write_text("synthetic fixture only")
+            item = {"file": file.name, "sha256": hashlib.sha256(file.read_bytes()).hexdigest()}
+            index = {"schema": 1, "revision": "a" * 40, "tree": "b" * 40,
+                     "scope": [], "gates": {"probe": {"status": "PASS", "evidence": [item]}}}
+            with patch.object(q, "matrix", return_value={"probe": {}}):
+                self.assertEqual(q.check_bundle(index, root, "a" * 40, "b" * 40, []), 1)
+                index["gates"]["probe"]["status"] = "NOT RUN"
+                with self.assertRaises(ValueError):
+                    q.check_bundle(index, root, "a" * 40, "b" * 40, [])
+                index["gates"]["probe"]["status"] = "PASS"
+                file.write_text("changed")
+                with self.assertRaises(ValueError):
+                    q.check_bundle(index, root, "a" * 40, "b" * 40, [])
+                index["gates"].clear()
+                with self.assertRaises(ValueError):
+                    q.check_bundle(index, root, "a" * 40, "b" * 40, [])
+
+    def test_duplicate_json_keys_rejected(self):
+        import r2o_qualification as q
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "duplicate.json"
+            path.write_text('{"status":"FAIL","status":"PASS"}')
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                q.read_json(path)
 
 
 if __name__ == "__main__":

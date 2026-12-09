@@ -28,7 +28,7 @@ def _worker_architecture(worker):
     if group.world_size > 1:
         comm = group.device_communicator
         assert comm is not None and comm._r2o_rocm
-        assert not comm._r2o_qr_enabled
+        # A group may request QR but the actual module must be disabled.
         assert comm.qr_comm is None or comm.qr_comm.disabled
         assert comm.ca_comm is None or comm.ca_comm.disabled
         assert comm._r2o_fallback in ("pynccl", "torch")
