@@ -1,0 +1,42 @@
+name: R2O CPU regression
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  offline:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      # Install only Ubuntu archive packages on the ephemeral runner, before
+      # checking out contributed code. No pip/uv/bootstrap downloads.
+      - name: Install CPU test tools from signed Ubuntu repositories
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-pytest python3-yaml python3-packaging python3-pip python3-venv g++ cmake openssl git
+          dpkg-query -W python3 python3-pytest python3-yaml python3-packaging python3-pip python3-venv g++ cmake openssl git
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate workflow policy and execute all dependency-light regressions
+        run: |
+          test "$(id -u)" != 0
+          /usr/bin/python3 -I -B -c 'import sys, pytest, yaml, packaging, pip; assert sys.version_info[:2] == (3, 12)'
+          /usr/bin/python3 -I -B tools/run_r2o_ci.py --check
+          bash -n serve.sh
+          bash -n install-r2o.sh
+          bash -n verify-r2o.sh
+          for file in scripts/*.sh docker-r2o/*.sh; do bash -n "$file"; done
+          /usr/bin/python3 -I -B tools/run_r2o_ci.py --profile offline --revision "$GITHUB_SHA" --report "$RUNNER_TEMP/r2o-cpu-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
