@@ -13,6 +13,7 @@ import torch
 from vllm import envs
 
 from vllm.triton_utils import tl, triton
+from vllm.triton_utils.force_first_config import r2o_autotune
 
 from .index import prepare_chunk_indices, prepare_chunk_offsets
 from .op import exp, exp2
@@ -51,7 +52,7 @@ _CHUNK_DELTA_H_NUM_STAGES = [2, 3] if torch.version.hip else [2, 3, 4]
         "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
     }
 )
-@triton.autotune(
+@r2o_autotune(
     configs=[
         triton.Config({"BV": BV}, num_warps=num_warps, num_stages=num_stages)
         for num_warps in [2, 4]

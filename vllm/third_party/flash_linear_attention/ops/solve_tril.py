@@ -13,6 +13,7 @@ import os
 import torch
 
 from vllm.triton_utils import tl, triton
+from vllm.triton_utils.force_first_config import r2o_autotune
 
 from .index import prepare_chunk_indices
 from .op import make_tensor_descriptor
@@ -215,7 +216,7 @@ def merge_16x16_to_32x32_inverse_kernel(
 
 
 @triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
-@triton.autotune(
+@r2o_autotune(
     configs=[
         triton.Config({}, num_warps=num_warps, num_stages=num_stages)
         for num_warps in [2, 4, 8]
