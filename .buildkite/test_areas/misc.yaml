@@ -860,6 +860,9 @@ steps:
   - tests/test_version.py
   - tests/test_zen_cpu_platform_detection.py
   - tests/multimodal
+  - tests/rocm/test_r2o_architecture.py
+  - tests/rocm/test_r2o_launch_environment.py
+  - vllm/v1/attention/ops/chunked_prefill_paged_decode.py
   - tests/renderers
   - tests/standalone_tests/lazy_imports.py
   - tests/standalone_tests/test_precompiled_wheel.py
@@ -879,6 +882,9 @@ steps:
   - requirements/test/cuda.txt
   - docker/Dockerfile.rocm
   - docker/Dockerfile.rocm_gfx1250
+  - docker-r2o/Dockerfile
+  - docker-r2o/entrypoint.sh
+  - serve.sh
   - tests/tool_parsers
   - tests/tokenizers_
   - tests/parser
@@ -889,6 +895,10 @@ steps:
   commands:
   - pytest -v -s -m 'cpu_test' multimodal
   - pytest -v -s config
+  - >-
+    pytest -v -s
+    rocm/test_r2o_architecture.py
+    rocm/test_r2o_launch_environment.py
   - pytest -v -s tools/test_check_test_tethering.py
   - pytest -v -s tools/test_check_agent_files.py
   - pytest -v -s tools/test_check_trust_remote_code.py
@@ -1122,3 +1132,4 @@ steps:
       - vllm/v1/spec_decode/
       - tests/v1/spec_decode/test_acceptance_length.py
       - vllm/platforms/rocm.py
+

@@ -34,8 +34,12 @@ steps:
       - vllm/_aiter_ops.py
       - vllm/envs.py
       - vllm/platforms/rocm.py
+      - vllm/platforms/rocm_arch.py
+      - vllm/v1/attention/ops/chunked_prefill_paged_decode.py
+      - tests/rocm/test_r2o_architecture_model.py
       - vllm/models/deepseek_v32/amd/rocm.py
       commands:
+      - pytest -v -s rocm/test_r2o_architecture_model.py
       - >-
         pytest -v -s
         v1/attention
@@ -80,8 +84,12 @@ steps:
       - vllm/_aiter_ops.py
       - vllm/envs.py
       - vllm/platforms/rocm.py
+      - vllm/platforms/rocm_arch.py
+      - vllm/v1/attention/ops/chunked_prefill_paged_decode.py
+      - tests/rocm/test_r2o_architecture_model.py
       - vllm/models/deepseek_v32/amd/rocm.py
       commands:
+      - pytest -v -s rocm/test_r2o_architecture_model.py
       - >-
         pytest -v -s
         v1/attention
@@ -109,3 +117,4 @@ steps:
   - tests/v1/attention/test_attention_backends.py
   commands:
   - pytest -v -s v1/attention/test_attention_backends.py -k nvfp4_decode_correctness
+
