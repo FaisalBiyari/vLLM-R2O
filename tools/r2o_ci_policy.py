@@ -10,7 +10,8 @@ from pathlib import Path
 # separate supported core, companion and withheld experimental routes.
 OFFLINE = (
     ("ci-policy", ("tests/standalone_tests/test_r2o_ci_policy.py",
-                   "tests/standalone_tests/test_r2o_ci_runner.py"), ""),
+                   "tests/standalone_tests/test_r2o_ci_runner.py",
+                   "tests/standalone_tests/test_r2o_ci_evidence.py"), ""),
     ("installer", ("tests/standalone_tests/test_r2o_install_security.py",), ""),
     ("serving", ("tests/standalone_tests/test_r2o_serving_security.py",), ""),
     ("launcher", ("tests/rocm/test_r2o_launch_environment.py",), ""),
