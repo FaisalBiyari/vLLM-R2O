@@ -10,8 +10,8 @@ revision and independently approved build inputs before claiming support.
 [.github/workflows/r2o-cpu.yml](../.github/workflows/r2o-cpu.yml) runs on
 pushes and pull requests targeting main and on explicit manual dispatch
 from main. It uses an ephemeral Ubuntu 24.04 GitHub-hosted runner, CPython
-3.12, a full-SHA-pinned checkout with no persisted credential, and read-only
-repository permissions. No repository secrets, privileged PR/comment
+3.12, full-SHA-pinned checkout and artifact-upload actions, no persisted
+checkout credential, and read-only repository permissions. No repository secrets, privileged PR/comment
 events, self-hosted runner, deployment or publishing jobs are used.
 CPU tools are installed from the runner's signed Ubuntu repositories before
 contributed code is checked out; versions are printed. Distro security
@@ -29,16 +29,28 @@ them upstream tokens or register shared hardware runners. Dependabot may
 propose action pin updates, which require review; the ROCm wheel manifest
 remains under separate approved-release control.
 
-The static policy checks active workflow YAML for duplicate keys, read-only
-permissions, permitted triggers, hosted runners, SHA-pinned checkout,
-no persisted credentials, no shell interpolation of event expressions, and
-no ignored step errors. This is a defense in depth, not an authorization
-boundary against a contributor changing both the workflow and validator.
-Before public release, configure repository Actions settings to use
-read-only default tokens, require approval of external fork workflows,
-disallow Actions from creating/approving PRs, and require the reviewed
-CPU check on protected main. Review changes to CI code and dependencies.
-These GitHub account settings must be verified separately.
+The static policy parses active workflow YAML with duplicate-key rejection
+and compares its complete semantic structure with an independently maintained
+reviewed contract: exact triggers, hosted job, conditions, step order and
+commands, read-only permissions, exact checkout/upload action commits,
+no persisted credentials, and the sanitized-only artifact path. A semantic
+workflow or action-pin change must update the contract and its regression
+tests after review; Dependabot proposals alone are not an approval. This is
+defense in depth, not an authorization boundary against a contributor
+changing both the workflow and validator. The fork maintainer owns CI,
+qualification tooling/tests, the dependency lock and CI policy in CODEOWNERS.
+
+Before public release, an authorized repository owner must separately verify
+Settings > Actions > General: Actions enabled for the approved pinned
+actions; read-only default tokens; no write tokens or secrets for external
+fork workflows; external contributor approval; and no Actions-created or
+approved PRs. Protect main against force pushes/deletion and require the
+reviewed CPU check for ordinary changes, with only the intentionally
+authorized maintainer bypass where direct correction commits are necessary.
+CODEOWNERS alone does not enforce these settings. Do not enable broad write
+permissions, privileged fork events, or persistent lab runners to make the
+workflow execute. Private-repository plan restrictions may prevent protection;
+resolve that with the repository owner before public release.
 
 ## Run the dependency-light CPU gate
 
@@ -62,6 +74,49 @@ and CMake Boolean parsers, real Python subprocesses, synthetic wheels, TLS
 fixtures, and Linux pidfd/subreaper lifecycle tests. The offline registry
 test loads the production source without initializing Torch. No fake
 implementation replaces the policy under test.
+
+## Hosted run and retained evidence
+
+Use the repository's Actions > R2O CPU regression > Run workflow menu on
+main if a normal commit did not create a run. An authenticated maintainer
+can also dispatch it with GitHub CLI:
+
+```bash
+gh workflow run r2o-cpu.yml --repo FaisalBiyari/vLLM-R2O --ref main
+gh run list --repo FaisalBiyari/vLLM-R2O --workflow r2o-cpu.yml --branch main --limit 5
+```
+
+A workflow marked active or a successful Dependabot job is not evidence of
+a CPU regression run. Confirm the run's head SHA matches the reviewed commit,
+the offline job and its regression/export/upload steps actually executed
+and succeeded, and its artifact is present. Archive the run ID, attempt,
+head SHA, tree SHA, artifact digest and sanitized summary for the candidate.
+Review failures from the actual job logs; do not mark a missing or skipped
+run as passed.
+
+On successful main push/manual runs only, the exporter rechecks every raw
+JUnit report, independent pytest subtest audit, suite selection and source/tree
+hash against the complete passing CPU summary. It creates a new private
+directory containing only an allowlisted summary.json and regenerated JUnit
+files with synthetic numbered case IDs. No raw test names/parameters, host
+paths, captured output, tracebacks or arbitrary environment metadata are
+copied. The pinned upload action retains this directory for 30 days under
+r2o-cpu-<head-sha>-<run-attempt>. Missing evidence or upload failure fails the
+main gate. PR runs execute the same regressions but do not publish trusted
+main evidence; failed runs do not upload a passing artifact. Normal GitHub
+job logs are separate from this sanitized artifact. Retain release evidence
+outside GitHub before expiration.
+
+For a complete passing local offline run, the same allowlisted export can be
+produced using fresh paths:
+
+```bash
+REV=$(git rev-parse HEAD)
+python3 -I -B tools/r2o_ci_evidence.py \
+  --input "/tmp/r2o-cpu-${REV:0:12}" \
+  --output "/tmp/r2o-evidence-${REV:0:12}" \
+  --revision "$REV" --tree "$(git rev-parse HEAD^{tree})"
+```
 
 ## Profile coverage
 
@@ -176,11 +231,19 @@ confirm cleanup before reusing devices; never invoke a global GPU sweep.
 ## Verdicts and evidence
 
 The runner requires a new private report directory, rejects dirty or changed
-checkouts, uses one JUnit file per suite, and writes summary.json with profile,
+checkouts, uses one JUnit file and a separate pytest-hook audit per suite, and writes
+summary.json with profile,
 source/tree SHA, Python, installed runtime information, selected suites,
-counts, timing and PASS/FAIL. Missing test files, pytest collection errors,
-empty/invalid/inconsistent reports, failed tests, XPASS, unexpected skips
-and xfails fail the gate. One explicitly documented ALU SPP/FP32 unsupported
+counts, timing and PASS/FAIL. Pytest 9 may report successful unittest
+subtests in the JUnit summary count without emitting separate testcase
+elements. The driver independently records primary cases, passing subtests
+and nonpassing subtests from real pytest hook reports. Only an exactly
+reconciled count is accepted; primary testcases and observed subtests are
+reported separately, and nonpassing subtests are fatal. Older pytest
+versions that aggregate subtests into primary cases record zero separate
+subtests. Missing test files, pytest collection errors, missing audit
+records, empty/invalid/inconsistent reports, failed tests, XPASS,
+unexpected skips and xfails fail the gate. One explicitly documented ALU SPP/FP32 unsupported
 parameter is permitted as an expected skip only in the ALU attention suite.
 Intentional core/companion and legacy-route selections are recorded, not
 silently counted as passed tests. A passing profile is not a release verdict.
@@ -192,6 +255,9 @@ graceful shutdown, deterministic text generation and prefill/decode
 throughput tests on each supported hardware family. Report untested
 architectures, TP groups, and optional companions as unqualified.
 
-At Correction 11 implementation time, the hosted workflow run and actual
-installed-runtime/GPU profiles have not yet been verified. Do not publish
-on the strength of the CI configuration alone.
+A completed Correction 11 requires an actual passing hosted CPU run and
+retained evidence tied to its reviewed revision, plus the repository owner
+settings verification described above. Until those checks are recorded,
+Correction 11 is implemented but not fully qualified. The installed-runtime
+and physical GPU profiles remain separate release gates under Correction 15.
+Do not publish on the strength of the CI configuration alone.
