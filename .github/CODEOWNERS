@@ -274,3 +274,17 @@ mkdocs.yaml @hmellor
 /docs/usage/security.md @jperezdealgaba
 /SECURITY.md @jperezdealgaba
 /docs/contributing/vulnerability_management.md @jperezdealgaba
+
+# R2O release-gate ownership (fork maintainer; overrides inherited patterns).
+# CODEOWNERS requests review only; repository rules must enforce it if desired.
+/.github/CODEOWNERS @FaisalBiyari
+/.github/workflows/ @FaisalBiyari
+/.github/dependabot.yml @FaisalBiyari
+/tools/run_r2o_ci.py @FaisalBiyari
+/tools/r2o_ci_*.py @FaisalBiyari
+/tests/**/test_r2o_*.py @FaisalBiyari
+/tests/test_force_first_config.py @FaisalBiyari
+/tests/distributed/test_aiter_rms_fallback.py @FaisalBiyari
+/tests/distributed/test_rocm_quick_reduce.py @FaisalBiyari
+/docs/R2O_CI.md @FaisalBiyari
+/requirements/r2o-install-lock.json @FaisalBiyari
