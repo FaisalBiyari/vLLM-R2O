@@ -1,0 +1,24 @@
+R2O — independent RDNA2 optimization fork of vLLM
+
+The vLLM project and its contributors retain their copyrights and Apache-2.0
+license. Upstream: https://github.com/vllm-project/vllm
+Reviewed upstream base: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
+R2O modifications are maintained by Faisal Biyari and contributors.
+This fork is not an official vLLM, AMD, or Triton distribution.
+
+Vendored Triton kernels:
+Copyright 2018-2020 Philippe Tillet
+Copyright 2020-2022 OpenAI
+Source: https://github.com/ROCm/triton at
+669b31acc1dd1b3fd93286afd5db67f65d9f7557.
+The complete upstream permission notice is included in
+vllm/third_party/triton_kernels/LICENSE.
+
+Flash Linear Attention:
+Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
+MIT license: vllm/third_party/flash_linear_attention/LICENSE.
+
+The inherited NVML bindings (vllm/third_party/pynvml.py) retain NVIDIA's
+copyright, redistribution conditions and disclaimer in that source file.
+Other inherited third-party code retains its source-level notices.
+See docs/R2O_THIRD_PARTY.md for provenance and remaining release checks.

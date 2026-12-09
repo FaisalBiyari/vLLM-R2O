@@ -1,4 +1,7 @@
 include LICENSE
+include NOTICE
+include vllm/third_party/triton_kernels/LICENSE
+include vllm/third_party/flash_linear_attention/LICENSE
 include requirements/common.txt
 include requirements/cuda.txt
 include requirements/rocm.txt

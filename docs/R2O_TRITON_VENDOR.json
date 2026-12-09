@@ -1,0 +1,244 @@
+{
+  "schema": 1,
+  "repository": "https://github.com/ROCm/triton",
+  "revision": "669b31acc1dd1b3fd93286afd5db67f65d9f7557",
+  "source_directory": "python/triton_kernels/triton_kernels",
+  "license_blob": "1d0238e86b1b43e123c9eb136eb0b2c0e1658d63",
+  "files": [
+    {
+      "path": "__init__.py",
+      "git_blob": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "mode": "100644"
+    },
+    {
+      "path": "compaction.py",
+      "git_blob": "821717bab6d4e3e285c8a5d0f46e439cdee65dfc",
+      "mode": "100644"
+    },
+    {
+      "path": "compaction_details/_masked_compaction.py",
+      "git_blob": "5a6728ceb70ef5e4c73318aff7bfcf1d575d11e5",
+      "mode": "100644"
+    },
+    {
+      "path": "distributed.py",
+      "git_blob": "f62f8338bb86d96100087564268fb41f3a033981",
+      "mode": "100644"
+    },
+    {
+      "path": "distributed_details/mesh.py",
+      "git_blob": "5024a1d1e5b76b2a68daa01d769895cf2c8da780",
+      "mode": "100644"
+    },
+    {
+      "path": "matmul.py",
+      "git_blob": "7954dd0ace3d5dbfb51a546e4a6501448154fbfb",
+      "mode": "100644"
+    },
+    {
+      "path": "matmul_details/_common.py",
+      "git_blob": "ba2c9e22834867f410c320056a5f02ec5fa93b81",
+      "mode": "100644"
+    },
+    {
+      "path": "matmul_details/_matmul.py",
+      "git_blob": "046a9cb2301dfdc8d70795fdaee378839132ec31",
+      "mode": "100644"
+    },
+    {
+      "path": "matmul_details/_p_matmul.py",
+      "git_blob": "5a5deee8205b35f01f61162667cd4dc09f7a241f",
+      "mode": "100644"
+    },
+    {
+      "path": "matmul_details/opt_flags.py",
+      "git_blob": "9e0c4275d2c24c81424d0b953efcb2a237e40e62",
+      "mode": "100644"
+    },
+    {
+      "path": "matmul_details/opt_flags_details/opt_flags_amd.py",
+      "git_blob": "5380db17738d75d5f397f5d67eedb862552cdaa7",
+      "mode": "100644"
+    },
+    {
+      "path": "matmul_details/opt_flags_details/opt_flags_nvidia.py",
+      "git_blob": "b7c437f60b5fb96ae14692497fbd9d2db56e76e5",
+      "mode": "100644"
+    },
+    {
+      "path": "meta.py",
+      "git_blob": "5ed15499a9f91b6c7c1cd7d8b32b1f11d3c530e2",
+      "mode": "100644"
+    },
+    {
+      "path": "numerics.py",
+      "git_blob": "8a18e8f04bd6ff9cae3350f34347709c1cbaeb5f",
+      "mode": "100644"
+    },
+    {
+      "path": "numerics_details/__init__.py",
+      "git_blob": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "mode": "100644"
+    },
+    {
+      "path": "numerics_details/flexpoint.py",
+      "git_blob": "959b66fdc46f76a79e971d9195b00a8f5f90e176",
+      "mode": "100644"
+    },
+    {
+      "path": "numerics_details/mxfp.py",
+      "git_blob": "52c685aa5f2669faa77eeecb94993a8c666b4d4a",
+      "mode": "100644"
+    },
+    {
+      "path": "numerics_details/mxfp_details/_downcast_to_mxfp.py",
+      "git_blob": "d05bb0844b4ca08c524826bf512ddc7ce5d55d51",
+      "mode": "100644"
+    },
+    {
+      "path": "numerics_details/mxfp_details/_upcast_from_mxfp.py",
+      "git_blob": "846ed788940078d4b877dd576012a48fba8784b1",
+      "mode": "100644"
+    },
+    {
+      "path": "proton_opts.py",
+      "git_blob": "fc00c64315faa7c440addafdfe24b32760b45f8f",
+      "mode": "100644"
+    },
+    {
+      "path": "reduce.py",
+      "git_blob": "5eedbaa4c51c3067530442663e7445d93e9dbb3c",
+      "mode": "100644"
+    },
+    {
+      "path": "roofline.py",
+      "git_blob": "d3297b8abdea0b86343b696215d072f27172643b",
+      "mode": "100644"
+    },
+    {
+      "path": "specialize.py",
+      "git_blob": "df9bb6ca2c4691082c98f05cc6992f126a3f1633",
+      "mode": "100644"
+    },
+    {
+      "path": "swiglu.py",
+      "git_blob": "3f26427873d44c1458b4f8e6fe0093524b3fd65d",
+      "mode": "100644"
+    },
+    {
+      "path": "swiglu_details/_swiglu.py",
+      "git_blob": "fd1219e51c47e7970553e1eb9edd9446eed98e2d",
+      "mode": "100644"
+    },
+    {
+      "path": "target_info.py",
+      "git_blob": "f74ae9c24875deda8d6b7e3884016f50348bc336",
+      "mode": "100644"
+    },
+    {
+      "path": "tensor.py",
+      "git_blob": "6b967fb6e1fbb91c809b324aa6b20eacb2b16f21",
+      "mode": "100644"
+    },
+    {
+      "path": "tensor_details/bitmatrix.py",
+      "git_blob": "50c849680cdcca92b23bfbc9b8fc92eeda8c40a4",
+      "mode": "100644"
+    },
+    {
+      "path": "tensor_details/bitmatrix_details/sum_bitmatrix_rows.py",
+      "git_blob": "3972bcd8f1f4092229f077619174680a0df024e7",
+      "mode": "100644"
+    },
+    {
+      "path": "tensor_details/dtype.py",
+      "git_blob": "dcc0d2bb695e9747f9448efd19d99c1c32f97917",
+      "mode": "100644"
+    },
+    {
+      "path": "tensor_details/layout.py",
+      "git_blob": "8dd8e09845369eba859bd0add0c977d51e7005f9",
+      "mode": "100644"
+    },
+    {
+      "path": "tensor_details/layout_details/base.py",
+      "git_blob": "3b462c6fe0e698fee9b5e614ded996049fa2ac00",
+      "mode": "100644"
+    },
+    {
+      "path": "tensor_details/layout_details/blackwell_scale.py",
+      "git_blob": "6adcd37eace8fe484d158a4949103ec15e9328f0",
+      "mode": "100644"
+    },
+    {
+      "path": "tensor_details/layout_details/blackwell_value.py",
+      "git_blob": "dfbf7fa27293cc2ced5dc0020014f3010f5bbd54",
+      "mode": "100644"
+    },
+    {
+      "path": "tensor_details/layout_details/blackwell_value_shuffled.py",
+      "git_blob": "ad5ef83bcdf0e4ad0bff77ff7cb5c1f6ea353e07",
+      "mode": "100644"
+    },
+    {
+      "path": "tensor_details/layout_details/cdna4_scale.py",
+      "git_blob": "58c97e3408f0290964d19adaf331c9d806832f00",
+      "mode": "100644"
+    },
+    {
+      "path": "tensor_details/layout_details/gfx1250_scale.py",
+      "git_blob": "1e7605a832ea486bb74bdc63be78c16b5a24397a",
+      "mode": "100644"
+    },
+    {
+      "path": "tensor_details/layout_details/hopper_scale.py",
+      "git_blob": "95c95e97029eee7dbf3e546087ed3251866e48df",
+      "mode": "100644"
+    },
+    {
+      "path": "tensor_details/layout_details/hopper_value.py",
+      "git_blob": "6791dce8475f91ad5060f3fb6bf8d99249892b6c",
+      "mode": "100644"
+    },
+    {
+      "path": "tensor_details/layout_details/strided.py",
+      "git_blob": "82ffd37564fc84aeae3b4fe23609b6f9a885b66c",
+      "mode": "100644"
+    },
+    {
+      "path": "tensor_details/layout_details/torch_utils.py",
+      "git_blob": "c0fc26963a27add83c6e4b0f6f3bf37a2f54e053",
+      "mode": "100644"
+    },
+    {
+      "path": "tensor_details/ragged_tensor.py",
+      "git_blob": "9456fb6bf632ec934497eae5e6668d36ce913cb9",
+      "mode": "100644"
+    },
+    {
+      "path": "testing.py",
+      "git_blob": "2122600ca3644addeb98947a6b4493778dc232b9",
+      "mode": "100644"
+    },
+    {
+      "path": "topk.py",
+      "git_blob": "fea8c399e74c1ecb5e732222595b7d74c96ef309",
+      "mode": "100644"
+    },
+    {
+      "path": "topk_details/__init__.py",
+      "git_blob": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "mode": "100644"
+    },
+    {
+      "path": "topk_details/_topk_backward.py",
+      "git_blob": "eebe481771543a05cfab5741bf1a0c875248f70d",
+      "mode": "100644"
+    },
+    {
+      "path": "topk_details/_topk_forward.py",
+      "git_blob": "0b504fca2281461e71b29fb3d75b21daa1c39666",
+      "mode": "100644"
+    }
+  ]
+}
