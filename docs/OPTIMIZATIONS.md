@@ -32,8 +32,8 @@ throughout ROCm serving.
 | 4 | `VLLM_ROCM_GFX1030_SPLITKV=1` | split-KV decode | this tree |
 | 5 | `VLLM_ROCM_GFX1030_CUSTOM_AR=1` | historical gfx1030 custom AR request; withheld from serving by Correction 5 | RCCL fallback pending separate qualification |
 | 6 | `VLLM_ROCM_GFX1030_QUICK_REDUCE=1` | qualified eager FP16 TP2/TP4 QuickReduce, up to 327680 bytes | in-tree router + rebuilt R2O ABI 1 module; see [QuickReduce](R2O_QUICKREDUCE.md) |
-| 7 | `VLLM_TRITON_FORCE_FIRST_CONFIG=1` | deterministic Triton config (kills autotune variance) | this tree |
-| 8 | `VLLM_ROCM_GFX1030_GDN_STATIC_WINNERS=1` | GDN/Mamba static kernel winners (Qwen3.8 hybrid) | this tree dispatch + **alu_attn** GDN kernels |
+| 7 | `VLLM_TRITON_FORCE_FIRST_CONFIG=1` | scoped first-valid compile/load selection for six gfx1030 GDN kernels | this tree |
+| 8 | `VLLM_ROCM_GFX1030_GDN_STATIC_WINNERS=1` | prefer unique exact historical GDN configurations (requires first-config) | this tree; see [Triton selection](R2O_TRITON_SELECTION.md) |
 
 ## Kernels & backends shipped in-tree (beyond the switches)
 
