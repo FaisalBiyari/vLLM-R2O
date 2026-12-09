@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Offline installer contract tests; use only synthetic, nonexecuted wheels."""
 
+import base64
 import hashlib
 import importlib.util
 import json
@@ -190,6 +191,54 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(lock.read_lock(path, lock.sha256(path)), self.policy)
         with self.assertRaises(FileExistsError):
             lock.create_lock(self.wheelhouse, path)
+
+    def test_pip_consumes_exact_staged_file_uri_and_refuses_tampering(self):
+        # A real synthetic wheel, never imported. Exercise pip's independent
+        # hash check, including spaces in the staging path and a local version.
+        if importlib.util.find_spec("pip") is None:
+            self.skipTest("host pip unavailable for offline wheel integration")
+        name, version = "r2o-probe", "1.0+locked"
+        info = "r2o_probe-1.0+locked.dist-info"
+        file = "r2o_probe-1.0+locked-py3-none-any.whl"
+        members = {
+            "r2o_probe.py": b"raise RuntimeError('test wheel must not be imported')\n",
+            f"{info}/METADATA": b"Metadata-Version: 2.1\nName: r2o-probe\nVersion: 1.0+locked\n\n",
+            f"{info}/WHEEL": b"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+        }
+        records = []
+        for member, data in members.items():
+            encoded = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip("=")
+            records.append(f"{member},sha256={encoded},{len(data)}")
+        members[f"{info}/RECORD"] = ("\n".join(records + [f"{info}/RECORD,,"]) + "\n").encode()
+        source = self.wheelhouse / file
+        with zipfile.ZipFile(source, "w") as archive:
+            for member, data in members.items():
+                archive.writestr(member, data)
+        row = {"name": name, "version": version, "file": file, "sha256": lock.sha256(source)}
+        destination = self.root / "private staged wheels"
+        lock.stage({"wheels": [row]}, self.wheelhouse, destination)
+
+        def install(target):
+            env = self.installer_env()
+            env["PIP_CONFIG_FILE"] = os.devnull
+            return subprocess.run([
+                sys.executable, "-I", "-m", "pip", "--isolated", "install",
+                "--no-index", "--no-deps", "--require-hashes", "--only-binary=:all:",
+                "--no-cache-dir", "--disable-pip-version-check",
+                "--target", str(target), "-r", str(destination / "requirements.lock"),
+            ], env=env, capture_output=True, text=True, timeout=30)
+
+        target = self.root / "installed"
+        success = install(target)
+        self.assertEqual(success.returncode, 0, success.stderr)
+        self.assertEqual((target / "r2o_probe.py").read_bytes(), members["r2o_probe.py"])
+        with (destination / file).open("ab") as stream:
+            stream.write(b"tampered")
+        other = self.root / "rejected"
+        rejected = install(other)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("HASHES", rejected.stderr.upper())
+        self.assertFalse((other / "r2o_probe.py").exists())
 
     def test_lock_generator_records_reviewed_urls_without_fetching(self):
         row = self.policy["wheels"][0]
