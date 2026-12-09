@@ -57,6 +57,15 @@ def run_python(code, cwd, env, *args):
     return json.loads(result.stdout.splitlines()[-1])
 
 
+def architecture_model_tp(tp, devices):
+    # The reviewed 0.5B fixture has 14 attention heads and two KV heads.
+    # Larger TP groups need a separately reviewed model and serving test.
+    tp = 1 if tp is None else tp
+    require(tp in (1, 2) and devices == tp,
+            "architecture-model requires exactly TP1 or TP2 visible devices")
+    return tp
+
+
 def runtime_preflight(args, stage, env, revision):
     require(sys.prefix != sys.base_prefix, "runtime profile requires a qualified venv")
     record = Path(args.runtime_record or Path(sys.prefix) / "r2o-install").resolve()
@@ -102,6 +111,10 @@ print(json.dumps({"package": str(package), "torch": torch.__version__,
                     "peer profile requires exactly the requested TP2/TP4 group")
         if args.profile == "cdna-qr":
             require(args.tp == 2, "built-in QR test matrix currently targets TP2")
+        if args.profile == "architecture-model":
+            tp = architecture_model_tp(args.tp, len(devices))
+            env["R2O_TEST_MODEL_TP"] = str(tp)
+            info["tp"] = tp
         if args.profile == "gfx1030-alu":
             env["R2O_TEST_ALU"] = "1"
         if args.profile == "gfx1030-triton":

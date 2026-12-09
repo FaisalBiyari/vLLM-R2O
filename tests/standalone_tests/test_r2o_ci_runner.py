@@ -113,6 +113,13 @@ class Probe(unittest.TestCase):
         self.assertEqual((stage / "tests/test_fixture.py").read_text(), "def test_ok(): pass\n")
         self.assertFalse((stage / "vllm").exists())
 
+    def test_architecture_model_group_matches_fixture_geometry(self):
+        self.assertEqual(runner.architecture_model_tp(None, 1), 1)
+        self.assertEqual(runner.architecture_model_tp(2, 2), 2)
+        for tp, devices in ((None, 2), (1, 2), (2, 1), (2, 4), (4, 4), (8, 8)):
+            with self.subTest(tp=tp, devices=devices), self.assertRaisesRegex(ValueError, "TP1 or TP2"):
+                runner.architecture_model_tp(tp, devices)
+
     def test_gpu_architecture_spoof_is_rejected_before_probe(self):
         record = self.root / "record"
         record.mkdir()
