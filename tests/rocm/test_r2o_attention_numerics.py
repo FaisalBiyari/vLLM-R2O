@@ -123,7 +123,7 @@ def test_wide_unified_attention_dense_reference(device, monkeypatch, dtype, gqa,
     q, kc, vc, table, cu = (t.to(device) for t in (q, kc, vc, table, cu))
     seq_lens = torch.tensor(lengths, dtype=torch.int32, device=device)
     for enabled in (False, True):
-        monkeypatch.setattr(ua, "_GFX1030_WIDE_UA", enabled)
+        monkeypatch.setattr(ua.envs, "VLLM_ROCM_GFX1030_WIDE_UA", enabled)
         out = torch.full_like(q, float("nan"))
         ua.unified_attention(
             q, kc, vc, out, cu, max(q_lengths), seq_lens, max(lengths),

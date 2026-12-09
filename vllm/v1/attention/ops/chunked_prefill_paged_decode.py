@@ -8,11 +8,11 @@
 #  - Thomas Parnell <tpa@zurich.ibm.com>
 
 import math
-import os
 
 import torch
 
 from vllm import _custom_ops as ops
+from vllm import envs
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 
@@ -513,9 +513,9 @@ def chunked_prefill_paged_decode(
         # opt-in.  Standalone validation on this host showed numerical
         # agreement with the existing non-split Triton kernel and a large
         # long-context decode speedup.
-        experimental_gfx1030_splitkv = os.getenv(
-            "VLLM_ROCM_GFX1030_SPLITKV", "0"
-        ) == "1" and on_gfx1030(query.device)
+        experimental_gfx1030_splitkv = (
+            envs.VLLM_ROCM_GFX1030_SPLITKV and on_gfx1030(query.device)
+        )
 
         if experimental_gfx1030_splitkv:
             logger.warning_once(

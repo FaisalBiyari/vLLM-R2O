@@ -2,11 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """R2O ALU attention admission. No native import at module import time."""
 
-import os
 from importlib import import_module
 from typing import NamedTuple
 
 import torch
+
+from vllm import envs
 
 # Intersection with the companion's advertised capability is checked at
 # admission. Do not let a newer wheel silently expand this integration.
@@ -32,17 +33,9 @@ class AluLayerConfig(NamedTuple):
     query_pre_quantized: bool = False
 
 
-def _enabled(name: str) -> bool:
-    # Match the companion's disable semantics; an unknown nonempty value
-    # must not accidentally re-enable a disabled component.
-    return os.getenv(name, "").strip().lower() not in ("", "0", "false", "no", "off")
-
-
 def disabled_reason() -> str | None:
-    for name in ("ALU_DISABLE", "ALU_DISABLE_BACKEND", "ALU_PLATFORM_COMPAT_ONLY"):
-        if _enabled(name):
-            return f"{name} disables ALU attention"
-    return None
+    reason = envs.r2o_alu_disabled_reason("BACKEND")
+    return f"{reason} disables ALU attention" if reason else None
 
 
 def layer_reason(

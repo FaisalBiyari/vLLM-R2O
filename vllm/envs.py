@@ -11,6 +11,8 @@ import uuid
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal
 
+from vllm.r2o_env import read_alu_bool, read_bool, read_bounded_int, read_gdn_decode_mode
+
 if TYPE_CHECKING:
     VLLM_HOST_IP: str = ""
     VLLM_PORT: int | None = None
@@ -163,12 +165,28 @@ if TYPE_CHECKING:
     VLLM_ROCM_USE_AITER_TRITON_GEMM: bool = True
     VLLM_ROCM_USE_SKINNY_GEMM: bool = True
     VLLM_ROCM_GFX1030_GPTQ_GRAPH: bool = False
+    VLLM_ROCM_GFX1030_CUSTOM_AR: bool = False
+    VLLM_ROCM_GFX1030_QUICK_REDUCE: bool = False
+    VLLM_ROCM_GFX1030_QUICK_REDUCE_SO: str | None = None
+    VLLM_ROCM_GFX1030_WIDE_UA: bool = False
+    VLLM_ROCM_GFX1030_SPLITKV: bool = False
+    VLLM_ROCM_GFX1030_GDN_STATIC_WINNERS: bool = False
+    VLLM_ROCM_GFX1030_GDN_ALU: int = 0
+    VLLM_ROCM_GFX1030_GDN_PREFILL_ALU: bool = False
+    ALU_DISABLE: bool = False
+    ALU_PLATFORM_COMPAT_ONLY: bool = False
+    ALU_DISABLE_BACKEND: bool = False
+    ALU_DISABLE_QUICK_REDUCE: bool = False
+    ALU_DISABLE_GDN_DECODE: bool = False
+    ALU_DISABLE_GDN_PREFILL: bool = False
+    ALU_DISPATCH_DEBUG: bool = False
+    ALU_GEMM_DEBUG: bool = False
     VLLM_ROCM_GFX1030_WVSPLITK: bool = False
-    VLLM_ROCM_GFX1030_WVSPLITK_EXT: str = "1"
-    VLLM_ROCM_GFX1030_WVSPLITK_EXT_MAX: str = "25"
-    VLLM_ROCM_GFX1030_WVSPLITK_SINGLE: str = "1"
-    VLLM_ROCM_GFX1030_WVSPLITK_SINGLE_MAX: str = "23"
-    VLLM_ROCM_GFX1030_WVSPLITK_CHUNK: str = "12"
+    VLLM_ROCM_GFX1030_WVSPLITK_EXT: bool = True
+    VLLM_ROCM_GFX1030_WVSPLITK_EXT_MAX: int = 25
+    VLLM_ROCM_GFX1030_WVSPLITK_SINGLE: bool = True
+    VLLM_ROCM_GFX1030_WVSPLITK_SINGLE_MAX: int = 23
+    VLLM_ROCM_GFX1030_WVSPLITK_CHUNK: int = 12
     VLLM_ROCM_FP8_PADDING: bool = True
     VLLM_ROCM_MOE_PADDING: bool = True
     VLLM_ROCM_SHUFFLE_KV_CACHE_LAYOUT: bool = False
@@ -667,12 +685,25 @@ removed_environment_variables: dict[str, str] = {
 }
 
 environment_variables: dict[str, Callable[[], Any]] = {
-    # GFX1030 reduction environment variables
-    "VLLM_ROCM_GFX1030_CUSTOM_AR": lambda: (
-        os.getenv("VLLM_ROCM_GFX1030_CUSTOM_AR", "0") == "1"
+    # R2O companion flags use ALU's existing compatibility convention.
+    "ALU_DISABLE": lambda: read_alu_bool("ALU_DISABLE"),
+    "ALU_PLATFORM_COMPAT_ONLY": lambda: read_alu_bool("ALU_PLATFORM_COMPAT_ONLY"),
+    "ALU_DISABLE_BACKEND": lambda: read_alu_bool("ALU_DISABLE_BACKEND"),
+    "ALU_DISABLE_QUICK_REDUCE": lambda: read_alu_bool("ALU_DISABLE_QUICK_REDUCE"),
+    "ALU_DISABLE_GDN_DECODE": lambda: read_alu_bool("ALU_DISABLE_GDN_DECODE"),
+    "ALU_DISABLE_GDN_PREFILL": lambda: read_alu_bool("ALU_DISABLE_GDN_PREFILL"),
+    "ALU_DISPATCH_DEBUG": lambda: read_alu_bool("ALU_DISPATCH_DEBUG"),
+    "ALU_GEMM_DEBUG": lambda: read_alu_bool("ALU_GEMM_DEBUG"),
+    "VLLM_ROCM_GFX1030_GDN_ALU": read_gdn_decode_mode,
+    "VLLM_ROCM_GFX1030_GDN_PREFILL_ALU": lambda: read_bool(
+        "VLLM_ROCM_GFX1030_GDN_PREFILL_ALU"
     ),
-    "VLLM_ROCM_GFX1030_QUICK_REDUCE": lambda: (
-        os.getenv("VLLM_ROCM_GFX1030_QUICK_REDUCE", "0") == "1"
+    # GFX1030 reduction environment variables
+    "VLLM_ROCM_GFX1030_CUSTOM_AR": lambda: read_bool(
+        "VLLM_ROCM_GFX1030_CUSTOM_AR", False
+    ),
+    "VLLM_ROCM_GFX1030_QUICK_REDUCE": lambda: read_bool(
+        "VLLM_ROCM_GFX1030_QUICK_REDUCE", False
     ),
     "VLLM_ROCM_GFX1030_QUICK_REDUCE_SO": lambda: (
         os.getenv("VLLM_ROCM_GFX1030_QUICK_REDUCE_SO")
@@ -1271,9 +1302,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # benchmarking and select the first valid config (walking past invalid
     # ones). Used to eliminate autotuning variability when measuring kernel
     # performance and applied before running any kernel.
-    "VLLM_TRITON_FORCE_FIRST_CONFIG": lambda: (
-        os.environ.get("VLLM_TRITON_FORCE_FIRST_CONFIG", "0").strip().lower()
-        in ("1", "true")
+    "VLLM_TRITON_FORCE_FIRST_CONFIG": lambda: read_bool(
+        "VLLM_TRITON_FORCE_FIRST_CONFIG", False
     ),
     # Maximum compiler threads per worker for registered CUDA Triton JIT warmup.
     # Set to 1 for serial warmup. Does not affect runtime JIT or autotuning.
@@ -1484,8 +1514,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_ROCM_USE_AITER_TRITON_GEMM", "True").lower() in ("true", "1")
     ),
     # use rocm skinny gemms
-    "VLLM_ROCM_USE_SKINNY_GEMM": lambda: (
-        os.getenv("VLLM_ROCM_USE_SKINNY_GEMM", "True").lower() in ("true", "1")
+    "VLLM_ROCM_USE_SKINNY_GEMM": lambda: read_bool(
+        "VLLM_ROCM_USE_SKINNY_GEMM", True
     ),
     # Pad the fp8 weights to 256 bytes for ROCm
     "VLLM_ROCM_FP8_PADDING": lambda: bool(int(os.getenv("VLLM_ROCM_FP8_PADDING", "1"))),
@@ -1507,9 +1537,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Due to the lack of the bfloat16 asm instruction, bfloat16
     # kernels are slower than fp16,
     # If environment variable is set to 1, the input is converted to fp16
-    "VLLM_ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16": lambda: (
-        os.getenv("VLLM_ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16", "True").lower()
-        in ("true", "1")
+    "VLLM_ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16": lambda: read_bool(
+        "VLLM_ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16", True
     ),
     # Custom quick allreduce kernel for MI3* cards.
     # Controls the maximum allowed number of data bytes(MB) for custom quick
@@ -2432,48 +2461,47 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ENABLE_HPC_OPS": lambda: bool(int(os.getenv("VLLM_ENABLE_HPC_OPS", "0"))),
     # ================= gfx1030 / RDNA2 Runtime Env Vars =================
     # Opt in only for qualification of independent-output native GPTQ graphs.
-    "VLLM_ROCM_GFX1030_GPTQ_GRAPH": lambda: (
-        os.getenv("VLLM_ROCM_GFX1030_GPTQ_GRAPH", "0").strip().lower()
-        in ("1", "true")
+    "VLLM_ROCM_GFX1030_GPTQ_GRAPH": lambda: read_bool(
+        "VLLM_ROCM_GFX1030_GPTQ_GRAPH", False
     ),
     # gfx1030 / RDNA2: opt-in Triton Unified Attention
     # long-prefill tuning. Retained for explicit Triton backend use.
-    "VLLM_ROCM_GFX1030_WIDE_UA": lambda: bool(
-        int(os.getenv("VLLM_ROCM_GFX1030_WIDE_UA", "0"))
+    "VLLM_ROCM_GFX1030_WIDE_UA": lambda: read_bool(
+        "VLLM_ROCM_GFX1030_WIDE_UA", False
     ),
     # gfx1030 / RDNA2: opt-in Triton split-KV paged decode.
     # Retained for explicit Triton backend use.
-    "VLLM_ROCM_GFX1030_SPLITKV": lambda: bool(
-        int(os.getenv("VLLM_ROCM_GFX1030_SPLITKV", "0"))
+    "VLLM_ROCM_GFX1030_SPLITKV": lambda: read_bool(
+        "VLLM_ROCM_GFX1030_SPLITKV", False
     ),
     # gfx1030 / RDNA2: opt-in weight-stationary wvSplitK skinny GEMM for
     # small-M decode (M=2..5). Requires a _rocm_C built with the matching
     # VLLM_ROCM_GFX1030_WVSPLITK=1 compile definition; the C++ dispatcher
     # refuses gfx1030 otherwise (clean error, not a GPU hang). Default OFF.
-    "VLLM_ROCM_GFX1030_WVSPLITK": lambda: bool(
-        int(os.getenv("VLLM_ROCM_GFX1030_WVSPLITK", "0"))
+    "VLLM_ROCM_GFX1030_WVSPLITK": lambda: read_bool(
+        "VLLM_ROCM_GFX1030_WVSPLITK", False
     ),
     # gfx1030 / RDNA2: opt-1a n-extension switch for the wvSplitK gate.
     # "1" (default) extends the gate to n<=EXT_MAX (chunked for n>5) to cover
     # MTP verify batches; "0" restores the original 2..5 gate for A/B.
-    "VLLM_ROCM_GFX1030_WVSPLITK_EXT": lambda: os.getenv(
-        "VLLM_ROCM_GFX1030_WVSPLITK_EXT", "1"
+    "VLLM_ROCM_GFX1030_WVSPLITK_EXT": lambda: read_bool(
+        "VLLM_ROCM_GFX1030_WVSPLITK_EXT", True
     ),
-    "VLLM_ROCM_GFX1030_WVSPLITK_EXT_MAX": lambda: os.getenv(
-        "VLLM_ROCM_GFX1030_WVSPLITK_EXT_MAX", "25"
+    "VLLM_ROCM_GFX1030_WVSPLITK_EXT_MAX": lambda: read_bounded_int(
+        "VLLM_ROCM_GFX1030_WVSPLITK_EXT_MAX", 25, 5, 25
     ),
-    "VLLM_ROCM_GFX1030_WVSPLITK_SINGLE": lambda: os.getenv(
-        "VLLM_ROCM_GFX1030_WVSPLITK_SINGLE", "1"
+    "VLLM_ROCM_GFX1030_WVSPLITK_SINGLE": lambda: read_bool(
+        "VLLM_ROCM_GFX1030_WVSPLITK_SINGLE", True
     ),
-    "VLLM_ROCM_GFX1030_WVSPLITK_SINGLE_MAX": lambda: os.getenv(
-        "VLLM_ROCM_GFX1030_WVSPLITK_SINGLE_MAX", "23"
+    "VLLM_ROCM_GFX1030_WVSPLITK_SINGLE_MAX": lambda: read_bounded_int(
+        "VLLM_ROCM_GFX1030_WVSPLITK_SINGLE_MAX", 23, 5, 25
     ),
-    "VLLM_ROCM_GFX1030_WVSPLITK_CHUNK": lambda: os.getenv(
-        "VLLM_ROCM_GFX1030_WVSPLITK_CHUNK", "12"
+    "VLLM_ROCM_GFX1030_WVSPLITK_CHUNK": lambda: read_bounded_int(
+        "VLLM_ROCM_GFX1030_WVSPLITK_CHUNK", 12, 2, 25
     ),
     # gfx1030 / RDNA2: validated Qwen GDN Triton static winners.
-    "VLLM_ROCM_GFX1030_GDN_STATIC_WINNERS": lambda: bool(
-        int(os.getenv("VLLM_ROCM_GFX1030_GDN_STATIC_WINNERS", "0"))
+    "VLLM_ROCM_GFX1030_GDN_STATIC_WINNERS": lambda: read_bool(
+        "VLLM_ROCM_GFX1030_GDN_STATIC_WINNERS", False
     ),
     # Whether to skip version suffix when building package
     "VLLM_SKIP_VERSION_SUFFIX": lambda: bool(
@@ -2537,6 +2565,17 @@ def disable_envs_cache() -> None:
     if _is_envs_cache_enabled():
         assert hasattr(__getattr__, "__wrapped__")
         __getattr__ = __getattr__.__wrapped__
+
+
+def r2o_alu_disabled_reason(component: str) -> str | None:
+    """A host opt-in or ALU force request cannot waive these vetoes."""
+    for name in ("ALU_DISABLE", "ALU_PLATFORM_COMPAT_ONLY",
+                 f"ALU_DISABLE_{component}"):
+        if __getattr__(name):
+            return name
+    if __getattr__("VLLM_BATCH_INVARIANT"):
+        return "VLLM_BATCH_INVARIANT"
+    return None
 
 
 def __dir__():

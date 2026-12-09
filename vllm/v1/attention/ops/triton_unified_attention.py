@@ -7,7 +7,6 @@
 #  - Chih-Chieh Yang <chih.chieh.yang@ibm.com>
 #  - Thomas Parnell <tpa@zurich.ibm.com>
 
-import os
 
 from typing import Any
 
@@ -34,13 +33,6 @@ from vllm.v1.kv_cache_interface import KVQuantMode
 
 logger = init_logger(__name__)
 
-_GFX1030_WIDE_UA = (
-    os.getenv(
-        "VLLM_ROCM_GFX1030_WIDE_UA",
-        "0",
-    )
-    == "1"
-)
 is_batch_invariant = envs.VLLM_BATCH_INVARIANT
 float8_info = torch.finfo(current_platform.fp8_dtype())
 # Longest per-request query (e.g. 1 + num_speculative_tokens) run by split-K.
@@ -1098,7 +1090,7 @@ def unified_attention(
     # Port of the historically validated RDNA2 launch geometry.
     # Keep decode and short-prefill behavior unchanged.
     tuned_gfx1030_long_prefill = (
-        _GFX1030_WIDE_UA
+        envs.VLLM_ROCM_GFX1030_WIDE_UA
         and current_platform.is_rocm()
         and head_size == 256
         and max_seqlen_q >= 512

@@ -1324,8 +1324,8 @@ class RocmPlatform(Platform):
         # Preserve the host opt-in for QuickReduce. The communicator separately
         # agrees its ABI/topology; legacy custom AR cannot bypass that policy.
         if on_gfx1030() and (
-            os.getenv("VLLM_ROCM_GFX1030_CUSTOM_AR", "0") == "1"
-            or os.getenv("VLLM_ROCM_GFX1030_QUICK_REDUCE", "0") == "1"
+            envs.VLLM_ROCM_GFX1030_CUSTOM_AR
+            or envs.VLLM_ROCM_GFX1030_QUICK_REDUCE
         ):
             logger.warning_once(
                 "gfx1030 optional collectives requested; QuickReduce requires "

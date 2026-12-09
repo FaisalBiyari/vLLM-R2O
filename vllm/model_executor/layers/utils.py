@@ -6,7 +6,6 @@ import functools
 from collections.abc import Callable
 from dataclasses import dataclass
 
-import os
 import torch
 import time
 
@@ -300,20 +299,14 @@ def _wvsplitk_single_max() -> int:
     """Upper n for the gfx1030 wvSplitK SINGLE-LAUNCH path (opt-1c, 0.9.3).
     The N=24/25 single-launch kernel cliffs (LDS/register); default 23 (last
     flat n). A/B via VLLM_ROCM_GFX1030_WVSPLITK_SINGLE_MAX."""
-    try:
-        return max(5, int(envs.VLLM_ROCM_GFX1030_WVSPLITK_SINGLE_MAX or 23))
-    except (ValueError, TypeError):
-        return 23
+    return envs.VLLM_ROCM_GFX1030_WVSPLITK_SINGLE_MAX
 
 
 def _wvsplitk_chunk_size() -> int:
     """Max rows per single-launch piece when n > SINGLE_MAX (opt-1c). Default 12
     (the largest cliff-free chunk); 24->[12,12], 25->[12,13]. A/B via
     VLLM_ROCM_GFX1030_WVSPLITK_CHUNK."""
-    try:
-        return max(2, int(envs.VLLM_ROCM_GFX1030_WVSPLITK_CHUNK or 12))
-    except (ValueError, TypeError):
-        return 12
+    return envs.VLLM_ROCM_GFX1030_WVSPLITK_CHUNK
 
 
 def _wvsplitk_n_max() -> int:
@@ -321,13 +314,9 @@ def _wvsplitk_n_max() -> int:
     Base = 5 (validated 0.6.3). Extended = VLLM_ROCM_GFX1030_WVSPLITK_EXT_MAX
     (default 25, covers MTP verify n = C x (1+K), C<=5, K<=4); n>5 is served by
     <=5-row chunking in rocm_unquantized_gemm_impl. EXT=0 restores 2..5 (A/B)."""
-    if envs.VLLM_ROCM_GFX1030_WVSPLITK_EXT == "0":
+    if not envs.VLLM_ROCM_GFX1030_WVSPLITK_EXT:
         return 5
-    try:
-        cap = int(envs.VLLM_ROCM_GFX1030_WVSPLITK_EXT_MAX or 25)
-    except (ValueError, TypeError):
-        cap = 25
-    return max(5, cap)
+    return envs.VLLM_ROCM_GFX1030_WVSPLITK_EXT_MAX
 # On gfx11 a weight row stride that is a multiple of 2048 B makes the multi-row global
 # loads of a GEMM collide on the L2/MALL channel hash. Offsetting the stride by one
 # 128 B cache line dodges the collision and keeps each row cache-line aligned.
@@ -564,7 +553,7 @@ def rocm_unquantized_gemm_impl(
         # weight-stationary wvSplitK decode GEMM is the selected path
         # (NOT stacked-LLMM1 / rocBLAS). Prints on the first few calls
         # and every 1000th after, per distinct small-M width.
-        if os.environ.get("ALU_GEMM_DEBUG"):
+        if envs.ALU_GEMM_DEBUG:
             globals().setdefault("_wv_dbg", {"n": 0, "seen": set()})
             _d = globals()["_wv_dbg"]
             _d["n"] += 1
@@ -586,12 +575,12 @@ def rocm_unquantized_gemm_impl(
         # chunking (ceil(n/5) weight re-reads). VLLM_ROCM_GFX1030_WVSPLITK_SINGLE=0
         # restores 0.9.1 [<=5] chunking for A/B.
         if n <= 5 or (
-            envs.VLLM_ROCM_GFX1030_WVSPLITK_SINGLE != "0"
+            envs.VLLM_ROCM_GFX1030_WVSPLITK_SINGLE
             and n <= _wvsplitk_single_max()
         ):
             out = ops.wvSplitK(weight, x_view, cu_count, bias)
         else:
-            chunk = 5 if envs.VLLM_ROCM_GFX1030_WVSPLITK_SINGLE == "0" else _wvsplitk_chunk_size()
+            chunk = 5 if not envs.VLLM_ROCM_GFX1030_WVSPLITK_SINGLE else _wvsplitk_chunk_size()
             chunks = []
             rem = n
             while rem > 0:
@@ -692,7 +681,7 @@ def rocm_unquantized_gemm_impl(
         from aiter.tuned_gemm import tgemm
 
         return tgemm.mm(x, weight, bias)
-    if os.environ.get("ALU_GEMM_DEBUG"):
+    if envs.ALU_GEMM_DEBUG:
         globals().setdefault("_gm_dbg", {"n": 0, "seen": set()})
         _g = _gm_dbg; _g["n"] += 1
         _key = (m, n, k)

@@ -10,6 +10,8 @@
 
 import torch
 
+from vllm import envs
+
 from vllm.triton_utils import tl, triton
 
 from .index import prepare_chunk_indices, prepare_chunk_offsets
@@ -20,16 +22,19 @@ from .utils import FLA_CHUNK_SIZE, use_cuda_graph
 # Drop-in for the Triton chunk_gated_delta_rule_fwd_h kernel (packed-B, fp16,
 # natural-log g). Enabled via VLLM_ROCM_GFX1030_GDN_PREFILL_ALU=1. Separate
 # from the decode gate (VLLM_ROCM_GFX1030_GDN_ALU) on purpose.
-import os as _os
 _ALU_GDN_PREFILL = None
-try:
-    import alu_attn as _alu_attn_pkg
-    _ALU_GDN_PREFILL = _alu_attn_pkg._C.gdn_prefill
-except Exception as _e:
-    _ALU_GDN_PREFILL = None
-    print(f"[R2O-GDN-PREFILL-ALU] gdn_prefill import FAILED: {type(_e).__name__}: {_e}", flush=True)
+if (
+    torch.version.hip
+    and envs.VLLM_ROCM_GFX1030_GDN_PREFILL_ALU
+    and not envs.r2o_alu_disabled_reason("GDN_PREFILL")
+):
+    try:
+        from alu_attn import _C as _alu_native
+
+        _ALU_GDN_PREFILL = getattr(_alu_native, "gdn_prefill", None)
+    except (ImportError, OSError, RuntimeError, AttributeError) as exc:
+        print(f"[R2O-GDN-PREFILL-ALU] import failed: {exc}", flush=True)
 _ALU_GDN_PREFILL_CALL_N = 0
-_ALU_GDN_PREFILL = _ALU_GDN_PREFILL if _os.environ.get("VLLM_ROCM_GFX1030_GDN_PREFILL_ALU", "0") == "1" else None
 
 NUM_WARPS = [2, 4, 8, 16]
 # Triton's AMD backend fails to lower this kernel with num_stages=4.
@@ -321,6 +326,8 @@ def chunk_gated_delta_rule_fwd_h(
     global _ALU_GDN_PREFILL_CALL_N
     _alu_prefill_ok = (
         _ALU_GDN_PREFILL is not None
+        and envs.VLLM_ROCM_GFX1030_GDN_PREFILL_ALU
+        and not envs.r2o_alu_disabled_reason("GDN_PREFILL")
         and gk is None
         and not use_exp2
         and K == V == 128

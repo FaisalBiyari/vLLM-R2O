@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import os
 from contextlib import contextmanager
 from typing import Literal, cast
 
@@ -560,17 +559,13 @@ class CustomAllreduce:
                 # can observe stale data through GPU L2. Use CUSTOM's existing
                 # pre-registered staging buffer when explicitly opted in.
                 if (
-                    os.getenv(
-                        "VLLM_ROCM_GFX1030_CUSTOM_AR", "0"
-                    )
-                    == "1"
+                    envs.VLLM_ROCM_GFX1030_CUSTOM_AR
                     and current_platform.is_rocm()
-                    and "gfx1030"
-                    in getattr(
+                    and getattr(
                         torch.cuda.get_device_properties(input.device),
                         "gcnArchName",
                         "",
-                    )
+                    ).split(":", 1)[0] == "gfx1030"
                 ):
                     return self.all_reduce(input, registered=False)
 

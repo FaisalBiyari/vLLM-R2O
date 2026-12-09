@@ -86,6 +86,7 @@ def test_gdn_chunk_reference_and_packed_fallback(device, monkeypatch, lengths, i
         raise AssertionError("packed input must not enter boundary-less ALU prefill")
 
     # Exercise the real packed path, including a single packed sequence.
+    monkeypatch.setattr(chunk.envs, "VLLM_ROCM_GFX1030_GDN_PREFILL_ALU", True)
     monkeypatch.setattr(chunk, "_ALU_GDN_PREFILL", reject_packed)
     actual = chunk.chunk_gated_delta_rule_fwd_h(
         k.to(device), w.to(device), u.to(device), g=g.to(device),

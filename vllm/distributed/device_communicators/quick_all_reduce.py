@@ -5,7 +5,6 @@ import hashlib
 import importlib
 import importlib.machinery
 import importlib.util
-import os
 from contextlib import contextmanager
 from enum import Enum
 from pathlib import Path
@@ -56,7 +55,7 @@ def _check_native_api(module: Any, profile: str) -> None:
 
 
 def _load_gfx1030_external_qr():
-    path = os.getenv("VLLM_ROCM_GFX1030_QUICK_REDUCE_SO")
+    path = envs.VLLM_ROCM_GFX1030_QUICK_REDUCE_SO
     if not path:
         raise RuntimeError("VLLM_ROCM_GFX1030_QUICK_REDUCE_SO is not configured")
     binary = Path(path).expanduser().resolve(strict=True)
@@ -185,20 +184,10 @@ class QuickAllReduce:
             if not enabled or envs.VLLM_BATCH_INVARIANT:
                 raise RuntimeError("QuickReduce disabled by group configuration")
             if self._gfx1030_experimental:
-                for name in (
-                    "ALU_DISABLE",
-                    "ALU_PLATFORM_COMPAT_ONLY",
-                    "ALU_DISABLE_QUICK_REDUCE",
-                ):
-                    if os.getenv(name, "0").strip().lower() not in (
-                        "",
-                        "0",
-                        "false",
-                        "no",
-                        "off",
-                    ):
-                        raise RuntimeError(f"{name} disables QuickReduce")
-                if os.getenv("VLLM_ROCM_GFX1030_QUICK_REDUCE", "0") != "1":
+                reason = envs.r2o_alu_disabled_reason("QUICK_REDUCE")
+                if reason:
+                    raise RuntimeError(f"{reason} disables QuickReduce")
+                if not envs.VLLM_ROCM_GFX1030_QUICK_REDUCE:
                     raise RuntimeError("gfx1030 QuickReduce was not explicitly enabled")
                 self._qr_ops = _load_gfx1030_external_qr()
                 profile = GFX1030_PROFILE

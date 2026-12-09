@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Skip Triton autotuning under VLLM_TRITON_FORCE_FIRST_CONFIG."""
 
-import os
+from vllm import envs
 
 from vllm.logger import init_logger
 from vllm.triton_utils.importing import HAS_TRITON
@@ -50,9 +50,7 @@ _GFX1030_GDN_STATIC_WINNERS: dict[str, dict[str, object]] = {
 
 
 def _gfx1030_gdn_static_winners_enabled() -> bool:
-    return os.environ.get(
-        "VLLM_ROCM_GFX1030_GDN_STATIC_WINNERS", "0"
-    ).strip().lower() in ("1", "true")
+    return envs.VLLM_ROCM_GFX1030_GDN_STATIC_WINNERS
 
 
 def _gfx1030_gdn_static_winner_indices(kernel_name: str, configs) -> list[int]:

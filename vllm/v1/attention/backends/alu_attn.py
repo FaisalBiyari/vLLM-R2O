@@ -11,7 +11,6 @@ not used by this backend's forward path.
 """
 
 import math
-import os
 
 import torch
 
@@ -304,7 +303,7 @@ class AluAttentionImpl(TritonAttentionImpl):
 
     def _record_route(self, route, metadata):
         # Count actual attempted native routes, not CPU metadata candidates.
-        if os.getenv("ALU_DISPATCH_DEBUG") != "1":
+        if not envs.ALU_DISPATCH_DEBUG:
             return
         state = getattr(self, "_alu_disp", None)
         if state is None:

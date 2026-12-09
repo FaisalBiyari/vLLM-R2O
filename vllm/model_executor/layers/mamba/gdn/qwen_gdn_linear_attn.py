@@ -90,14 +90,18 @@ from vllm.third_party.flash_linear_attention.ops.fused_gdn_decode_post_conv_mtp 
 # Drop-in for the Triton packed recurrent decode; enabled via VLLM_ROCM_GFX1030_GDN_ALU=1.
 _ALU_GDN = None
 _ALU_GDN_V4 = None
-try:
-    import alu_attn as _alu_attn_pkg
-    _ALU_GDN = _alu_attn_pkg._C.gdn_dec
-    _ALU_GDN_V4 = getattr(_alu_attn_pkg._C, "gdn_dec_v4", None)
-except Exception as _e:
-    _ALU_GDN = None
-    _ALU_GDN_V4 = None
-    print(f"[R2O-GDN-ALU] gdn_dec import FAILED: {type(_e).__name__}: {_e}", flush=True)
+if (
+    torch.version.hip
+    and envs.VLLM_ROCM_GFX1030_GDN_ALU
+    and not envs.r2o_alu_disabled_reason("GDN_DECODE")
+):
+    try:
+        from alu_attn import _C as _alu_native
+
+        _ALU_GDN = getattr(_alu_native, "gdn_dec", None)
+        _ALU_GDN_V4 = getattr(_alu_native, "gdn_dec_v4", None)
+    except (ImportError, OSError, RuntimeError, AttributeError) as exc:
+        print(f"[R2O-GDN-ALU] import failed: {exc}", flush=True)
 _ALU_GDN_CALL_N = 0
 
 from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE
@@ -2310,9 +2314,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         )
         out_buf = core_attn_out[:num_actual_tokens].unsqueeze(1)
         _gdn_alu_idx = non_spec_state_indices_tensor[:num_actual_tokens]  # type: ignore[index]
-        _gdn_alu_mode = os.environ.get("VLLM_ROCM_GFX1030_GDN_ALU", "0")
-        if _gdn_alu_mode in ("1", "2"):
-            _gdn_alu_fn = _ALU_GDN if _gdn_alu_mode == "1" else _ALU_GDN_V4
+        _gdn_alu_mode = envs.VLLM_ROCM_GFX1030_GDN_ALU
+        if _gdn_alu_mode and not envs.r2o_alu_disabled_reason("GDN_DECODE"):
+            _gdn_alu_fn = _ALU_GDN if _gdn_alu_mode == 1 else _ALU_GDN_V4
             # The native ABI interprets activations as FP16 and recurrent
             # state as FP32 [slots, HV, V, K]. Do not reinterpret BF16 or
             # dispatch a different head/state layout through this kernel.
@@ -2360,7 +2364,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 if _ALU_GDN_CALL_N == 1:
                     logger.info(
                         "R2O-GDN-ALU: %s kernel ACTIVE (first decode call; "
-                        "pid=%d, layer=%s)", "gdn_dec(v2)" if _gdn_alu_mode == "1" else "gdn_dec_v4",
+                        "pid=%d, layer=%s)", "gdn_dec(v2)" if _gdn_alu_mode == 1 else "gdn_dec_v4",
                         os.getpid(), self.prefix
                     )
                 if _ALU_GDN_CALL_N % 2048 == 0:
