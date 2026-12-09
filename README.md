@@ -220,12 +220,15 @@ operator's XDG cache directory (or ~/.cache), with per-host and TP
 subdirectories. Existing explicit cache settings are preserved;
 R2O_CACHE_ROOT sets the common preset root.
 
-## Reproducible port: `patches/`
+## Reproducible port
 
-`patches/` contains the full R2O delta as numbered `.patch` files plus
-`00-added-files.txt`, and the port-kit scripts (`R2O-0.12.0-Apply.sh`,
-MakeVenv, Relocate/Repoint) used to re-apply this delta onto a fresh upstream
-checkout — the proven path from 0.11.1 → 0.34.0.
+The exact upstream ancestor is vLLM commit
+`62d4bc3c7e33b1b6c906e233e6af2d3506c482ca`.
+Use [the revision-verified port tool](docs/R2O_PORTING.md) to export the
+complete committed delta (including binaries, new/deleted files and mode
+changes), and reproduce the expected Git tree in an isolated index.
+The old numbered `patches/` files are historical 0.11.0 material only;
+they do not reproduce current main. No old port-kit scripts are required.
 
 ## Layout
 
@@ -241,7 +244,8 @@ verify-r2o.sh            # kernel symbols + switches + GPU visibility + requeste
 docs/OPTIMIZATIONS.md    # complete optimization catalog + hardware matrix + engagement proofs
 experimental/gfx1030/    # quick-reduce (src + build.sh) + provenance
 docker-r2o/              # retired build recipe and entrypoint
-patches/                 # every R2O change as a .patch + apply/kit scripts
+tools/r2o_port.py        # export and verify the exact committed delta
+patches/                 # historical 0.11.0 patches; not current port inputs
 scripts/                 # legacy names delegate to the canonical managed launcher
 ```
 
