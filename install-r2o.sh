@@ -229,10 +229,11 @@ fi
 run "$VP" -I -c 'import amdsmi; print("amdsmi import OK")'
 
 log "build from the exact clean commit, without package-index or CMake fetches"
+BUILD_VERSION=$(run "$VP" -I "$WORKTREE/tools/r2o_release.py" version "$COMMIT")
 [[ -d "$WORKTREE/vllm/third_party/triton_kernels" ]] || die "vendored Triton kernels missing"
 (
   cd "$WORKTREE"
-  run env VLLM_TARGET_DEVICE=rocm VLLM_USE_PRECOMPILED=0 \
+  run env VLLM_VERSION_OVERRIDE="$BUILD_VERSION" VLLM_TARGET_DEVICE=rocm VLLM_USE_PRECOMPILED=0 \
     VLLM_USE_PRECOMPILED_RUST=0 VLLM_REQUIRE_RUST_FRONTEND=0 \
     VLLM_ROCM_GFX1030_WVSPLITK=1 PYTORCH_ROCM_ARCH=gfx1030 \
     MAX_JOBS="$MAX_JOBS" FETCHCONTENT_BASE_DIR="$STAGE/cmake-deps" \
@@ -245,6 +246,11 @@ WHEELS=("$STAGE/output"/vllm-*.whl)
 [[ ${#WHEELS[@]} == 1 ]] || die "fresh build must produce exactly one vLLM wheel"
 WHL="$REPORT/wheels/$(basename -- "${WHEELS[0]}")"
 cp -- "${WHEELS[0]}" "$WHL"
+
+run "$VP" -I "$WORKTREE/tools/r2o_release.py" audit \
+  --wheel "$WHL" --source "$WORKTREE" --revision "$COMMIT" \
+  --tree "$(cat "$REPORT/source-tree.txt")" --lock-sha256 "$LOCK_SHA" \
+  --output "$REPORT/wheel-audit.json"
 
 # Pin the exact newly built artifact, not an older dist/ wheel.
 wheel_requirement() {
