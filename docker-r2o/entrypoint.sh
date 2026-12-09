@@ -8,6 +8,20 @@
 # last, so they override the defaults (argparse last-wins).
 set -euo pipefail
 
+# Launch-only Boolean grammar matches vllm/r2o_env.py.
+r2o_bool() {
+  local name="$1" value="$2" LC_ALL=C
+  value="${value,,}"
+  if [[ "$value" =~ ^[[:space:]]*(1|true|yes|on)[[:space:]]*$ ]]; then
+    echo 1
+  elif [[ "$value" =~ ^[[:space:]]*(0|false|no|off)?[[:space:]]*$ ]]; then
+    echo 0
+  else
+    echo "$name: expected 1/0, true/false, yes/no, or on/off" >&2
+    return 1
+  fi
+}
+
 if [ "${1:-}" = "--version" ] || [ -z "${1:-}" ]; then
   /opt/venv/bin/vllm --version
   echo "R2O 0.11.0 (vLLM 0.31.0, ALU Attention 0.7.1) - RDNA2/gfx1030 serving image"
@@ -25,7 +39,8 @@ SERVED="${R2O_SERVED_NAME:-r2o-gfx1030}"
 # Qwen3.8-27B — need the mamba-cache alignment flags for correct ALU/
 # prefix-caching interplay. OFF by default (dense models must not get them);
 # enable with R2O_MAMBA=1.
-if [ "${R2O_MAMBA:-0}" = "1" ]; then
+MAMBA=$(r2o_bool R2O_MAMBA "${R2O_MAMBA-0}")
+if [ "$MAMBA" = "1" ]; then
   MAMBA_ARGS=(
     --mamba-cache-mode "${R2O_MAMBA_MODE:-align}"
     --prefix-match-unit "${R2O_PREFIX_UNIT:-64}"
@@ -41,7 +56,8 @@ fi
 # --language-model-only (strips the vision tower); without it, text
 # generation is garbled at any temperature. ON by default (the reference
 # setup); set R2O_LM_ONLY=0 for dense-text models that reject the flag.
-if [ "${R2O_LM_ONLY:-1}" = "1" ]; then
+LM_ONLY=$(r2o_bool R2O_LM_ONLY "${R2O_LM_ONLY-1}")
+if [ "$LM_ONLY" = "1" ]; then
   LM_ARGS=(--language-model-only)
 else
   LM_ARGS=()
