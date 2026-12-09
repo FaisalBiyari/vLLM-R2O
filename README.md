@@ -140,11 +140,11 @@ Attention validation uses the current worker device. Architecture discovery
 before HIP initialization resolves visibility without initializing the parent
 process, including when an explicit HSA override requires a runtime probe.
 
-`serve.sh` and the Docker image no longer inject
+`serve.sh` does not inject
 `HSA_OVERRIDE_GFX_VERSION=10.3.0`. Explicit operator settings remain supported
 and are preserved verbatim. `PYTORCH_ROCM_ARCH` remains a build setting, not a
-runtime compatibility check. The Docker entrypoint uses automatic attention
-selection unless the user explicitly selects a backend. See
+runtime compatibility check. The canonical launcher uses automatic attention
+selection. The legacy Docker recipe and entrypoint are retired. See
 [hardware detection and qualification](docs/R2O_HARDWARE_DETECTION.md).
 
 ## The optimization switches
@@ -190,18 +190,35 @@ library meets the current ABI.
 
 ```bash
 export VENV=/path/to/your/venv
-MODEL=/path/to/model bash serve.sh # starts the server, prints log + pidfile paths
-# knobs: PORT(8000) TP(4) GU(0,1,2,3) GMU(0.92) MTP(2|0) NOYARN(1=262K plain)
+MODEL=/path/to/model bash serve.sh
+# knobs: PORT(8000) TP(4) GU(0,1,2,3) GMU(0.92) MTP(0) NOYARN(1=262K plain)
+# Use --detach to launch without following logs.
 ```
-Set MODEL explicitly and VENV if not using the installer default. LOG defaults
-under the checkout's logs directory. Caches default under the operator's
-XDG cache directory (or ~/.cache), with per-host and TP subdirectories.
-Existing explicit cache settings are preserved; R2O_CACHE_ROOT sets the
-common preset root. Historical files under scripts/ are archival templates,
-not current launch instructions.
 
-Then: `curl http://localhost:8000/v1/chat/completions` (OpenAI-compatible).
-Stop: `kill $(cat <pidfile>)` (path printed at start).
+The tuned preset binds to 127.0.0.1 by default. Direct non-loopback binding
+requires explicit R2O_ALLOW_REMOTE=1, a strong API key and TLS. The strict
+guard protects all HTTP and WebSocket endpoints, including health and metrics.
+Remote model code is disabled unless R2O_TRUST_REMOTE_CODE=1 is explicitly
+requested after review. See [serving security](docs/R2O_SERVING_SECURITY.md)
+for the remote configuration and migration instructions.
+
+```bash
+# Default local, unauthenticated configuration only:
+curl --fail http://127.0.0.1:8000/health
+PORT=8000 bash serve.sh status
+PORT=8000 bash serve.sh logs
+PORT=8000 bash serve.sh stop
+```
+
+Set MODEL explicitly and VENV if not using the installer default. Logs are
+unique private files in the per-port state directory, under R2O_STATE_DIR
+(default XDG_STATE_HOME/vllm-r2o or ~/.local/state/vllm-r2o).
+Use the same account, port and state root for management. A start
+confirmation is not model readiness. No process-name, numeric PID-file,
+or GPU-device sweep is used for shutdown. Caches default under the
+operator's XDG cache directory (or ~/.cache), with per-host and TP
+subdirectories. Existing explicit cache settings are preserved;
+R2O_CACHE_ROOT sets the common preset root.
 
 ## Reproducible port: `patches/`
 
@@ -223,9 +240,9 @@ install-r2o.sh           # one-command installer (venv + SDK + torch + fork-trit
 verify-r2o.sh            # kernel symbols + switches + GPU visibility + requested QR ABI
 docs/OPTIMIZATIONS.md    # complete optimization catalog + hardware matrix + engagement proofs
 experimental/gfx1030/    # quick-reduce (src + build.sh) + provenance
-docker-r2o/              # retired build recipe; entrypoint retained for review
+docker-r2o/              # retired build recipe and entrypoint
 patches/                 # every R2O change as a .patch + apply/kit scripts
-scripts/                 # per-host lab launch helpers (historical)
+scripts/                 # legacy names delegate to the canonical managed launcher
 ```
 
 ## Validate
@@ -245,7 +262,8 @@ Smoke-validated 2026-12-05 on 4× W6800X XGMI: temp=0 correctness (391 / Paris /
 ## Docker (retired legacy recipe)
 
 The unqualified 0.11.0-generation image recipe is retired. Its build helpers
-and Dockerfile refuse to build; the old recipe is preserved in Git history.
+and Dockerfile refuse to build; its entrypoint also refuses to start.
+The old recipe and entrypoint are preserved in Git history.
 Use the verified native installer. A future image needs the same approved
 lock and native/hardware qualification. See [Docker status](docker-r2o/README.md).
 
