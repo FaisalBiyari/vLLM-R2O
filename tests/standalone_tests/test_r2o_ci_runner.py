@@ -1,0 +1,115 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Exercise the qualification runner with actual pytest and Git subprocesses."""
+
+import importlib.util
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[2]
+spec = importlib.util.spec_from_file_location("run_r2o_ci", ROOT / "tools/run_r2o_ci.py")
+runner = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(runner)
+
+
+class RunnerTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="r2o-ci-probe-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        (self.root / "pyproject.toml").write_text("[tool.pytest.ini_options]\n")
+        self.probe = self.root / "test_probe.py"
+        self.report = self.root / "report"
+        self.report.mkdir()
+
+    def run_probe(self, source, expression=""):
+        self.probe.write_text(source)
+        return runner.run_suite("offline", ("probe", ("test_probe.py",), expression),
+                                self.root, self.report, runner.clean_env())
+
+    def test_real_pytest_report_and_explicit_selection(self):
+        source = """import pytest
+@pytest.mark.parametrize("backend", ["quick", "custom"])
+def test_collectives_against_rccl_and_fp64(backend):
+    assert backend == "quick"
+"""
+        result = self.run_probe(source, "not test_collectives_against_rccl_and_fp64[custom]")
+        self.assertEqual(result["passed"], 1)
+        self.assertEqual(result["selected"], 1)
+        self.assertEqual(result["expected_skips"], 0)
+
+    def test_skips_and_xfails_are_not_success(self):
+        for statement in ("pytest.skip('hardware missing')", "pytest.xfail('known failure')"):
+            source = "import pytest\ndef test_probe():\n    " + statement + "\n"
+            with self.subTest(statement=statement), self.assertRaisesRegex(ValueError, "skip/xfail"):
+                self.run_probe(source)
+
+    def test_xpass_and_no_collection_are_failures(self):
+        for source in ("import pytest\n@pytest.mark.xfail\ndef test_probe(): pass\n",
+                       "def helper(): pass\n"):
+            with self.subTest(source=source), self.assertRaisesRegex(ValueError, "exit status"):
+                self.run_probe(source)
+
+    def test_qualification_environment_isolated_from_operator_tuning_and_secrets(self):
+        with patch.dict(os.environ, {
+            "VLLM_ROCM_GFX1030_QUICK_REDUCE": "1",
+            "ALU_FORCE": "1", "R2O_TEST_COLLECTIVES": "1",
+            "HF_TOKEN": "not-a-real-token", "GH_TOKEN": "not-a-real-token",
+            "PYTHONPATH": "/unreviewed", "PYTEST_ADDOPTS": "-k nothing",
+            "NCCL_P2P_DISABLE": "1", "RAY_ADDRESS": "remote:1234",
+            "ROCR_VISIBLE_DEVICES": "2,3",
+        }, clear=True):
+            env = runner.clean_env()
+        for name in ("VLLM_ROCM_GFX1030_QUICK_REDUCE", "ALU_FORCE",
+                     "R2O_TEST_COLLECTIVES", "HF_TOKEN", "GH_TOKEN",
+                     "PYTHONPATH", "PYTEST_ADDOPTS", "NCCL_P2P_DISABLE"):
+            self.assertNotIn(name, env)
+        self.assertEqual(env["ROCR_VISIBLE_DEVICES"], "2,3")
+        self.assertEqual(env["RAY_ADDRESS"], "local")
+        self.assertEqual(env["HF_HUB_OFFLINE"], "1")
+        self.assertEqual(env["VLLM_HOST_IP"], "127.0.0.1")
+
+    def test_git_archive_stages_committed_tests_not_source_package(self):
+        (self.root / "tests").mkdir()
+        (self.root / "tests/test_fixture.py").write_text("def test_ok(): pass\n")
+        (self.root / "vllm").mkdir()
+        (self.root / "vllm/__init__.py").write_text("raise RuntimeError('source shadow')\n")
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        subprocess.run(["git", "-C", str(self.root), "add", "tests", "vllm", "pyproject.toml"],
+                       check=True)
+        subprocess.run(["git", "-C", str(self.root), "-c", "user.name=R2O fixture",
+                        "-c", "user.email=r2o-fixture@example.invalid", "-c", "commit.gpgsign=false",
+                        "commit", "-qm", "fixture"], check=True)
+        revision = subprocess.check_output(["git", "-C", str(self.root), "rev-parse", "HEAD"],
+                                           text=True).strip()
+        (self.root / "tests/test_fixture.py").write_text("changed after commit")
+        stage = self.root / "stage"
+        stage.mkdir()
+        with patch.object(runner, "ROOT", self.root):
+            runner.stage_tests(stage, revision)
+        self.assertEqual((stage / "tests/test_fixture.py").read_text(), "def test_ok(): pass\n")
+        self.assertFalse((stage / "vllm").exists())
+
+    def test_gpu_architecture_spoof_is_rejected_before_probe(self):
+        record = self.root / "record"
+        record.mkdir()
+        (record / "INSTALL_COMPLETE").touch()
+        revision = "a" * 40
+        (record / "source-commit.txt").write_text(revision)
+        args = SimpleNamespace(runtime_record=str(record), profile="gfx1030-core",
+                               arch="gfx1030")
+        with patch.object(runner.sys, "prefix", str(self.root / "venv")), \
+             patch.object(runner, "run_python") as probe:
+            with self.assertRaisesRegex(ValueError, "must not spoof"):
+                runner.runtime_preflight(args, self.root, {"HSA_OVERRIDE_GFX_VERSION_0": "10.3.0"},
+                                         revision)
+            probe.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
