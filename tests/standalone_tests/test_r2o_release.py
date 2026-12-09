@@ -7,6 +7,8 @@ import csv
 import hashlib
 import importlib.util
 import io
+import struct
+import subprocess
 import zipfile
 from pathlib import Path
 
@@ -25,8 +27,15 @@ def make_wheel(tmp, alter=None, bad_record=False, wrong_version=False):
     version = release.wheel_version(REV)
     name = "vllm-" + version
     dist = name + ".dist-info"
-    files = {dist + "/METADATA": f"Name: vllm\nVersion: {version}\n\n".encode(),
-             "vllm/_rocm_C.abi3.so": b"synthetic native fixture"}
+    metadata = (f"Metadata-Version: 2.4\nName: vllm\nVersion: {version}\n"
+                "License-Expression: Apache-2.0\n"
+                + "".join(f"License-File: {p}\n" for p in release.LICENSES) + "\n")
+    native = bytearray(64)
+    native[:7] = b"\x7fELF\x02\x01\x01"
+    struct.pack_into("<HHI", native, 16, 3, 62, 1)
+    files = {dist + "/METADATA": metadata.encode(),
+             dist + "/WHEEL": b"Wheel-Version: 1.0\nRoot-Is-Purelib: false\nTag: cp312-cp312-linux_x86_64\n",
+             "vllm/_rocm_C.abi3.so": bytes(native)}
     for p in release.LICENSES:
         files[f"{dist}/licenses/{p}"] = (ROOT / p).read_bytes()
     if alter:
@@ -84,3 +93,68 @@ def test_corrupt_record_and_stale_version_rejected(tmp_path):
         release.audit(make_wheel(tmp_path, bad_record=True), ROOT, REV, TREE, LOCK)
     with pytest.raises(ValueError, match="identity"):
         release.audit(make_wheel(tmp_path, wrong_version=True), ROOT, REV, TREE, LOCK)
+
+
+@pytest.mark.parametrize("change,match", [
+    ("missing-wheel", "WHEEL"),
+    ("purelib", "native WHEEL"),
+    ("wrong-tag", "WHEEL tags"),
+    ("duplicate-tag", "duplicate WHEEL tag"),
+    ("bad-wheel-version", "native WHEEL"),
+    ("dist-info", "dist-info identity"),
+    ("wrong-elf", "ELF shared object"),
+    ("missing-license-declaration", "license declarations"),
+    ("file-ancestor", "file ancestor"),
+])
+def test_malformed_wheel_rejected_even_with_valid_record(tmp_path, change, match):
+    def alter(files, dist):
+        wheel = dist + "/WHEEL"
+        if change == "missing-wheel":
+            del files[wheel]
+        elif change == "purelib":
+            files[wheel] = files[wheel].replace(b"false", b"true")
+        elif change == "wrong-tag":
+            files[wheel] = files[wheel].replace(b"cp312-cp312", b"cp311-cp311")
+        elif change == "duplicate-tag":
+            files[wheel] += b"Tag: cp312-cp312-linux_x86_64\n"
+        elif change == "bad-wheel-version":
+            files[wheel] = files[wheel].replace(b"1.0", b"2.0")
+        elif change == "dist-info":
+            files["other-1.0.dist-info/WHEEL"] = files[wheel]
+        elif change == "wrong-elf":
+            files["vllm/_rocm_C.abi3.so"] = b"x" * 64
+        elif change == "missing-license-declaration":
+            path = dist + "/METADATA"
+            files[path] = files[path].replace(b"License-Expression: Apache-2.0\n", b"")
+        else:
+            files["vllm"] = b"not a directory"
+    with pytest.raises(ValueError, match=match):
+        release.audit(make_wheel(tmp_path, alter), ROOT, REV, TREE, LOCK)
+
+
+def test_input_identity_checks_actual_checkout_and_lock(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-C", str(source), "-c", "user.name=fixture",
+             "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
+             *args], text=True).strip()
+    git("init", "-q")
+    (source / "tracked").write_text("original")
+    git("add", ".")
+    git("commit", "-qm", "fixture")
+    rev, tree = git("rev-parse", "HEAD"), git("rev-parse", "HEAD^{tree}")
+    lock_file = tmp_path / "lock.json"
+    lock_file.write_text("{}")
+    digest = hashlib.sha256(lock_file.read_bytes()).hexdigest()
+    release.verify_inputs(source, rev, tree, lock_file, digest)
+    with pytest.raises(ValueError, match="commit mismatch"):
+        release.verify_inputs(source, REV, tree, lock_file, digest)
+    with pytest.raises(ValueError, match="tree mismatch"):
+        release.verify_inputs(source, rev, TREE, lock_file, digest)
+    with pytest.raises(ValueError, match="lock digest mismatch"):
+        release.verify_inputs(source, rev, tree, lock_file, LOCK)
+    (source / "tracked").write_text("changed")
+    with pytest.raises(ValueError, match="dirty"):
+        release.verify_inputs(source, rev, tree, lock_file, digest)

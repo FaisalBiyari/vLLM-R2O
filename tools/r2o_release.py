@@ -9,11 +9,15 @@ import hashlib
 import io
 import json
 import re
+import os
 import stat
+import struct
+import subprocess
 import zipfile
 from email.parser import BytesParser
 from pathlib import Path
 
+from packaging.tags import cpython_tags, parse_tag
 from packaging.utils import parse_wheel_filename
 from packaging.version import Version
 
@@ -42,41 +46,111 @@ def stream_hash(stream):
     return hashlib.file_digest(stream, "sha256")
 
 
+def verify_inputs(source, revision, tree, lock_file, lock):
+    """Check the selected checkout and independently approved lock bytes."""
+    revision, tree, lock = sha(revision, 40), sha(tree, 40), sha(lock, 64)
+    require(lock_file.is_file() and not lock_file.is_symlink(), "expected regular lock")
+    with lock_file.open("rb") as stream:
+        require(stream_hash(stream).hexdigest() == lock, "source lock digest mismatch")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_NO_REPLACE_OBJECTS="1", GIT_CONFIG_NOSYSTEM="1",
+               GIT_CONFIG_GLOBAL=os.devnull, GIT_NO_LAZY_FETCH="1",
+               GIT_OPTIONAL_LOCKS="0")
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-C", str(source), "-c", "core.fsmonitor=false", *args],
+            env=env, text=True).strip()
+
+    require(git("rev-parse", "--show-toplevel") == str(source.resolve()),
+            "source must be the checkout root")
+    require(git("rev-parse", "--verify", "HEAD^{commit}") == revision,
+            "source commit mismatch")
+    require(git("rev-parse", "--verify", "HEAD^{tree}") == tree,
+            "source tree mismatch")
+    require(not git("status", "--porcelain", "--untracked-files=no"),
+            "tracked build source is dirty")
+
+
+def member_inventory(z):
+    """Reject ambiguous, encrypted or nonregular ZIP paths before reading."""
+    seen, files, directories = set(), {}, set()
+    for member in z.infolist():
+        path = member.filename.removesuffix("/")
+        require(member.orig_filename == member.filename
+                and path and not path.startswith("/") and "\\" not in path
+                and all(p not in ("", ".", "..") for p in path.split("/"))
+                and not any(ord(ch) < 32 or ord(ch) == 127 for ch in path),
+                "unsafe wheel member")
+        require(path not in seen, "duplicate or conflicting wheel member")
+        seen.add(path)
+        mode = stat.S_IFMT(member.external_attr >> 16)
+        require(mode in (0, stat.S_IFDIR if member.is_dir() else stat.S_IFREG)
+                and not member.flag_bits & 1, "non-regular or encrypted wheel member")
+        if member.is_dir():
+            directories.add(path)
+        else:
+            files[path] = member
+    for path in seen:
+        require(not any(str(p) in files for p in Path(path).parents),
+                "wheel member has a file ancestor")
+    return files, directories
+
+
+def message(z, files, path, maximum):
+    require(path in files and files[path].file_size <= maximum,
+            "missing or oversized " + path.rsplit("/", 1)[-1])
+    result = BytesParser().parsebytes(z.read(files[path]))
+    require(not result.defects, "invalid wheel metadata headers")
+    return result
+
+
 def audit(wheel, source, revision, tree, lock):
     revision, tree, lock = sha(revision, 40), sha(tree, 40), sha(lock, 64)
     expected = wheel_version(revision)
-    name, version, _, tags = parse_wheel_filename(wheel.name)
-    require(name == "vllm" and version == Version(expected), "unexpected wheel identity")
-    require(all(t.platform.endswith("x86_64") and "linux" in t.platform
-                for t in tags), "expected Linux x86_64 native wheel")
-    require(any(t.interpreter == "cp312" or
-                (t.interpreter.startswith("cp3") and t.interpreter[3:].isdigit()
-                 and int(t.interpreter[3:]) <= 12 and t.abi == "abi3")
-                for t in tags), "wheel does not target CPython 3.12")
+    name, version, build, tags = parse_wheel_filename(wheel.name)
+    require(name == "vllm" and version == Version(expected) and not build,
+            "unexpected wheel identity")
+    platforms = {t.platform for t in tags}
+    require(all(re.fullmatch(r"(?:linux|manylinux(?:1|2010|2014|_\d+_\d+))_x86_64", p)
+                for p in platforms), "expected Linux x86_64 native wheel")
+    supported = set(cpython_tags((3, 12), abis=["cp312"], platforms=sorted(platforms)))
+    require(bool(tags & supported), "wheel does not target CPython 3.12")
     require(wheel.is_file() and not wheel.is_symlink(), "expected regular wheel")
     with wheel.open("rb") as stream, zipfile.ZipFile(stream) as z:
-        members = z.infolist()
-        paths = [m.filename for m in members]
-        require(len(paths) == len(set(paths)), "duplicate wheel member")
-        files = {}
-        for m in members:
-            path = m.filename.removesuffix("/")
-            require(path and not path.startswith("/") and "\\" not in path
-                    and all(p not in ("", ".", "..") for p in path.split("/")),
-                    "unsafe wheel member")
-            mode = stat.S_IFMT(m.external_attr >> 16)
-            require(mode in (0, stat.S_IFDIR if m.is_dir() else stat.S_IFREG),
-                    "non-regular wheel member")
-            if not m.is_dir():
-                files[path] = m
-        metadata = [p for p in files if re.fullmatch(r"[^/]+\.dist-info/METADATA", p)]
-        require(len(metadata) == 1, "expected one METADATA")
-        dist = metadata[0].rsplit("/", 1)[0]
-        require(files[metadata[0]].file_size <= 4 * 1024 * 1024, "oversized metadata")
-        meta = BytesParser().parsebytes(z.read(metadata[0]))
+        files, directories = member_inventory(z)
+        dist = "-".join(wheel.name.split("-")[:2]) + ".dist-info"
+        top = {p.split("/", 1)[0] for p in files.keys() | directories}
+        require({p for p in top if p.endswith(".dist-info")} == {dist},
+                "dist-info identity mismatch")
+        meta = message(z, files, f"{dist}/METADATA", 4 * 1024 * 1024)
         require(meta.get_all("Name") == ["vllm"] and meta.get_all("Version") == [expected],
                 "METADATA identity mismatch")
-        require("vllm/_rocm_C.abi3.so" in files, "ROCm extension missing from wheel")
+        versions = meta.get_all("Metadata-Version", [])
+        require(len(versions) == 1 and re.fullmatch(r"2\.\d+", versions[0]),
+                "invalid METADATA version")
+        require(meta.get_all("License-Expression") == ["Apache-2.0"]
+                and set(LICENSES) <= set(meta.get_all("License-File", [])),
+                "METADATA license declarations missing or changed")
+        wheel_meta = message(z, files, f"{dist}/WHEEL", 64 * 1024)
+        require(wheel_meta.get_all("Wheel-Version") == ["1.0"]
+                and wheel_meta.get_all("Root-Is-Purelib") == ["false"]
+                and wheel_meta.get_all("Build") is None,
+                "invalid native WHEEL metadata")
+        declared = set()
+        for tag in wheel_meta.get_all("Tag", []):
+            parsed = parse_tag(tag)
+            require(not declared.intersection(parsed), "duplicate WHEEL tag")
+            declared.update(parsed)
+        require(declared == tags, "WHEEL tags do not match filename")
+        native = "vllm/_rocm_C.abi3.so"
+        require(native in files and files[native].file_size >= 64,
+                "ROCm extension missing from wheel")
+        with z.open(native) as item:
+            header = item.read(64)
+        require(header[:7] == b"\x7fELF\x02\x01\x01"
+                and struct.unpack_from("<HHI", header, 16) == (3, 62, 1),
+                "ROCm extension is not a Linux x86_64 ELF shared object")
         for relative in LICENSES:
             member = f"{dist}/licenses/{relative}"
             require(member in files and files[member].file_size <= 1024 * 1024
@@ -102,7 +176,8 @@ def audit(wheel, source, revision, tree, lock):
     return {"schema": 1, "revision": revision, "tree": tree, "lock_sha256": lock,
             "version": expected, "r2o_candidate": R2O_CANDIDATE,
             "wheel": wheel.name, "wheel_sha256": wheel_hash,
-            "profile": PROFILE, "status": "WHEEL_AUDIT_PASS"}
+            "profile": PROFILE, "tags": sorted(str(t) for t in tags),
+            "native_format": "ELF64-x86_64-shared", "status": "WHEEL_AUDIT_PASS"}
 
 
 def main():
@@ -115,6 +190,7 @@ def main():
     check.add_argument("--source", type=Path, required=True)
     check.add_argument("--revision", required=True)
     check.add_argument("--tree", required=True)
+    check.add_argument("--lock", type=Path, required=True)
     check.add_argument("--lock-sha256", required=True)
     check.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
@@ -122,12 +198,14 @@ def main():
         if args.command == "version":
             print(wheel_version(args.revision))
         else:
+            verify_inputs(args.source, args.revision, args.tree, args.lock, args.lock_sha256)
             result = audit(args.wheel, args.source, args.revision, args.tree, args.lock_sha256)
             with args.output.open("x", encoding="utf-8") as stream:
                 json.dump(result, stream, indent=2)
                 stream.write("\n")
             print("WHEEL_AUDIT_PASS")
-    except (ValueError, OSError, zipfile.BadZipFile, KeyError) as exc:
+    except (ValueError, OSError, zipfile.BadZipFile, KeyError,
+            subprocess.CalledProcessError) as exc:
         parser.exit(1, f"R2O candidate wheel rejected: {exc}\n")
 
 

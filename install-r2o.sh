@@ -249,7 +249,8 @@ cp -- "${WHEELS[0]}" "$WHL"
 
 run "$VP" -I "$WORKTREE/tools/r2o_release.py" audit \
   --wheel "$WHL" --source "$WORKTREE" --revision "$COMMIT" \
-  --tree "$(cat "$REPORT/source-tree.txt")" --lock-sha256 "$LOCK_SHA" \
+  --tree "$(cat "$REPORT/source-tree.txt")" --lock "$REPORT/dependency-lock.json" \
+  --lock-sha256 "$LOCK_SHA" \
   --output "$REPORT/wheel-audit.json"
 
 # Pin the exact newly built artifact, not an older dist/ wheel.
