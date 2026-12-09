@@ -4,9 +4,11 @@
 
 import argparse
 import ctypes
-import errno
 import fcntl
 import json
+import ipaddress
+import re
+import ssl
 import os
 import select
 import signal
@@ -114,6 +116,87 @@ def reserve_log(directory, requested):
     return path, fd
 
 
+def read_bool(name, default=False):
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    value = value.strip(" \\t\\n\\r\\v\\f").lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("", "0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{name}: expected 1/0, true/false, yes/no, or on/off")
+
+
+def serving_policy(port):
+    """Validate exposure and prepare only nonsecret command-line arguments."""
+    require(os.getuid() != 0, "serve.sh must run as an unprivileged user")
+    host = os.environ.get("R2O_HOST", "127.0.0.1")
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        raise ValueError("R2O_HOST must be an explicit IPv4 or IPv6 address") from None
+    require("%" not in host, "scoped IPv6 addresses are not supported")
+    remote = read_bool("R2O_ALLOW_REMOTE")
+    trust_code = read_bool("R2O_TRUST_REMOTE_CODE")
+    require(address.is_loopback or remote,
+            "non-loopback binding requires explicit R2O_ALLOW_REMOTE=1")
+    key_file = os.environ.get("R2O_API_KEY_FILE")
+    token = os.environ.get("VLLM_API_KEY")
+    if key_file:
+        require(token is None, "set either VLLM_API_KEY or R2O_API_KEY_FILE, not both")
+        fd = private_file(Path(key_file), os.O_RDONLY)
+        with os.fdopen(fd, "rb") as stream:
+            raw = stream.read(260)
+        try:
+            token = raw.rstrip(b"\\r\\n").decode("ascii")
+        except UnicodeDecodeError:
+            raise ValueError("R2O API key file must contain an ASCII bearer token") from None
+    if token is not None:
+        require(re.fullmatch(r"[A-Za-z0-9_-]{32,256}", token) is not None,
+                "VLLM_API_KEY must contain 32-256 ASCII letters, digits, underscores or hyphens")
+    require(address.is_loopback or token is not None,
+            "non-loopback binding requires an approved API key")
+    cert = os.environ.get("R2O_TLS_CERT")
+    tls_key = os.environ.get("R2O_TLS_KEY")
+    require(bool(cert) == bool(tls_key), "R2O_TLS_CERT and R2O_TLS_KEY must be supplied together")
+    require(address.is_loopback or bool(cert), "non-loopback binding requires TLS certificate and key")
+    options = ["--host", str(address), "--port", str(port),
+               "--api-server-count", "1", "--disable-fastapi-docs"]
+    if token is not None:
+        os.environ["VLLM_API_KEY"] = token
+        options.append("--r2o-strict-auth")
+    if cert:
+        cert_path = Path(cert).absolute()
+        key_path = Path(tls_key).absolute()
+        require(cert_path.is_file(), "TLS certificate must be a regular file")
+        fd = private_file(key_path, os.O_RDONLY)
+        os.close(fd)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        try:
+            context.load_cert_chain(str(cert_path), str(key_path), password=lambda: "")
+        except (OSError, ssl.SSLError):
+            raise ValueError("TLS certificate/key could not be loaded (must be valid and unencrypted)") from None
+        options.extend(["--ssl-certfile", str(cert_path), "--ssl-keyfile", str(key_path)])
+    if trust_code:
+        options.append("--trust-remote-code")
+    # This is a preflight, not a reservation: the actual vLLM bind is
+    # authoritative. Single API-server mode does not request SO_REUSEPORT.
+    with socket.socket(socket.AF_INET6 if address.version == 6 else socket.AF_INET,
+                       socket.SOCK_STREAM) as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind((str(address), port))
+        except OSError:
+            raise ValueError(f"cannot bind requested R2O address/port: {address}:{port}") from None
+    # These options are security policy, not tunable compute settings.
+    os.environ.update(VLLM_USE_RUST_FRONTEND="0", VLLM_SERVER_DEV_MODE="0",
+                      VLLM_ALLOW_RUNTIME_LORA_UPDATING="0",
+                      VLLM_DEBUG_LOG_API_SERVER_RESPONSE="False")
+    os.environ.pop("R2O_API_KEY_FILE", None)
+    return options
+
+
 def start(args, command):
     directory = state_dir(args.state_dir, args.port)
     sockpath = socket_path(directory)
@@ -133,6 +216,7 @@ def start(args, command):
             require(stat.S_ISSOCK(sockpath.lstat().st_mode)
                     and sockpath.lstat().st_uid == os.getuid(), "unexpected control socket path")
             sockpath.unlink()
+        command = [*command, *serving_policy(args.port)]
         # Refuse rather than truncate even an old log, symlink or hard link.
         logpath, logfd = reserve_log(directory, args.log)
         data = {"run_id": uuid.uuid4().hex, "state": "starting", "port": args.port,
@@ -436,6 +520,7 @@ def main():
     require(1 <= args.grace <= 300 and 1 <= args.wait <= 600, "invalid shutdown timeout")
     if args.action == "start":
         require(separator and command, "missing server command")
+        require(os.getuid() != 0, "serve.sh must run as an unprivileged user")
         return start(args, command)
     require(not separator, "management commands do not accept a server command")
     return manage(args)
