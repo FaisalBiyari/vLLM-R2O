@@ -59,6 +59,7 @@ PY
 MODEL="${MODEL:?set MODEL=/path/to/your/model — e.g. MODEL=/sync/models/hf/Qwen3.8/Qwen3.8-27B bash serve.sh}"
 
 log "launch: R2O-0.12.0 (vllm 0.34 base) TP=$TP GU=$GU PORT=$PORT MTP=$MTP MAX_LEN=$MAX_LEN"
+# Inherit explicit architecture overrides verbatim; serving has no spoof default.
 nohup setsid env \
   -u ROCP_TOOL_ATTACH \
   -u LD_PRELOAD -u PYTHONPATH -u PYTHONHOME \
@@ -72,8 +73,6 @@ nohup setsid env \
   ROCM_HOME=$SITE/_rocm_sdk_devel \
   LD_LIBRARY_PATH=$SITE/_rocm_sdk_devel/lib:$SITE/_rocm_sdk_core/lib:$SITE/lib \
   VLLM_TARGET_DEVICE=rocm \
-  PYTORCH_ROCM_ARCH=gfx1030 \
-  HSA_OVERRIDE_GFX_VERSION=10.3.0 \
   ROCR_VISIBLE_DEVICES=$GU \
   HIP_FORCE_DEV_KERNARG=1 \
   NCCL_P2P_DISABLE=0 \

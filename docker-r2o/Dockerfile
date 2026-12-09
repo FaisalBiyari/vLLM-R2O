@@ -72,7 +72,6 @@ ARG TRITON_VERSION
 ENV MAX_JOBS=${MAX_JOBS} \
     VLLM_TARGET_DEVICE=rocm \
     PYTORCH_ROCM_ARCH=gfx1030 \
-    HSA_OVERRIDE_GFX_VERSION=10.3.0 \
     ROCM_HOME=/opt/rocm \
     ROCM_PATH=/opt/rocm \
     TORCH_BLAS_PREFER_HIPBLASLT=0 \
@@ -373,9 +372,8 @@ ARG TORCH_VERSION
 ARG TRITON_VERSION
 ARG BUILD_DATE
 
+# Runtime architecture overrides are operator settings, not image defaults.
 ENV VLLM_TARGET_DEVICE=rocm \
-    PYTORCH_ROCM_ARCH=gfx1030 \
-    HSA_OVERRIDE_GFX_VERSION=10.3.0 \
     ROCM_HOME=/opt/rocm \
     ROCM_PATH=/opt/rocm \
     TORCH_BLAS_PREFER_HIPBLASLT=0 \

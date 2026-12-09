@@ -59,7 +59,6 @@ fi
 
 exec /opt/venv/bin/vllm serve "$MODEL" \
   --served-model-name "$SERVED" \
-  --attention-backend ALU_ATTN \
   --block-size 1024 \
   --dtype float16 \
   --kv-cache-dtype float16 \
