@@ -55,7 +55,8 @@ the final binary audit.
   native symbol/ABI evidence; applicable numerical, graph, collective,
   serving and performance results on each supported device family.
 - Whole-history secret scan, license inventory/SBOM, privacy review of
-  all candidate assets, and confirmed owner/repository security settings.
+  all candidate and historical assets, and confirmed owner/repository
+  security settings, per [the public-release audit](R2O_PUBLIC_RELEASE_AUDIT.md).
 - Maintainer-reviewed manifest listing every final asset's SHA-256 and
   source revision. Verify manifest against exact downloaded bytes.
   Sign the reviewed candidate tag and manifest using the owner's existing
