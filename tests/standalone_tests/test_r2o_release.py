@@ -11,6 +11,7 @@ import struct
 import subprocess
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -158,3 +159,44 @@ def test_input_identity_checks_actual_checkout_and_lock(tmp_path):
     (source / "tracked").write_text("changed")
     with pytest.raises(ValueError, match="dirty"):
         release.verify_inputs(source, rev, tree, lock_file, digest)
+
+
+def test_loaded_member_must_match_exact_audited_bytes_and_location(tmp_path):
+    wheel = make_wheel(tmp_path)
+    site = tmp_path / "site"
+    (site / "vllm").mkdir(parents=True)
+    target = site / "vllm/_rocm_C.abi3.so"
+    with zipfile.ZipFile(wheel) as archive:
+        target.write_bytes(archive.read("vllm/_rocm_C.abi3.so"))
+    result = release.loaded_member(wheel, target, site, r"vllm/_rocm_C\.abi3\.so")
+    assert result["sha256"] == hashlib.sha256(target.read_bytes()).hexdigest()
+    target.write_bytes(b"wrong")
+    with pytest.raises(ValueError, match="differs"):
+        release.loaded_member(wheel, target, site, r"vllm/_rocm_C\.abi3\.so")
+    outside = tmp_path / "outside.so"
+    outside.write_bytes(b"wrong")
+    with pytest.raises(ValueError):
+        release.loaded_member(wheel, outside, site, r"vllm/_rocm_C\.abi3\.so")
+
+
+def test_native_contract_does_not_call_compute_operators():
+    def forbidden(*args):
+        raise AssertionError("compute operator must never run during import gate")
+    operators = SimpleNamespace(rdna2_graph_output_abi=lambda: 2,
+        **{name: forbidden for name in ("wvSplitK", "gptq_gemm_rdna2",
+                                        "gptq_gemm_rdna2_prefill", "gemma_rms_norm",
+                                        "fused_add_gemma_rms_norm")})
+    alu = SimpleNamespace(DECODE_ABI_VERSION=3, ATTENTION_INTEGRATION_ABI=1,
+                          fwd_varlen=forbidden, dec=forbidden)
+    assert release.native_contract(operators, alu)["alu"] == {
+        "decode_abi": 3, "attention_integration_abi": 1}
+    alu.ATTENTION_INTEGRATION_ABI = True
+    with pytest.raises(ValueError, match="ALU decode"):
+        release.native_contract(operators, alu)
+    operators.rdna2_graph_output_abi = lambda: 1
+    with pytest.raises(ValueError, match="graph-output"):
+        release.native_contract(operators)
+    operators.rdna2_graph_output_abi = lambda: 2
+    operators.wvSplitK = None
+    with pytest.raises(ValueError, match="missing operator"):
+        release.native_contract(operators)

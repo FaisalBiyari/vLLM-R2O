@@ -228,6 +228,20 @@ if ! run "$VP" -I -c 'import amdsmi' 2>/dev/null; then
 fi
 run "$VP" -I -c 'import amdsmi; print("amdsmi import OK")'
 
+log "record private build toolchain and exact build profile"
+{
+  printf 'profile=linux-x86_64-cp312-gfx1030-rocm101\nmax_jobs=%s\n' "$MAX_JOBS"
+  printf 'VLLM_TARGET_DEVICE=rocm\nPYTORCH_ROCM_ARCH=gfx1030\nVLLM_GPU_ARCHES=gfx1030\nVLLM_ROCM_GFX1030_WVSPLITK=1\nFETCHCONTENT_FULLY_DISCONNECTED=ON\n'
+  run uname -srm
+  run git --version
+  run "$VP" -I --version
+  run "$SDK/bin/hipcc" --version
+  run "$VENV/bin/cmake" --version
+  run "$VENV/bin/ninja" --version
+  run getconf GNU_LIBC_VERSION
+  run ld --version
+} > "$REPORT/build-toolchain.txt"
+
 log "build from the exact clean commit, without package-index or CMake fetches"
 BUILD_VERSION=$(run "$VP" -I "$WORKTREE/tools/r2o_release.py" version "$COMMIT")
 [[ -d "$WORKTREE/vllm/third_party/triton_kernels" ]] || die "vendored Triton kernels missing"
@@ -314,6 +328,14 @@ else
   echo "ALU not installed. Core R2O only; supply a qualified companion and SHA-256 for full acceleration."
 fi
 check_dependencies "${EXTRAS[@]}" | tee "$REPORT/dependency-check-after.txt"
+ABI_ARGS=()
+if [[ -n "$ALU_WHL" ]]; then
+  ABI_ARGS=(--alu-wheel "$ALU_REPORT" --alu-sha256 "$ALU_SHA")
+fi
+run "$VP" -I "$WORKTREE/tools/r2o_release.py" runtime \
+  --wheel "$WHL" --audit "$REPORT/wheel-audit.json" \
+  --lock "$REPORT/dependency-lock.json" "${ABI_ARGS[@]}" \
+  --output "$REPORT/native-abi.json"
 run "$VP" -I -m pip --isolated list --format=json > "$REPORT/installed-packages.json"
 (
   cd "$REPORT/wheels"
@@ -333,7 +355,10 @@ export LD_LIBRARY_PATH="$ROCM_HOME/lib:$_R2O_SITE/_rocm_sdk_core/lib:$_R2O_SITE/
 unset _R2O_SITE
 ACT
 # Only this marker means the complete requested install passed all gates.
-printf 'source=%s\nlock=%s\nalu=%s\n' "$COMMIT" "$LOCK_SHA" "${ALU_SHA:-none}" > "$REPORT/INSTALL_COMPLETE"
+printf 'source=%s\nlock=%s\nalu=%s\nwheel=%s\nnative_abi=%s\n' \
+  "$COMMIT" "$LOCK_SHA" "${ALU_SHA:-none}" \
+  "$(sha256sum -- "$WHL" | cut -d ' ' -f 1)" \
+  "$(sha256sum -- "$REPORT/native-abi.json" | cut -d ' ' -f 1)" > "$REPORT/INSTALL_COMPLETE"
 echo "=== INSTALL_COMPLETE ==="
 printf '  venv: %s\n  wheel: %s\n  report: %s\n' "$VENV" "$WHL" "$REPORT"
 printf '  next: source %q && bash %q' "$VENV/bin/activate" "$REPO/verify-r2o.sh"

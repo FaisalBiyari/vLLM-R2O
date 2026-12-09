@@ -13,6 +13,7 @@ import os
 import stat
 import struct
 import subprocess
+import sysconfig
 import zipfile
 from email.parser import BytesParser
 from pathlib import Path
@@ -180,6 +181,111 @@ def audit(wheel, source, revision, tree, lock):
             "native_format": "ELF64-x86_64-shared", "status": "WHEEL_AUDIT_PASS"}
 
 
+def file_sha(path):
+    require(path.is_file() and not path.is_symlink(), "expected regular artifact")
+    with path.open("rb") as stream:
+        return stream_hash(stream).hexdigest()
+
+
+def loaded_member(wheel, module_path, site, expected):
+    """Bind an imported file to the exact wheel member, without trusting its name."""
+    require(module_path is not None, "imported module has no file")
+    file = Path(module_path)
+    require(file.is_file() and not file.is_symlink(), "imported file is not regular")
+    relative = file.resolve().relative_to(site.resolve()).as_posix()
+    require(re.fullmatch(expected, relative), "unexpected imported module path")
+    digest = file_sha(file)
+    with zipfile.ZipFile(wheel) as archive:
+        with archive.open(relative) as stream:
+            require(stream_hash(stream).hexdigest() == digest,
+                    "installed module differs from audited wheel")
+    return {"member": relative, "sha256": digest}
+
+
+def native_contract(operators, alu=None):
+    """Validate exported interfaces only; this does not execute GPU kernels."""
+    graph = operators.rdna2_graph_output_abi()
+    require(type(graph) is int and graph == 2, "RDNA2 graph-output ABI mismatch")
+    names = ("wvSplitK", "gptq_gemm_rdna2", "gptq_gemm_rdna2_prefill",
+             "gemma_rms_norm", "fused_add_gemma_rms_norm")
+    for name in names:
+        require(callable(getattr(operators, name, None)), "missing operator: " + name)
+    result = {"graph_output_abi": graph, "operators": list(names)}
+    if alu is not None:
+        decode = getattr(alu, "DECODE_ABI_VERSION", None)
+        integration = getattr(alu, "ATTENTION_INTEGRATION_ABI", None)
+        require(type(decode) is int and decode == 3
+                and type(integration) is int and integration == 1,
+                "ALU decode/integration ABI mismatch")
+        for name in ("fwd_varlen", "dec"):
+            require(callable(getattr(alu, name, None)), "missing ALU operator: " + name)
+        result["alu"] = {"decode_abi": decode, "attention_integration_abi": integration}
+    return result
+
+
+def runtime_audit(wheel, audit_file, lock_file, alu_wheel=None, alu_sha=None):
+    """Run in the newly installed target venv, using previously approved artifacts."""
+    from importlib.metadata import version as installed_version
+    import torch
+    import triton
+    import vllm
+    import vllm._rocm_C as native
+    from vllm.triton_utils.force_first_config import _supported_triton
+
+    audit_info = json.loads(audit_file.read_text())
+    require(audit_info["status"] == "WHEEL_AUDIT_PASS"
+            and audit_info["wheel"] == wheel.name
+            and audit_info["wheel_sha256"] == file_sha(wheel), "candidate audit identity mismatch")
+    require(audit_info["version"] == wheel_version(audit_info["revision"]),
+            "candidate version identity mismatch")
+    sha(audit_info["tree"], 40)
+    require(file_sha(lock_file) == audit_info["lock_sha256"], "runtime lock digest mismatch")
+    policy = json.loads(lock_file.read_text())
+    locked = {row["name"]: row["version"] for row in policy["wheels"]}
+    require(vllm.__version__ == installed_version("vllm") == audit_info["version"],
+            "installed vLLM version mismatch")
+    require(torch.version.hip and _supported_triton(), "ROCm/Triton runtime unavailable")
+    for package in ("torch", "triton"):
+        require(installed_version(package) == locked[package], "runtime package version mismatch")
+    site = Path(sysconfig.get_paths()["platlib"])
+    for module in (torch, triton):
+        require(Path(module.__file__).resolve().is_relative_to(site.resolve()),
+                "runtime imported outside selected venv")
+    modules = {
+        "vllm": loaded_member(wheel, vllm.__file__, site, r"vllm/__init__\.py"),
+        "rocm_extension": loaded_member(wheel, native.__file__, site, r"vllm/_rocm_C\.abi3\.so"),
+    }
+    companion = None
+    alu = None
+    require(bool(alu_wheel) == bool(alu_sha), "ALU requires an approved wheel and digest")
+    if alu_wheel:
+        require(file_sha(alu_wheel) == sha(alu_sha, 64), "ALU wheel digest mismatch")
+        name, version, _, _ = parse_wheel_filename(alu_wheel.name)
+        require(name == "alu-attn" and Version(installed_version("alu-attn")) == version,
+                "ALU installed distribution identity mismatch")
+        import alu_attn
+        from vllm.v1.attention.backends.alu_policy import load_native
+        alu, reason = load_native()
+        require(alu is not None, f"ALU native admission failed: {reason}")
+        require(Version(alu_attn.__version__) == version, "ALU imported version mismatch")
+        companion = {
+            "wheel": alu_wheel.name, "sha256": alu_sha, "version": str(version),
+            "package": loaded_member(alu_wheel, alu_attn.__file__, site, r"alu_attn/__init__\.py"),
+            "extension": loaded_member(alu_wheel, alu.__file__, site,
+                                       r"alu_attn/_C(?:\.[^/]+)?\.so"),
+        }
+    return {"schema": 1, "revision": audit_info["revision"], "tree": audit_info["tree"],
+            "lock_sha256": audit_info["lock_sha256"], "wheel_sha256": audit_info["wheel_sha256"],
+            "version": audit_info["version"], "torch": installed_version("torch"),
+            "torch_reported": torch.__version__, "hip": torch.version.hip,
+            "triton": installed_version("triton"), "triton_reported": triton.__version__,
+            "torch_cxx11_abi": bool(torch._C._GLIBCXX_USE_CXX11_ABI),
+            "python_soabi": sysconfig.get_config_var("SOABI"), "modules": modules,
+            "abi": native_contract(torch.ops._rocm_C, alu), "companion": companion,
+            "quickreduce": "NOT_RUN", "scope": "import_and_interface_only",
+            "status": "NATIVE_ABI_PASS"}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -193,19 +299,30 @@ def main():
     check.add_argument("--lock", type=Path, required=True)
     check.add_argument("--lock-sha256", required=True)
     check.add_argument("--output", type=Path, required=True)
+    runtime = sub.add_parser("runtime")
+    runtime.add_argument("--wheel", type=Path, required=True)
+    runtime.add_argument("--audit", type=Path, required=True)
+    runtime.add_argument("--lock", type=Path, required=True)
+    runtime.add_argument("--alu-wheel", type=Path)
+    runtime.add_argument("--alu-sha256")
+    runtime.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     try:
         if args.command == "version":
             print(wheel_version(args.revision))
         else:
-            verify_inputs(args.source, args.revision, args.tree, args.lock, args.lock_sha256)
-            result = audit(args.wheel, args.source, args.revision, args.tree, args.lock_sha256)
+            if args.command == "audit":
+                verify_inputs(args.source, args.revision, args.tree, args.lock, args.lock_sha256)
+                result = audit(args.wheel, args.source, args.revision, args.tree, args.lock_sha256)
+            else:
+                result = runtime_audit(args.wheel, args.audit, args.lock,
+                                       args.alu_wheel, args.alu_sha256)
             with args.output.open("x", encoding="utf-8") as stream:
                 json.dump(result, stream, indent=2)
                 stream.write("\n")
-            print("WHEEL_AUDIT_PASS")
-    except (ValueError, OSError, zipfile.BadZipFile, KeyError,
-            subprocess.CalledProcessError) as exc:
+            print(result["status"])
+    except (ValueError, OSError, zipfile.BadZipFile, KeyError, TypeError,
+            ImportError, RuntimeError, AttributeError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"R2O candidate wheel rejected: {exc}\n")
 
 
