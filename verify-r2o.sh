@@ -30,7 +30,7 @@ done
 echo "== 3. in-tree R2O python modules =="
 "$PY" -c "import vllm.v1.attention.backends.alu_attn" 2>/dev/null && ok "alu_attn backend module" || bad "alu_attn backend module"
 "$PY" -c "import vllm.model_executor.kernels.linear.mixed_precision.rdna2_w4a16" 2>/dev/null && ok "rdna2_w416 W4A16 dispatch" || bad "rdna2_w4a16 dispatch"
-"$PY" -c "import vllm.triton_utils.force_first_config" 2>/dev/null && ok "force-first Triton config" || bad "force-first config"
+"$PY" -c "from vllm.triton_utils.force_first_config import r2o_autotune; assert callable(r2o_autotune)" 2>/dev/null && ok "scoped Triton configuration interface" || bad "scoped Triton configuration interface"
 
 echo "== 4. alu_attn package (full optimizations dependency) =="
 "$PY" - <<'PY'
@@ -98,6 +98,10 @@ names = sorted(
 for name in names:
     value = getattr(envs, name)
     print(f"  {name}={value!r} ({'explicit' if envs.is_set(name) else 'default'})")
+if envs.VLLM_TRITON_FORCE_FIRST_CONFIG:
+    from vllm.triton_utils.force_first_config import _supported_triton
+    print("  R2O Triton build recognized:", _supported_triton(),
+          "(request only; device, kernel and capture eligibility still apply)")
 PY
 then
   ok "R2O startup settings parsed"
