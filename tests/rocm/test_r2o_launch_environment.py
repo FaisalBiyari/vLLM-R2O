@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Run the launch scripts with external Python/vLLM services replaced by probes."""
+"""Run the actual managed launcher against a GPU-free vLLM executable probe."""
 
 import json
 import os
 import re
-import shlex
+import socket
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -51,20 +52,8 @@ def launch_probe(tmp_path, monkeypatch):
         path.chmod(0o755)
         return path
 
-    executable("python", 'if [ "$1" = -c ]; then echo "$R2O_TEST_SITE"; fi')
-    executable("sleep", "exit 0")
-    executable("pgrep", "exit 1")
-    executable(
-        "tail",
-        "import os, time\n"
-        "from pathlib import Path\n"
-        "capture = Path(os.environ['R2O_LAUNCH_CAPTURE'])\n"
-        "deadline = time.monotonic() + 10\n"
-        "while not capture.exists() and time.monotonic() < deadline:\n"
-        "    time.sleep(0.01)\n"
-        "raise SystemExit(0 if capture.exists() else 1)",
-        sys.executable,
-    )
+    # The supervisor and Python sysconfig run for real, only vLLM is mocked.
+    (bin_dir / "python").symlink_to(sys.executable)
     vllm = executable(
         "vllm",
         "import json, os, sys\n"
@@ -78,17 +67,24 @@ def launch_probe(tmp_path, monkeypatch):
         "pending.replace(capture)",
         sys.executable,
     )
+    if os.getuid() == 0:
+        pytest.skip("R2O launch regression must run as an unprivileged user")
     for key in (*ARCH_ENV, *TUNING_ENV, "NOYARN", "MTP", "R2O_MAMBA",
-                "R2O_LM_ONLY", "R2O_COMPILE_CONFIG", "R2O_CACHE_ROOT"):
+                "R2O_LM_ONLY", "R2O_COMPILE_CONFIG", "R2O_CACHE_ROOT",
+                "R2O_HOST", "R2O_ALLOW_REMOTE", "R2O_TRUST_REMOTE_CODE",
+                "VLLM_API_KEY", "R2O_API_KEY_FILE", "R2O_TLS_CERT", "R2O_TLS_KEY",
+                "R2O_STOP_GRACE", "R2O_STOP_WAIT"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("VENV", str(tmp_path))
-    monkeypatch.setenv("R2O_TEST_SITE", str(tmp_path / "site"))
     monkeypatch.setenv("R2O_LAUNCH_CAPTURE", str(capture))
     monkeypatch.setenv("MODEL", "/model")
     monkeypatch.setenv("LOG", str(tmp_path / "serve.log"))
     monkeypatch.setenv("ALU_DISABLE", "1")
     monkeypatch.setenv("ALU_FORCE", "1")
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        monkeypatch.setenv("PORT", str(probe.getsockname()[1]))
 
     def launch(script, *args):
         subprocess.run(
@@ -100,7 +96,10 @@ def launch_probe(tmp_path, monkeypatch):
         )
         return json.loads(capture.read_text())
 
-    return launch, vllm
+    # AF_UNIX paths are limited to 107 bytes; pytest paths may be long.
+    with tempfile.TemporaryDirectory(prefix="r2o-probe-") as state:
+        monkeypatch.setenv("R2O_STATE_DIR", state)
+        yield launch, vllm
 
 
 @pytest.mark.parametrize(
@@ -121,32 +120,6 @@ def test_serve_preserves_operator_architecture_environment(
     assert result["argv"][:2] == ["serve", "/model"]
 
 
-@pytest.mark.parametrize(
-    ("backend", "hsa_override"),
-    [(None, None), ("ALU_ATTN", ""), ("TRITON_ATTN", "9.0.6")],
-)
-def test_container_entrypoint_allows_automatic_or_explicit_backend(
-    launch_probe, tmp_path, monkeypatch, backend, hsa_override
-):
-    """Automatic platform selection must remain possible on non-gfx1030 GPUs."""
-    launch, vllm = launch_probe
-    if hsa_override is not None:
-        monkeypatch.setenv("HSA_OVERRIDE_GFX_VERSION", hsa_override)
-    entrypoint = tmp_path / "entrypoint.sh"
-    # Replace only the external executable path; run the entrypoint's real logic.
-    entrypoint.write_text(
-        (ROOT / "docker-r2o/entrypoint.sh")
-        .read_text()
-        .replace("/opt/venv/bin/vllm", shlex.quote(str(vllm)))
-    )
-    explicit = [] if backend is None else ["--attention-backend", backend]
-    result = launch(entrypoint, "/model", *explicit)
-    assert result["argv"].count("--attention-backend") == (backend is not None)
-    if explicit:
-        assert result["argv"][-2:] == explicit
-    assert result["env"]["HSA_OVERRIDE_GFX_VERSION"] == hsa_override
-
-
 def test_retired_container_cannot_build_an_unqualified_image():
     """The historical recipe must not download or build a stale image."""
     source = (ROOT / "docker-r2o/Dockerfile").read_text()
@@ -159,8 +132,15 @@ def test_retired_container_cannot_build_an_unqualified_image():
         )
         assert result.returncode != 0
         assert "retired" in result.stderr.lower()
-    entrypoint = (ROOT / "docker-r2o/entrypoint.sh").read_text()
-    assert not re.search(r"\b(?:HSA_OVERRIDE_GFX_VERSION|PYTORCH_ROCM_ARCH)\s*=", entrypoint)
+    entrypoint = ROOT / "docker-r2o/entrypoint.sh"
+    for args in ([], ["/model"], ["/model", "--host", "0.0.0.0"]):
+        result = subprocess.run(
+            ["bash", str(entrypoint), *args],
+            capture_output=True, text=True, timeout=5,
+        )
+        assert result.returncode == 2
+        assert "retired" in result.stderr.lower()
+    assert not re.search(r"\b(?:HSA_OVERRIDE_GFX_VERSION|PYTORCH_ROCM_ARCH)\s*=", entrypoint.read_text())
 
 def test_serve_keeps_tuned_compute_defaults_and_safe_collective_defaults(launch_probe):
     launch, _ = launch_probe
@@ -227,16 +207,35 @@ def test_invalid_noyarn_is_rejected_before_launch(launch_probe, monkeypatch):
     assert "NOYARN" in exc.value.stderr
 
 
-@pytest.mark.parametrize("mamba,lm,expected", [(" yes ", "off", (True, False)), ("", "", (False, False)), ("no", "TRUE", (False, True))])
-def test_container_boolean_controls(launch_probe, tmp_path, monkeypatch, mamba, lm, expected):
-    launch, vllm = launch_probe
-    monkeypatch.setenv("R2O_MAMBA", mamba)
-    monkeypatch.setenv("R2O_LM_ONLY", lm)
-    entrypoint = tmp_path / "entrypoint.sh"
-    entrypoint.write_text(
-        (ROOT / "docker-r2o/entrypoint.sh").read_text().replace(
-            "/opt/venv/bin/vllm", shlex.quote(str(vllm))
-        )
-    )
-    argv = launch(entrypoint, "/model")["argv"]
-    assert ("--mamba-cache-mode" in argv, "--language-model-only" in argv) == expected
+def test_serve_security_defaults_and_reference_arguments(launch_probe):
+    launch, _ = launch_probe
+    argv = launch(ROOT / "serve.sh")["argv"]
+    expected = {
+        "--host": "127.0.0.1", "--dtype": "float16",
+        "--kv-cache-dtype": "float16", "--tensor-parallel-size": "4",
+        "--block-size": "1024", "--gpu-memory-utilization": "0.92",
+        "--max-num-seqs": "2", "--max-num-batched-tokens": "8192",
+        "--mamba-cache-mode": "align", "--prefix-match-unit": "64",
+        "--prefix-cache-retention-interval": "1024", "--api-server-count": "1",
+    }
+    for flag, value in expected.items():
+        assert argv[argv.index(flag) + 1] == value
+    for flag in ("--enable-prefix-caching", "--enable-chunked-prefill",
+                 "--enable-mamba-shared-prefix-checkpoint", "--disable-fastapi-docs"):
+        assert flag in argv
+    assert "--trust-remote-code" not in argv
+    assert "--r2o-strict-auth" not in argv
+    config = json.loads(argv[argv.index("--compilation-config") + 1])
+    assert config == {"mode": 3, "cudagraph_mode": "FULL_DECODE_ONLY",
+                      "cudagraph_capture_sizes": list(range(1, 10))}
+
+
+def test_serve_explicit_model_code_trust_and_mtp(launch_probe, monkeypatch):
+    launch, _ = launch_probe
+    monkeypatch.setenv("R2O_TRUST_REMOTE_CODE", " yes ")
+    monkeypatch.setenv("MTP", "2")
+    argv = launch(ROOT / "serve.sh")["argv"]
+    assert "--trust-remote-code" in argv
+    assert json.loads(argv[argv.index("--speculative-config") + 1]) == {
+        "method": "mtp", "disable_eagle_block_drop": True, "num_speculative_tokens": 2,
+    }
