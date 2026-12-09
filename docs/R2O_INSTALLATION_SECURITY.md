@@ -1,0 +1,210 @@
+# Verified R2O installation — Correction 9
+
+This is the source-level installation contract, not a statement that the
+current wheels or hardware have been qualified. No approved complete dependency
+lock is shipped yet. The historical 0.12.0 release assets are not substitutes.
+Do not publish the repository as install-ready until the release lock and
+clean-room build/install evidence exist.
+
+## Trust model and one-command entry point
+
+The trust roots are the selected Git commit, an independently trusted dependency
+manifest (or one committed in that trusted source), the host OS/toolchain and
+Python interpreter, and, if requested, a separately approved companion wheel.
+A hash proves byte identity against a trusted expectation, not publisher
+identity or absence of malicious code.
+
+Use Linux x86_64, an existing trusted CPython 3.12 with venv/ensurepip support,
+git, curl, GNU coreutils, binutils and a compatible system C/C++ toolchain.
+An existing uv installation can locate an already installed managed interpreter
+offline; the installer does not download or execute an uv bootstrap script.
+Use an unprivileged account, a clean tracked Git checkout, a writable venv
+parent and sufficient free disk space for both staged dependency wheels and a
+fresh native build. The installer cannot reuse an existing venv.
+
+After obtaining an approved manifest and its SHA-256 independently, run:
+
+```bash
+./install-r2o.sh --lock /trusted/r2o-install-lock.json \
+  --lock-sha256 "$APPROVED_LOCK_SHA256" \
+  --wheelhouse /trusted/wheels --skip-alu
+```
+
+The hash variable must contain the independently approved digest, not a digest
+computed from an untrusted download at install time. A manifest may also list
+exact HTTPS wheel URLs, so an offline wheelhouse is not required if all missing
+wheels have approved URLs. Environment equivalents are R2O_INSTALL_LOCK,
+R2O_INSTALL_LOCK_SHA256, R2O_WHEELHOUSE and R2O_PYTHON. VENV and MAX_JOBS
+remain configurable. Default venv is r2o-venv in the checkout, regardless of
+the caller's working directory. The build profile is deliberately fixed to
+gfx1030; old version/index/architecture override variables no longer select
+arbitrary dependencies.
+
+Once a qualified manifest is committed as requirements/r2o-install-lock.json
+in the trusted release, the ordinary one-command path becomes:
+
+```bash
+./install-r2o.sh
+```
+
+The default manifest is read from the exact Git commit rather than an untracked
+local replacement. An external lock always requires an explicit SHA-256.
+Without either approved lock, the installer stops; no insecure fallback.
+
+## Dependency manifest preparation (maintainer, not installation)
+
+The profile is linux-x86_64-cp312-gfx1030-rocm101, schema 1. Collect a full
+CPython 3.12 Linux x86_64 wheel closure using independently authenticated AMD
+and PyPI sources, including transitive dependencies and requested extras.
+Select the AMD versions deliberately, not by searching two indexes with
+the same priority. Review package origins, publisher evidence and hashes,
+and retain those records with the release qualification. No sdist,
+editable install, arbitrary requirement directive or unpinned package is
+permitted in the installation phase.
+
+The fixed historical stack to qualify is:
+
+| Distribution | Version |
+| --- | --- |
+| rocm | 10.1.0 |
+| torch | 2.13.0+rocm10.1.0 |
+| torchvision | 0.28.0+rocm10.1.0 |
+| torchaudio | 2.11.0+rocm10.1.0 |
+| triton | 3.8.0+git669b31ac.rocm10.0.0 |
+| wheel | 0.48.0 |
+| pybind11 | 3.0.4 |
+
+Include pip, packaging, CMake, ninja, setuptools, setuptools-scm,
+setuptools-rust, Jinja2, Cython, the ROCm SDK/device wheel closure and all
+requirements in requirements/rocm.txt and its included common.txt. Build
+tools must satisfy the constraints in tools/r2o_check_environment.py.
+The upstream build-system torch pin is not used for this explicitly
+no-build-isolation ROCm source build. Other target profiles are not qualified.
+
+Inventory a reviewed wheel directory with:
+
+```bash
+python3.12 -I tools/r2o_install_lock.py create /trusted/wheels /trusted/r2o-install-lock.json
+```
+
+The command hashes existing wheels, inspects their metadata and writes a new
+manifest without overwriting an existing one. It does not resolve dependencies,
+authenticate packages or establish their trust. Verify the generated manifest
+and wheel provenance separately; record the approved lock digest. A row
+contains canonical name, exact version, wheel basename and lowercase
+64-character SHA-256, optionally an exact HTTPS url with the same wheel
+basename. One version and wheel per distribution. A URL may not contain
+credentials, a query or a fragment. Local wheel availability takes precedence;
+a corrupt local file is rejected, not replaced silently with a remote file.
+
+The old installer edited torch's METADATA and RECORD to suppress the vendor's
+Triton requirement. This is prohibited. If that exact vendor requirement is
+incompatible with the chosen AMD fork, maintainers may include one explicitly
+reviewed torch_triton_exception object in the lock, with the exact original
+Requires-Dist string as requirement and a substantive reason citing
+qualification evidence. The dependency checker admits only that exact
+torch-to-Triton version conflict with the locked Triton present, and rejects
+unused exceptions. No metadata rewrite or general dependency-error waiver.
+Do not create the exception until that requirement and compatibility evidence
+have actually been inspected; a release using it must disclose it.
+
+## Optional ALU companion
+
+Obtain a current companion wheel with independently verified provenance and
+digest. To request full acceleration, add:
+
+```bash
+--alu-wheel /trusted/alu_attn-<version>-cp312-cp312-linux_x86_64.whl \
+  --alu-sha256 "$APPROVED_ALU_SHA256"
+```
+
+Use actual filenames, not the placeholder. An exact HTTPS wheel URL is also
+supported with the same mandatory digest. ALU_WHEEL and ALU_WHEEL_SHA256 are
+equivalent environment settings. The file is staged privately, checked for
+the alu-attn distribution identity, hash-verified and installed without
+dependency resolution. The installer validates decode ABI 3, integration ABI
+1, exported attention entry points and capability compatibility. This is an
+interface gate, not numerical or hardware qualification. Without a companion
+the installer builds core R2O only; --skip-alu is an explicit request for this
+profile and conflicts with companion options.
+
+## Preflight and failure semantics
+
+Use the same installation command with --check-only to stage and validate
+the exact manifest and all wheel bytes without installing or building.
+Artifact preflight does not verify installed dependency closure or native ABI.
+A private temporary directory with restrictive permissions is created under
+the venv parent. Files are copied before verification; download redirects
+remain HTTPS and curl ignores user curl configuration. The installer does
+not run as root (artifact-only preflight is permitted).
+
+The actual installation reserves a new directory atomically, installs the
+verified wheels using no-index, no-deps, only-binary and require-hashes, then
+checks exact installed versions and recursive dependency metadata including
+requested extras. No package-index resolution or torch METADATA editing occurs.
+AMDSMI may be copied from the verified SDK's bare package; otherwise include a
+compatible approved wheel. The build runs with a clean environment, fixed
+gfx1030 settings, vendored Triton sources and CMake FetchContent downloads
+disabled. Optional Rust compilation has Cargo offline mode; no precompiled
+vLLM download is enabled. This does not create an OS-level network sandbox
+around trusted build scripts; run qualification in a network-restricted
+build environment after verified acquisition if a hard offline guarantee is
+required. Host toolchain versions and CPython patch provenance require release
+qualification as well.
+
+Only the unique wheel from the fresh worktree build is installed. The
+installed vLLM imports and registered operators, native graph-output ABI 2,
+wvSplitK symbols, recognized Triton build and requested ALU interface are
+checked. Dependency closure is rechecked after installation.
+
+The venv's r2o-install directory retains the exact source commit and tree,
+dependency lock and digest, Python version, installed-package inventory,
+build log, native symbols, before/after dependency checks, generated wheel
+and SHA256SUMS.txt, and companion digest when requested. INSTALL_COMPLETE
+is written only after all requested gates pass. It is not a hardware pass
+or an attestation. A failed fresh venv is retained for diagnosis; retry with
+a new path. Temporary staged wheels and the private build worktree are
+cleaned up. Do not serve from an incomplete installation.
+
+For manual verification, activate the new venv in a dedicated shell (activation
+sets its SDK library environment) and use:
+
+```bash
+source r2o-venv/bin/activate
+bash verify-r2o.sh --core-only   # omit --core-only for full ALU profile
+```
+
+The verification script still requires visible GPUs for its runtime checks.
+The separate serving/security correction will address serving process lifecycle.
+
+## Docker retirement
+
+The 0.11.0-era docker-r2o recipe used incompatible versions, copied entire
+working trees and had unverified downloads. It is retired, not migrated or
+qualified. Both legacy build helpers fail explicitly and the Dockerfile
+cannot build an image. The old implementation is available in Git history.
+The entrypoint is retained for compatibility/security review only. A future
+image must consume the same approved lock, digest-pin its base image, use
+a clean tracked context, verify companion and native ABI, and pass the
+same hardware qualification. Upstream vLLM Dockerfiles are not R2O release
+recipes.
+
+## Regression and release gates
+
+```bash
+python3.12 -I tests/standalone_tests/test_r2o_install_security.py -v
+```
+
+Tests use synthetic nonexecuted wheels for hash failures, manifest validation,
+HTTPS restrictions, metadata mismatch, dependency closure/extras, narrowly
+approved exceptions, CLI failures, actual check-only staging and retired Docker
+behavior. Python 3.12 is needed for the check-only integration test; the
+other CPU tests can run on a newer host with packaging installed.
+
+Before publishing, create and review the real complete wheel lock, run the
+installer from a clean checkout in a network-restricted Linux environment,
+verify the output and failure handling, rebuild and qualify the compatible
+ALU wheel, run source and wheel installation tests and record the actual
+installed versions and native ABI results. The clean-room build and hardware
+tests remain mandatory. Build provenance/attestations and release asset
+replacement will be completed in Corrections 14–15.
