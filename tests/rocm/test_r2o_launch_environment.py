@@ -147,13 +147,20 @@ def test_container_entrypoint_allows_automatic_or_explicit_backend(
     assert result["env"]["HSA_OVERRIDE_GFX_VERSION"] == hsa_override
 
 
-def test_container_image_keeps_build_architecture_out_of_runtime_defaults():
-    """The image config must not create an HSA override on any build or host."""
+def test_retired_container_cannot_build_an_unqualified_image():
+    """The historical recipe must not download or build a stale image."""
     source = (ROOT / "docker-r2o/Dockerfile").read_text()
-    assert not re.search(r"\bHSA_OVERRIDE_GFX_VERSION\s*=", source)
-    stages = re.split(r"(?m)^FROM\s", source)
-    assert "PYTORCH_ROCM_ARCH=gfx1030" in stages[-2]
-    assert not re.search(r"\bPYTORCH_ROCM_ARCH\s*=", stages[-1])
+    assert re.findall(r"(?m)^FROM\s+(.+)$", source) == ["scratch"]
+    assert 'RUN ["/R2O_DOCKER_RETIRED_SEE_README"]' in source
+    for script in ("build.sh", "quickreduce_build.sh"):
+        result = subprocess.run(
+            ["bash", str(ROOT / "docker-r2o" / script)],
+            capture_output=True, text=True, timeout=5,
+        )
+        assert result.returncode != 0
+        assert "retired" in result.stderr.lower()
+    entrypoint = (ROOT / "docker-r2o/entrypoint.sh").read_text()
+    assert not re.search(r"\b(?:HSA_OVERRIDE_GFX_VERSION|PYTORCH_ROCM_ARCH)\s*=", entrypoint)
 
 def test_serve_keeps_tuned_compute_defaults_and_safe_collective_defaults(launch_probe):
     launch, _ = launch_probe
