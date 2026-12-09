@@ -53,4 +53,14 @@ def build_app(
     init_exception_handler(app)
     init_entrypoints_middleware(args, app, supported_tasks)
     app = sagemaker_standards_bootstrap(app)
+    if getattr(args, "r2o_strict_auth", False):
+        from vllm.entrypoints.serve.middleware.r2o_auth import (
+            R2OAuthenticationMiddleware,
+            validate_strict_frontend,
+        )
+
+        validate_strict_frontend(args)
+        # Register last, outside SageMaker/plugin/optional middleware. No
+        # path or HTTP method bypasses authentication in this opt-in mode.
+        app.add_middleware(R2OAuthenticationMiddleware)
     return app

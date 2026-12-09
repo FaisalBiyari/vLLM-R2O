@@ -56,6 +56,10 @@ class ServeSubcommand(CLISubcommand):
         if hasattr(args, "model_tag") and args.model_tag is not None:
             args.model = args.model_tag
 
+        from vllm.entrypoints.serve.middleware.r2o_auth import validate_strict_frontend
+
+        validate_strict_frontend(args, rust_frontend=envs.VLLM_USE_RUST_FRONTEND)
+
         if getattr(args, "grpc", False):
             from vllm.entrypoints.launchers.grpc_server import serve_grpc
 

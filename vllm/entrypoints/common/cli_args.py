@@ -344,6 +344,9 @@ class FrontendArgs(BaseFrontendArgs):
     alone to secure vLLM; see
     https://docs.vllm.ai/en/latest/usage/security.html#api-key-authentication-limitations
     for what it does and does not protect."""
+    r2o_strict_auth: bool = False
+    """Require VLLM_API_KEY on all HTTP/WebSocket routes (R2O Python frontend)."""
+
     ssl_keyfile: str | None = None
     """The file path to the SSL key file."""
     ssl_certfile: str | None = None
