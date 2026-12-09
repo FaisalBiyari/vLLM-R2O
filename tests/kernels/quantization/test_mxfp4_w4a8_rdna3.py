@@ -151,6 +151,43 @@ def test_w4a8_gemv_cuda_graph():
     torch.testing.assert_close(captured, eager, rtol=0, atol=0)
 
 
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="requires ROCm")
+def test_w4a8_gemv_dispatch_follows_tensor_device():
+    """A fat binary must check each input device before selecting gfx11 code."""
+    arches = [
+        torch.cuda.get_device_properties(i).gcnArchName.split(":")[0]
+        for i in range(torch.cuda.device_count())
+    ]
+    supported = next(
+        (i for i, arch in enumerate(arches) if arch.startswith("gfx11")), None
+    )
+    unsupported = next(
+        (i for i, arch in enumerate(arches) if not arch.startswith("gfx11")), None
+    )
+    if supported is None or unsupported is None:
+        pytest.skip("requires visible gfx11 and non-gfx11 GPUs in the same process")
+    assert _has_op(), "mixed-architecture qualification requires the W4A8 op"
+
+    for device, other in (
+        (supported, unsupported),
+        (unsupported, supported),
+        (supported, unsupported),
+    ):
+        x = torch.ones((1, 32), device=f"cuda:{device}", dtype=torch.float16)
+        q = torch.full((8, 16), 0x22, device=x.device, dtype=torch.uint8)
+        scales = torch.full((8, 1), 127, device=x.device, dtype=torch.uint8)
+        with torch.cuda.device(other):
+            if device == supported:
+                out = torch.ops._rocm_C.mxfp4_w4a8_gemv_rdna3(x, q, scales)
+                torch.testing.assert_close(
+                    out, torch.full_like(out, 32), rtol=0, atol=0
+                )
+            else:
+                with pytest.raises(RuntimeError, match="requires.*gfx11"):
+                    torch.ops._rocm_C.mxfp4_w4a8_gemv_rdna3(x, q, scales)
+            assert torch.cuda.current_device() == other
+
+
 def _make_layer(N: int, K: int):
     w_q, w_s = _random_mxfp4(N, K)
     layer = torch.nn.Module()

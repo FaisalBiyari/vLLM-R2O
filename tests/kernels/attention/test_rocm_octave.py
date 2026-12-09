@@ -305,6 +305,45 @@ def _prefill(cache, q, k, v, block_table, qsl, seq_lens, signs, fmt):
     return out
 
 
+def test_octave_dispatch_follows_tensor_device():
+    """WMMA/MFMA selection and reduction must follow each query's owning GPU."""
+    arches = [
+        torch.cuda.get_device_properties(i).gcnArchName.split(":")[0]
+        for i in range(torch.cuda.device_count())
+    ]
+    if "gfx1100" not in arches or "gfx942" not in arches:
+        pytest.skip("requires visible gfx1100 and gfx942 GPUs in the same process")
+    rdna, cdna = arches.index("gfx1100"), arches.index("gfx942")
+    fmt = _format("octave_k3v4")
+    for device, other in ((rdna, cdna), (cdna, rdna), (rdna, cdna)):
+        torch.manual_seed(0)
+        dev = f"cuda:{device}"
+        signs = sq.sign_bits(HEAD).to(dev)
+        cache = torch.zeros(4, 1, BLOCK, fmt.slot_bytes, dtype=torch.uint8, device=dev)
+        blocks = torch.arange(4, device=dev, dtype=torch.int32)[None]
+        k = torch.randn(64, 1, HEAD, device=dev).half()
+        v = torch.randn_like(k)
+        _fill(cache, blocks[0], k, v, signs, signs, fmt)
+        q = torch.randn(1, 2, HEAD, device=dev).half()
+        req = torch.zeros(1, device=dev, dtype=torch.int32)
+        lens = torch.full((1,), 64, device=dev, dtype=torch.int32)
+        with torch.cuda.device(other):
+            out = _decode(cache, q, blocks, req, lens, signs, fmt, True)
+            assert torch.cuda.current_device() == other
+        ref = sq.reference_attention(q.float(), cache, blocks, req, lens, fmt, 1 / 16)
+        assert _rel(out, ref) < 2e-2
+
+        q = torch.zeros(4, 2, HEAD, device=dev, dtype=torch.float16)
+        k = torch.zeros(4, 1, HEAD, device=dev, dtype=torch.float16)
+        v = torch.ones_like(k)
+        qsl = torch.tensor([0, 4], device=dev, dtype=torch.int32)
+        lens = torch.full((1,), 4, device=dev, dtype=torch.int32)
+        with torch.cuda.device(other):
+            out = _prefill(cache, q, k, v, blocks, qsl, lens, signs, fmt)
+            assert torch.cuda.current_device() == other
+        torch.testing.assert_close(out, torch.ones_like(out), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize(
     "layout", RocmOctaveAttentionBackend.supported_kv_cache_layouts()
 )

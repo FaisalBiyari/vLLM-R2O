@@ -4,14 +4,13 @@
 """Compile-guard tests for the ROCm RDNA3 W4A16 kernels (dense + MoE).
 
 Verifies that the gfx1100 compilation and dispatch guards are hermetic:
-  - On gfx1100: all ops exist, dispatch selects RDNA3 kernels.
-  - On CDNA (gfx942/gfx950) or other non-gfx1100: ops must NOT exist,
-    dispatch must fall through to Triton/Marlin, and no RDNA3 code
-    path is reachable.
+  - A build containing gfx1100 registers the ops, including in fat binaries.
+  - Dense and MoE W4A16 native calls reject tensors on every other architecture.
+  - Python dispatch rejects unsupported devices before selecting RDNA3 kernels.
 
 The negative (non-gfx1100) tests verify at three layers:
-  1. Compile-level: on non-gfx1100 hardware, the RDNA3 ops are absent
-     from the compiled _rocm_C extension — real binary verification.
+  1. Native boundary: an absent op or an explicit architecture rejection keeps
+     unsupported devices from launching the fat binary's empty device stubs.
   2. Static source analysis: parses CMakeLists.txt and torch_bindings.cpp
      to verify that all RDNA3 .cu files and op registrations are inside
      gfx1100-only guards.
@@ -50,7 +49,7 @@ gfx1100_only = pytest.mark.skipif(
 
 not_gfx1100 = pytest.mark.skipif(
     on_gfx1100(),
-    reason="This test verifies non-gfx1100 builds — skip on gfx1100",
+    reason="This test verifies non-gfx1100 devices — skip on gfx1100",
 )
 
 RDNA3_OPS = [
@@ -159,25 +158,68 @@ def test_all_ops_present_or_all_absent():
 
 
 # ============================================================================
-# Part B: NEGATIVE — compile-level verification on non-gfx1100
+# Part B: Native architecture isolation, including fat binaries
 # ============================================================================
 
 
 @not_gfx1100
-@pytest.mark.parametrize("op_name", RDNA3_OPS)
-def test_op_absent_on_non_gfx1100(op_name):
-    """On non-gfx1100 (CDNA), RDNA3 ops must NOT exist in _rocm_C.
-
-    This is the real compile-level check: the binary was built without
-    gfx1100 support, so the ops should not have been compiled or registered.
-    """
-    if not hasattr(torch.ops, "_rocm_C"):
+@pytest.mark.parametrize("op_name", RDNA3_OPS[:3])
+def test_native_w4a16_rejects_non_gfx1100(op_name):
+    """A fat build may register the op, but unsupported tensors cannot launch it."""
+    if not hasattr(torch.ops._rocm_C, op_name):
         return
-    assert not hasattr(torch.ops._rocm_C, op_name), (
-        f"_rocm_C.{op_name} is registered on non-gfx1100 hardware — "
-        "compile guard is broken: check CMakeLists.txt "
-        "VLLM_ROCM_HAS_GFX1100 and torch_bindings.cpp #ifdef"
-    )
+    a, q, z, s = _native_w4a16_inputs(torch.cuda.current_device())
+    op = getattr(torch.ops._rocm_C, op_name)
+    with pytest.raises(RuntimeError, match="requires gfx1100"):
+        if op_name == "moe_gptq_gemm_rdna3":
+            op(
+                a,
+                torch.empty_like(a),
+                q[None],
+                s[None],
+                z[None],
+                torch.ones(16, device=a.device),
+                torch.arange(16, device=a.device, dtype=torch.int32),
+                torch.zeros(16, device=a.device, dtype=torch.int32),
+                torch.tensor([16], device=a.device, dtype=torch.int32),
+                1,
+                1,
+                False,
+                1,
+            )
+        else:
+            op(a, q, z, s, False)
+
+
+def _native_w4a16_inputs(device):
+    kwargs = {"device": f"cuda:{device}"}
+    a = torch.ones((16, 256), dtype=torch.float16, **kwargs)
+    q = torch.full((32, 256), 0x33333333, dtype=torch.int32, **kwargs)
+    z = torch.full((2, 32), 0x11111111, dtype=torch.int32, **kwargs)
+    s = torch.ones((2, 256), dtype=torch.float16, **kwargs)
+    return a, q, z, s
+
+
+@pytest.mark.parametrize("op_name", RDNA3_OPS[:2])
+def test_native_w4a16_guard_follows_tensor_device(op_name):
+    """Current-device state cannot authorize a different tensor's architecture."""
+    arches = [
+        torch.cuda.get_device_properties(i).gcnArchName.split(":")[0]
+        for i in range(torch.cuda.device_count())
+    ]
+    supported = next((i for i, arch in enumerate(arches) if arch == "gfx1100"), None)
+    other = next((i for i, arch in enumerate(arches) if arch != "gfx1100"), None)
+    if supported is None or other is None:
+        pytest.skip("requires visible gfx1100 and non-gfx1100 GPUs")
+    op = getattr(torch.ops._rocm_C, op_name)
+    with torch.cuda.device(other):
+        out = op(*_native_w4a16_inputs(supported), False)
+        torch.testing.assert_close(out, torch.full_like(out, 256), rtol=0, atol=0)
+        assert torch.cuda.current_device() == other
+    with torch.cuda.device(supported):
+        with pytest.raises(RuntimeError, match="requires gfx1100"):
+            op(*_native_w4a16_inputs(other), False)
+        assert torch.cuda.current_device() == supported
 
 
 @not_gfx1100
@@ -459,10 +501,7 @@ class TestDenseKernelSelectionMocked:
         ok, _ = RDNA3W4A16LinearKernel.can_implement(config)
         assert ok is True
 
-        with (
-            patch("vllm.platforms.rocm.on_gfx1100", return_value=False),
-            patch("vllm.platforms.rocm._ON_GFX1100", False),
-        ):
+        with patch("vllm.platforms.rocm.on_gfx1100", return_value=False):
             ok, reason = RDNA3W4A16LinearKernel.can_implement(config)
             assert ok is False, f"RDNA3 kernel accepted on simulated CDNA: {reason}"
 
@@ -485,10 +524,7 @@ class TestDenseKernelSelectionMocked:
             group_size=128,
             zero_points=False,
         )
-        with (
-            patch("vllm.platforms.rocm.on_gfx1100", return_value=False),
-            patch("vllm.platforms.rocm._ON_GFX1100", False),
-        ):
+        with patch("vllm.platforms.rocm.on_gfx1100", return_value=False):
             chosen = choose_mp_linear_kernel(config)
             assert chosen.__name__ != "RDNA3W4A16LinearKernel", (
                 "RDNA3 kernel was selected on simulated CDNA — "

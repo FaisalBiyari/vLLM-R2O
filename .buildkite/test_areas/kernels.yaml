@@ -420,6 +420,8 @@ steps:
       source_file_dependencies:
       - csrc/attention/
       - csrc/core/vec_dtypes/
+      - csrc/rocm/arch_utils.h
+      - csrc/rocm/attention_dispatch.cu
       - csrc/fused_minimax_m3_qknorm_rope_kv_insert_kernel.cu
       - vllm/v1/attention
       - vllm/model_executor/layers/attention
@@ -430,6 +432,7 @@ steps:
       - vllm/_aiter_ops.py
       - vllm/envs.py
       - vllm/platforms/rocm.py
+      - vllm/platforms/rocm_arch.py
       commands:
       - >-
         pytest -v -s

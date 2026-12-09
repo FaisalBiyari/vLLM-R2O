@@ -379,6 +379,50 @@ def test_rocm_wvsplitk_kernel(
     torch.testing.assert_close(out, ref_out, atol=atol, rtol=1e-2)
 
 
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="only test for rocm")
+def test_rocm_wvsplitk_dispatch_follows_tensor_device():
+    """Switching between CDNA and RDNA must not reuse the first device's ISA."""
+    arches = [
+        torch.cuda.get_device_properties(i).gcnArchName.split(":")[0]
+        for i in range(torch.cuda.device_count())
+    ]
+    cdna = next(
+        (i for i, arch in enumerate(arches) if arch in {"gfx90a", "gfx942", "gfx950"}),
+        None,
+    )
+    rdna = next(
+        (
+            i
+            for i, arch in enumerate(arches)
+            if arch
+            in {
+                "gfx1100",
+                "gfx1101",
+                "gfx1102",
+                "gfx1103",
+                "gfx1150",
+                "gfx1151",
+                "gfx1152",
+                "gfx1153",
+                "gfx1200",
+                "gfx1201",
+            }
+        ),
+        None,
+    )
+    if cdna is None or rdna is None:
+        pytest.skip("requires visible CDNA and RDNA GPUs in the same process")
+
+    for device, other in ((cdna, rdna), (rdna, cdna), (cdna, rdna)):
+        weights = torch.ones((64, 128), device=f"cuda:{device}", dtype=torch.float16)
+        x = torch.ones((1, 128), device=f"cuda:{device}", dtype=torch.float16)
+        cu_count = torch.cuda.get_device_properties(device).multi_processor_count
+        with torch.cuda.device(other):
+            out = ops.wvSplitK(weights, x, cu_count, None)
+            assert torch.cuda.current_device() == other
+        torch.testing.assert_close(out, torch.full_like(out, 128), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("n,k,m", NKM_FACTORS_WVSPLITK_FP8)
 @pytest.mark.parametrize(
     "dtype,padded_a,padded_b,biased,xnorm",

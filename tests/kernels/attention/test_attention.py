@@ -332,6 +332,162 @@ def test_paged_attention(
     torch.testing.assert_close(output, ref_output, atol=atol, rtol=rtol)
 
 
+def _small_rocm_paged_attention(device):
+    """One cached token has an exact all-ones attention result on either ISA."""
+    kwargs = {"device": f"cuda:{device}", "dtype": torch.float16}
+    query = torch.zeros((1, 4, 128), **kwargs)
+    output = torch.empty_like(query)
+    key_cache = torch.zeros((1, 1, 16, 16, 8), **kwargs)
+    value_cache = torch.ones((1, 1, 128, 16), **kwargs)
+    exp_sums = torch.empty((1, 4, 1), device=query.device, dtype=torch.float32)
+    block_tables = torch.zeros((1, 1), device=query.device, dtype=torch.int32)
+    seq_lens = torch.ones(1, device=query.device, dtype=torch.int32)
+    scale = torch.ones((), device=query.device, dtype=torch.float32)
+    ops.paged_attention_rocm(
+        output,
+        exp_sums,
+        torch.empty_like(exp_sums),
+        torch.empty((1, 4, 1, 128), **kwargs),
+        query,
+        key_cache,
+        value_cache,
+        1,
+        128**-0.5,
+        block_tables,
+        seq_lens,
+        None,
+        16,
+        1,
+        None,
+        "auto",
+        scale,
+        scale,
+        mfma_type="f16",
+    )
+    return output
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="requires ROCm")
+def test_paged_attention_dispatch_follows_tensor_device():
+    """A mixed-architecture process must select the owning query's kernel ISA."""
+    arches = [
+        torch.cuda.get_device_properties(i).gcnArchName.split(":")[0]
+        for i in range(torch.cuda.device_count())
+    ]
+    cdna = next(
+        (i for i, arch in enumerate(arches) if arch in {"gfx90a", "gfx942", "gfx950"}),
+        None,
+    )
+    rdna = next(
+        (
+            i
+            for i, arch in enumerate(arches)
+            if arch.startswith(("gfx11", "gfx12")) and arch != "gfx1250"
+        ),
+        None,
+    )
+    if cdna is None or rdna is None:
+        pytest.skip("requires visible CDNA and RDNA GPUs in the same process")
+    for device, other in ((cdna, rdna), (rdna, cdna), (cdna, rdna)):
+        with torch.cuda.device(other):
+            out = _small_rocm_paged_attention(device)
+            assert torch.cuda.current_device() == other
+        torch.testing.assert_close(out, torch.ones_like(out), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="requires ROCm")
+def test_paged_attention_rejects_gfx1250_before_launch():
+    for device in range(torch.cuda.device_count()):
+        if (
+            torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
+            == "gfx1250"
+        ):
+            with pytest.raises(RuntimeError, match="gfx1250 is not supported"):
+                _small_rocm_paged_attention(device)
+            return
+    pytest.skip("requires gfx1250 to verify the unsupported device stub is unreachable")
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="requires ROCm")
+@pytest.mark.parametrize("query_len", [1, 2], ids=["decode", "prefix"])
+@pytest.mark.parametrize("fp8_output", [False, True], ids=["fp16-out", "fp8-out"])
+def test_chunked_attention_fp8_follows_tensor_device(query_len, fp8_output):
+    """Cache encoding and output saturation belong to the tensor's architecture."""
+    from vllm.platforms.rocm import use_rocm_custom_paged_attention
+
+    arches = [
+        torch.cuda.get_device_properties(i).gcnArchName.split(":")[0]
+        for i in range(torch.cuda.device_count())
+    ]
+    fnuz = next((i for i, arch in enumerate(arches) if arch.startswith("gfx94")), None)
+    fn = next(
+        (i for i, arch in enumerate(arches) if not arch.startswith("gfx94")), None
+    )
+    if fnuz is None or fn is None:
+        pytest.skip("requires visible GPUs with both FN and FNUZ FP8 formats")
+
+    for device, other in ((fnuz, fn), (fn, fnuz)):
+        with torch.cuda.device(other):
+            from vllm.v1.attention.ops.chunked_prefill_paged_decode import (
+                chunked_prefill_paged_decode,
+            )
+
+            selected = torch.device("cuda", device)
+            fp8_dtype = torch.float8_e4m3fnuz if device == fnuz else torch.float8_e4m3fn
+            seq_len = 1 if query_len == 1 else query_len + 1
+            assert not use_rocm_custom_paged_attention(
+                torch.float16, 256, 16, 1, seq_len, 0, "fp8", device=selected
+            )
+            query = torch.zeros(
+                (query_len, 1, 256), device=selected, dtype=torch.float16
+            )
+            output = torch.empty_like(
+                query, dtype=fp8_dtype if fp8_output else torch.float16
+            )
+            encoded_one = (
+                torch.tensor(1.0, device="cpu").to(fp8_dtype).view(torch.uint8).item()
+            )
+            key_cache = torch.zeros(
+                (1, 1, 16, 16, 16), device=selected, dtype=torch.uint8
+            )
+            value_cache = torch.full(
+                (1, 1, 256, 16), encoded_one, device=selected, dtype=torch.uint8
+            )
+            scale = torch.ones((), device=selected, dtype=torch.float32)
+            output_scale = (
+                torch.full((), 1 / 512, device=selected, dtype=torch.float32)
+                if fp8_output
+                else None
+            )
+            chunked_prefill_paged_decode(
+                query=query,
+                key=torch.zeros_like(query),
+                value=torch.ones_like(query),
+                output=output,
+                kv_cache_dtype="fp8",
+                key_cache=key_cache,
+                value_cache=value_cache,
+                block_table=torch.zeros((1, 1), device=selected, dtype=torch.int32),
+                query_start_loc=torch.tensor(
+                    [0, query_len], device=selected, dtype=torch.int32
+                ),
+                seq_lens=torch.tensor([seq_len], device=selected, dtype=torch.int32),
+                max_seq_len=seq_len,
+                max_query_len=query_len,
+                k_scale=scale,
+                v_scale=scale,
+                output_scale=output_scale,
+            )
+            assert torch.cuda.current_device() == other
+            torch.cuda.synchronize(device)
+            torch.cuda.synchronize(other)
+            observed = output.cpu().float()
+        expected_value = torch.finfo(fp8_dtype).max if fp8_output else 1.0
+        torch.testing.assert_close(
+            observed, torch.full_like(observed, expected_value), rtol=0, atol=0
+        )
+
+
 @pytest.mark.parametrize("attention_cls", [Attention, MMEncoderAttention])
 def test_num_heads_not_divisible_by_num_kv_heads(attention_cls: type) -> None:
     head_size = 64
