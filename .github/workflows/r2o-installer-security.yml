@@ -1,0 +1,33 @@
+name: R2O installer security
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - install-r2o.sh
+      - verify-r2o.sh
+      - tools/r2o_install_lock.py
+      - tools/r2o_check_environment.py
+      - requirements/rocm.txt
+      - requirements/common.txt
+      - requirements/r2o-install-lock.json
+      - docker-r2o/**
+      - tests/standalone_tests/test_r2o_install_security.py
+      - .github/workflows/r2o-installer-security.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline-policy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Offline installer contract (synthetic wheel files only)
+        run: |
+          /usr/bin/python3 -c 'import sys, packaging; assert sys.version_info[:2] == (3, 12)'
+          /usr/bin/python3 -I tests/standalone_tests/test_r2o_install_security.py -v
