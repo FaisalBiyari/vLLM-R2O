@@ -1,0 +1,225 @@
+# Correction 13 — maintainer public-release audit and evidence handoff
+
+This is a mandatory release gate, not a statement that the repository has
+passed a full history scan or a binary distribution audit. Run on an
+authorized isolated Linux host as an unprivileged operator, with trusted
+GitHub access, sufficient disk, and independently approved versions/digests
+of the scanning tools. No production services, GPUs or root access are
+needed for the source/history audit. Keep the working directory and all
+raw output private. Do not post findings to GitHub issues, CI artifacts or
+public reports. Never install scanners from an unreviewed curl-to-shell
+command, push changes, rewrite history, move tags or publish releases
+without explicit owner authorization.
+
+## 1. Pin the candidate and inventory all accessible refs
+
+Obtain the reviewed source commit/tree from the maintainer, independently
+of the clone. Scan a fresh authenticated full mirror of the private
+repository (not a shallow/partial/shared checkout). Use the existing
+authorized CLI login without printing its token.
+
+```bash
+set -euo pipefail
+umask 077
+: "${REVIEWED_R2O_COMMIT:?Set the reviewed full source commit}"
+: "${REVIEWED_R2O_TREE:?Set the reviewed full source tree}"
+AUDIT=$(mktemp -d /tmp/r2o-release-audit.XXXXXXXX)
+REPO=FaisalBiyari/vLLM-R2O
+gh repo clone "$REPO" "$AUDIT/repository.git" -- --mirror
+MIRROR="$AUDIT/repository.git"
+test "$(git -C "$MIRROR" rev-parse --is-shallow-repository)" = false
+test ! -e "$MIRROR/objects/info/alternates"
+if git -C "$MIRROR" config --get-regexp '^(extensions\.partialclone|remote\..*\.promisor)$'; then
+    echo 'Partial/promisor clone is not acceptable' >&2
+    exit 1
+fi
+git -C "$MIRROR" fsck --full --no-reflogs >"$AUDIT/fsck.txt" 2>&1
+test "$(git -C "$MIRROR" rev-parse "$REVIEWED_R2O_COMMIT^{commit}")" = "$REVIEWED_R2O_COMMIT"
+test "$(git -C "$MIRROR" rev-parse "$REVIEWED_R2O_COMMIT^{tree}")" = "$REVIEWED_R2O_TREE"
+git -C "$MIRROR" for-each-ref --format='%(refname) %(objectname) %(*objectname)' >"$AUDIT/refs.txt"
+git -C "$MIRROR" rev-list --objects --all >"$AUDIT/reachable-objects.txt"
+git -C "$MIRROR" rev-list --count --all >"$AUDIT/commit-count.txt"
+git -C "$MIRROR" worktree add --detach "$AUDIT/source" "$REVIEWED_R2O_COMMIT"
+```
+
+Confirm the mirror covers every advertised branch and tag, including
+annotated tag targets and stale automation branches. Review accessible PR
+refs and GitHub-side records separately. A local mirror does not prove that
+all server-side unreachable objects, deleted refs, forks, cached views,
+attachments or retained workflow logs have been erased. Where an actual
+credential is found, rotate/revoke it first and assess exposure before
+coordinating any history remediation and GitHub support requirements.
+Never force-push or delete a ref solely to obtain a passing scan.
+
+## 2. Full-history secret and tracked-tree privacy scans
+
+Use a reviewed, independently obtained Gitleaks binary and trusted ruleset.
+Record the binary digest, version, configuration digest and invocation.
+Review scanner help for the approved version; use the equivalent of the
+following modern CLI. Do not use repository-controlled exclusions or
+baselines that can hide findings. Keep the private reports and logs outside
+the checkout; run from the private audit directory with explicit trusted
+config and an empty independently controlled ignore file.
+
+```bash
+: "${TRUSTED_GITLEAKS_CONFIG:?Set a reviewed scanner configuration}"
+cd "$AUDIT"
+gitleaks version >"$AUDIT/gitleaks-version.txt"
+gitleaks git --help >"$AUDIT/gitleaks-git-help.txt"
+sha256sum "$TRUSTED_GITLEAKS_CONFIG" >"$AUDIT/gitleaks-config.sha256"
+: >"$AUDIT/empty.ignore"
+set +e
+gitleaks git "$MIRROR" --log-opts='--all --full-history -m' \
+  --config "$TRUSTED_GITLEAKS_CONFIG" --gitleaks-ignore-path "$AUDIT/empty.ignore" \
+  --redact=100 --exit-code=10 --report-format=json \
+  --report-path "$AUDIT/history-secrets.json" >"$AUDIT/history-scan.log" 2>&1
+HISTORY_RC=$?
+gitleaks dir "$AUDIT/source" \
+  --config "$TRUSTED_GITLEAKS_CONFIG" --gitleaks-ignore-path "$AUDIT/empty.ignore" \
+  --redact=100 --exit-code=10 --report-format=json \
+  --report-path "$AUDIT/tree-secrets.json" >"$AUDIT/tree-scan.log" 2>&1
+TREE_RC=$?
+set -e
+printf 'history=%s\ntracked_tree=%s\n' "$HISTORY_RC" "$TREE_RC" >"$AUDIT/scan-exits.txt"
+```
+
+Exit 0 means no findings under that invocation, 10 means findings, other
+nonzero values mean a tool/error condition; verify this against the approved
+tool version. Missing reports, unscanned refs, scanner errors and findings
+without documented human disposition are NOT PASS. Do not suppress
+nonzero exits or treat a regex check as proof of no secrets. Triage every
+finding privately, including test placeholders, entropy false positives,
+merge changes, former credentials and real keys. Include commit/path and
+rule identifiers in the private evidence only; do not include secret values.
+
+Separately inspect source and history for infrastructure/privacy details
+that generic secret scanners miss: non-public IPs and URLs, actual host
+names, users and personal paths, private model IDs, mounted storage
+locations, prompts, tokens in URLs, SSH configs, certificates/key material,
+logs, benchmark inputs, private deployment settings, screenshots and
+metadata. Add lab-specific terms using a private pattern file (not committed
+or shared publicly). Examples of supplemental current-tree triage:
+
+```bash
+set +e
+git -C "$MIRROR" grep -I -n -E \
+  -e '(^|[^0-9.])(10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|192\.168\.[0-9]{1,3}\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3})([^0-9.]|$)' \
+  -e '/(home|Users)/[^/[:space:]]+' -e 'BEGIN ([A-Z ]+ )?PRIVATE KEY' \
+  "$REVIEWED_R2O_COMMIT" -- >"$AUDIT/privacy-triage.txt"
+PRIVACY_RC=$?
+set -e
+test "$PRIVACY_RC" -le 1
+```
+
+The grep output contains raw lines; never paste it into a report or chat.
+The regex intentionally matches fixtures and examples; assess each hit.
+Extend the review to every reachable history revision (including archived
+patches and all other refs) with approved history-aware privacy tooling and
+private patterns. Inspect file names and binary contents/metadata separately.
+Ignore rules only reduce accidental staging; they do not erase tracked data
+or prevent forced staging. Remove verified sensitive current-tree content,
+but understand that a new commit does not remove the old history.
+
+## 3. Source licenses and exact dependency/binary SBOMs
+
+Use the provenance table in [R2O_THIRD_PARTY.md](R2O_THIRD_PARTY.md).
+For every added/modified source path, including historical patch files,
+review origin, exact original revision or artifact hash, license expression,
+copyright, modified-file notices and distribution requirements. Compare
+against the pinned upstream tree and original external sources; trace the
+RDNA GPTQ/ExLlamaV2/GPTQ-for-LLaMa and QuickReduce lineage where the precise
+import origin remains unconfirmed. Review inherited third-party code,
+model/example data, documentation, fonts/images and build inputs too.
+Identify missing or incompatible notices and resolve them before publishing.
+
+Produce separate machine-readable SBOMs for the reviewed source checkout,
+the approved complete dependency wheelhouse, the exact built vLLM wheel,
+the separate ALU wheel, the optional QuickReduce native module and any
+actually distributed native dependencies. Generate an installed-runtime
+SBOM from the isolated verified environment after Correction 14; include
+build and runtime dependency lists with exact versions, package URLs (purls)
+where supported, hashes, license expressions and dependency relationships.
+Use reviewed Syft (CycloneDX JSON or SPDX JSON), a source license scanner
+(e.g. ScanCode), package metadata/lock reconciliation and manual review.
+Example (confirm CLI options against approved versions):
+
+```bash
+syft version >"$AUDIT/syft-version.txt"
+syft scan "dir:$AUDIT/source" -o "cyclonedx-json=$AUDIT/source.cdx.json"
+# Later, after approved lock and exact fresh build:
+# syft scan "dir:$APPROVED_WHEELHOUSE" -o "cyclonedx-json=$AUDIT/wheelhouse.cdx.json"
+# syft scan "dir:$QUALIFIED_VENV" -o "cyclonedx-json=$AUDIT/runtime.cdx.json"
+```
+
+A directory or wheel catalog alone is not a complete dependency graph.
+Audit each wheel/sdist archive in an isolated directory without executing
+it; reject unsafe archive paths or members. Reconcile every distribution
+and digest with the approved dependency lock, METADATA/RECORD, build logs,
+native binaries, and declared build/runtime inputs. Inspect ELF headers,
+dynamic NEEDED entries, RPATH/RUNPATH and debug strings using trusted
+read-only tools such as readelf; do not execute untrusted binaries or use
+ldd on untrusted objects. Account for static libraries and generated code
+from the actual linker/build manifests; identify license/redistribution
+conditions and necessary license text/source offers. Verify notices inside
+the actual wheel and sdist (or explicitly do not distribute an sdist).
+Do not include private filesystem paths or repository URLs containing
+credentials in a public SBOM. Review and hash the sanitized final SBOMs.
+
+The approved dependency lock and fresh binary artifacts do not yet exist
+at the source-level review. Mark their SBOM and redistribution checks
+NOT RUN until Correction 14 supplies the exact artifacts. Do not invent
+dependency versions, hashes, package licenses or a complete SBOM.
+
+## 4. Historical releases, refs and hosted content
+
+Review all release notes, attached assets, source archives, tags and
+associated commits, not only main. At the source-level review, v0.12.0
+is an unpublished draft with a historical ALU wheel, vLLM wheel and
+SHA256SUMS.txt; v0.6.3 is a published release within the private repository
+without attached assets. Neither qualifies the corrected candidate.
+
+The historical draft describes obsolete default optimization and install
+behavior. Keep it unpublished and unchanged; do not advertise its wheels.
+Before changing repository visibility, obtain owner disposition for every
+historical release and ref (retain only with verified safe contents and
+clear historical status; otherwise archive privately/remediate with explicit
+approval). A draft is not proof of safe bytes, and an older published
+release may become publicly visible when repository visibility changes.
+
+Download exact historical assets on the authorized host into the private
+audit directory (e.g. gh release download with the exact tag). Verify
+GitHub's reported SHA-256 and the independently reviewed historical
+manifest against downloaded bytes. Inspect archive names, notices,
+METADATA/RECORD, binary debug strings and embedded data without installing
+or executing historical packages. Record verified digest, source tag,
+asset ID and disposition. Inspect all historical refs, issue/PR text and
+attachments, Actions logs/artifacts, wiki, pages, releases, deployment
+metadata and external integrations that could become public. Delete or
+remediate nothing without the owner's informed approval.
+
+## 5. Administrative gates
+
+Follow [R2O_REPOSITORY_GOVERNANCE.md](R2O_REPOSITORY_GOVERNANCE.md).
+Record actual settings from the owner's authenticated session; do not
+assume that CODEOWNERS, read-only workflow tokens or a disabled source
+configuration enforce access control. Retain owner direct commits as
+authorized while preventing unauthorized modification. Verify permissions,
+apps, runners, secret policies, fork approvals, protected refs, private
+vulnerability reporting, and the status of old automation branches.
+Do not include credential values, key bodies or raw API responses in the
+return report. Do not enable public access to test rulesets.
+
+## 6. Return a private evidence report
+
+Provide a sanitized Markdown report named
+R2O_Correction_13_Public_Release_Audit.md with exact reviewed commit/tree,
+base commit, ref/commit counts, scan tool versions/digests/configuration
+and coverage, finding counts by category and reviewed dispositions,
+source provenance/license inventory, SBOM and artifact SHA-256 inventory,
+historical refs/releases disposition, administrative settings verdict,
+remaining blockers, and PASS/FAIL/NOT RUN per gate. Keep underlying reports,
+private pattern file, old asset copies and raw evidence securely offline.
+Review again after every source/ref/asset change and run on the final
+immutable candidate; passing a previous commit is not publication approval.
+Do not make the repository public or release anything until the owner has
+accepted all Correction 12–15 gates.
