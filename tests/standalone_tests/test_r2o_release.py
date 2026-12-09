@@ -7,6 +7,7 @@ import csv
 import hashlib
 import importlib.util
 import io
+import json
 import struct
 import subprocess
 import zipfile
@@ -200,3 +201,63 @@ def test_native_contract_does_not_call_compute_operators():
     operators.wvSplitK = None
     with pytest.raises(ValueError, match="missing operator"):
         release.native_contract(operators)
+
+
+def bundle_fixture(tmp_path):
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    lock = assets / "r2o-install-lock.json"
+    lock.write_text('{"wheels":[]}\n')
+    digest = hashlib.sha256(lock.read_bytes()).hexdigest()
+    wheel = make_wheel(assets)
+    audit_info = release.audit(wheel, ROOT, REV, TREE, digest)
+    (assets / "wheel-audit.json").write_text(json.dumps(audit_info))
+    abi_info = {"schema": 1, "status": "NATIVE_ABI_PASS", "revision": REV,
+                "tree": TREE, "lock_sha256": digest, "version": audit_info["version"],
+                "wheel_sha256": audit_info["wheel_sha256"],
+                "scope": "import_and_interface_only",
+                "abi": {"graph_output_abi": 2}, "companion": None}
+    (assets / "native-abi.json").write_text(json.dumps(abi_info))
+    return assets, digest, wheel
+
+
+def test_manifest_exact_inventory_and_independent_digest(tmp_path):
+    assets, digest, wheel = bundle_fixture(tmp_path)
+    names = [p.name for p in assets.iterdir()]
+    data = release.bundle_manifest(assets, REV, TREE, digest, names)
+    assert data["assets"] == sorted(data["assets"], key=lambda row: row["name"])
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps(data, sort_keys=True))
+    manifest_sha = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    assert release.verify_bundle(assets, manifest, manifest_sha, REV, TREE, digest) == data
+    with pytest.raises(ValueError, match="manifest digest"):
+        release.verify_bundle(assets, manifest, LOCK, REV, TREE, digest)
+    (assets / "unexpected.txt").write_text("not approved")
+    with pytest.raises(ValueError, match="approved inventory"):
+        release.verify_bundle(assets, manifest, manifest_sha, REV, TREE, digest)
+    (assets / "unexpected.txt").unlink()
+    with wheel.open("ab") as stream:
+        stream.write(b"tampered")
+    with pytest.raises(ValueError, match="wheel digest"):
+        release.verify_bundle(assets, manifest, manifest_sha, REV, TREE, digest)
+
+
+def test_manifest_rejects_wrong_revision_evidence_and_symlinks(tmp_path):
+    assets, digest, _ = bundle_fixture(tmp_path)
+    names = [p.name for p in assets.iterdir()]
+    with pytest.raises(ValueError, match="evidence identity"):
+        release.bundle_manifest(assets, "f" * 40, TREE, digest, names)
+    target = tmp_path / "external"
+    target.write_text("not a regular release file")
+    (assets / "extra.txt").symlink_to(target)
+    with pytest.raises(ValueError, match="regular artifact"):
+        release.bundle_manifest(assets, REV, TREE, digest, [*names, "extra.txt"])
+
+
+def test_manifest_rejects_unqualified_companion_wheel(tmp_path):
+    assets, digest, _ = bundle_fixture(tmp_path)
+    companion = assets / "alu_attn-0.13.1-cp312-cp312-linux_x86_64.whl"
+    companion.write_bytes(b"historical unqualified companion")
+    with pytest.raises(ValueError, match="unqualified companion"):
+        release.bundle_manifest(assets, REV, TREE, digest,
+                                [p.name for p in assets.iterdir()])

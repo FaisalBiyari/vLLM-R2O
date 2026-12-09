@@ -286,6 +286,98 @@ def runtime_audit(wheel, audit_file, lock_file, alu_wheel=None, alu_sha=None):
             "status": "NATIVE_ABI_PASS"}
 
 
+def unique_json(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, "duplicate JSON field: " + key)
+        result[key] = value
+    return result
+
+
+def read_json(path):
+    require(path.is_file() and not path.is_symlink()
+            and path.stat().st_size <= 16 * 1024 * 1024, "invalid JSON evidence file")
+    return json.loads(path.read_text(), object_pairs_hook=unique_json)
+
+
+def asset_name(value):
+    require(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+!-]{0,254}", value),
+            "invalid release asset basename")
+    return value
+
+
+def bundle_manifest(directory, revision, tree, lock, approved_names):
+    """Build a deterministic inventory of explicitly reviewed release assets.
+
+    This checks identity and byte consistency, not authorization, signatures,
+    performance, source licenses or the truth of the qualification reports.
+    """
+    revision, tree, lock = sha(revision, 40), sha(tree, 40), sha(lock, 64)
+    expected = wheel_version(revision)
+    require(directory.is_dir() and not directory.is_symlink(), "expected regular asset directory")
+    names = [asset_name(name) for name in approved_names]
+    require(len(names) == len(set(names)) and bool(names), "duplicate or empty approved asset list")
+    require(set(names) == {p.name for p in directory.iterdir()},
+            "asset directory differs from approved inventory")
+    files = {}
+    for name in sorted(names):
+        path = directory / name
+        files[name] = {"name": name, "sha256": file_sha(path), "size": path.stat().st_size}
+    required = {"r2o-install-lock.json", "wheel-audit.json", "native-abi.json"}
+    require(required <= set(files), "missing required release evidence")
+    require(files["r2o-install-lock.json"]["sha256"] == lock, "bundle lock digest mismatch")
+    audit_info = read_json(directory / "wheel-audit.json")
+    abi_info = read_json(directory / "native-abi.json")
+    for info, status in ((audit_info, "WHEEL_AUDIT_PASS"), (abi_info, "NATIVE_ABI_PASS")):
+        require(info["schema"] == 1 and info["status"] == status
+                and info["revision"] == revision and info["tree"] == tree
+                and info["lock_sha256"] == lock and info["version"] == expected,
+                "bundle evidence identity mismatch")
+    require(abi_info["scope"] == "import_and_interface_only"
+            and type(abi_info["abi"]["graph_output_abi"]) is int
+            and abi_info["abi"]["graph_output_abi"] == 2, "bundle native ABI evidence mismatch")
+    wheel = asset_name(audit_info["wheel"])
+    require(wheel in files and files[wheel]["sha256"] == audit_info["wheel_sha256"]
+            == abi_info["wheel_sha256"], "bundle wheel digest mismatch")
+    name, version, build, _ = parse_wheel_filename(wheel)
+    require(name == "vllm" and version == Version(expected) and not build,
+            "bundle candidate wheel identity mismatch")
+    # If other wheels are distributed, their bytes must be in the approved
+    # dependency lock or the separately qualified companion record.
+    lock_info = read_json(directory / "r2o-install-lock.json")
+    dependencies = {row["file"]: row["sha256"] for row in lock_info["wheels"]}
+    require(len(dependencies) == len(lock_info["wheels"]), "duplicate lock wheel filename")
+    companion = abi_info.get("companion")
+    for filename in files:
+        if not filename.endswith(".whl") or filename == wheel:
+            continue
+        package, version, _, _ = parse_wheel_filename(filename)
+        require(package != "vllm", "additional vLLM wheel is not the reviewed candidate")
+        if package == "alu-attn":
+            require(isinstance(companion, dict)
+                    and companion["wheel"] == filename
+                    and companion["sha256"] == files[filename]["sha256"]
+                    and Version(companion["version"]) == version
+                    and abi_info["abi"].get("alu") == {
+                        "decode_abi": 3, "attention_integration_abi": 1},
+                    "unqualified companion wheel in release assets")
+        else:
+            require(dependencies.get(filename) == files[filename]["sha256"],
+                    "additional wheel absent from approved dependency lock")
+    return {"schema": 1, "revision": revision, "tree": tree,
+            "lock_sha256": lock, "version": expected, "r2o_candidate": R2O_CANDIDATE,
+            "profile": PROFILE, "assets": list(files.values())}
+
+
+def verify_bundle(directory, manifest, manifest_sha, revision, tree, lock):
+    require(file_sha(manifest) == sha(manifest_sha, 64), "release manifest digest mismatch")
+    data = read_json(manifest)
+    actual = bundle_manifest(directory, revision, tree, lock,
+                             [row["name"] for row in data["assets"]])
+    require(data == actual, "release asset manifest mismatch")
+    return actual
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -306,10 +398,34 @@ def main():
     runtime.add_argument("--alu-wheel", type=Path)
     runtime.add_argument("--alu-sha256")
     runtime.add_argument("--output", type=Path, required=True)
+    create = sub.add_parser("manifest-create")
+    verify = sub.add_parser("manifest-verify")
+    for command in (create, verify):
+        command.add_argument("--assets", type=Path, required=True)
+        command.add_argument("--revision", required=True)
+        command.add_argument("--tree", required=True)
+        command.add_argument("--lock-sha256", required=True)
+    create.add_argument("--asset", action="append", required=True)
+    create.add_argument("--output", type=Path, required=True)
+    verify.add_argument("--manifest", type=Path, required=True)
+    verify.add_argument("--manifest-sha256", required=True)
     args = parser.parse_args()
     try:
         if args.command == "version":
             print(wheel_version(args.revision))
+        elif args.command == "manifest-verify":
+            verify_bundle(args.assets, args.manifest, args.manifest_sha256,
+                          args.revision, args.tree, args.lock_sha256)
+            print("RELEASE_MANIFEST_PASS (identity and bytes only)")
+        elif args.command == "manifest-create":
+            require(not args.output.resolve().is_relative_to(args.assets.resolve()),
+                    "manifest must be outside the asset directory")
+            result = bundle_manifest(args.assets, args.revision, args.tree,
+                                     args.lock_sha256, args.asset)
+            with args.output.open("x", encoding="utf-8") as stream:
+                json.dump(result, stream, indent=2, sort_keys=True)
+                stream.write("\n")
+            print(file_sha(args.output))
         else:
             if args.command == "audit":
                 verify_inputs(args.source, args.revision, args.tree, args.lock, args.lock_sha256)
