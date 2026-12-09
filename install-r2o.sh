@@ -143,13 +143,17 @@ git -C "$REPO" -c core.hooksPath=/dev/null worktree add --detach "$WORKTREE" "$C
 # Use an isolated build environment. The source, host interpreter, host
 # utilities, Git checkout and approved lock are the explicit trust roots.
 run() {
-  env -i PATH="${VENV}/bin:/usr/bin:/bin" HOME="$STAGE/home" TMPDIR="$STAGE/tmp" \
+  local path="/usr/bin:/bin:/usr/local/bin"
+  local -a sdk_env=()
+  if [[ $CREATED == 1 ]]; then path="$VENV/bin:$path"; fi
+  if [[ -n "${SDK:-}" ]]; then
+    sdk_env=(ROCM_HOME="$SDK" ROCM_PATH="$SDK" HIP_PATH="$SDK" LD_LIBRARY_PATH="$SDK_LIBS")
+  fi
+  env -i PATH="$path" HOME="$STAGE/home" TMPDIR="$STAGE/tmp" \
     LANG=C.UTF-8 LC_ALL=C.UTF-8 PYTHONNOUSERSITE=1 \
     PIP_CONFIG_FILE=/dev/null PIP_NO_INDEX=1 PIP_NO_INPUT=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_CACHE_DIR=1 \
-    CARGO_NET_OFFLINE=true UV_OFFLINE=1 \
-    ROCM_HOME="${SDK:-}" ROCM_PATH="${SDK:-}" HIP_PATH="${SDK:-}" \
-    LD_LIBRARY_PATH="${SDK_LIBS:-}" "$@"
+    CARGO_NET_OFFLINE=true UV_OFFLINE=1 "${sdk_env[@]}" "$@"
 }
 cd "$STAGE/run"
 if [[ -z "$LOCK" ]]; then
@@ -225,7 +229,7 @@ log "build from the exact clean commit, without package-index or CMake fetches"
     MAX_JOBS="$MAX_JOBS" FETCHCONTENT_BASE_DIR="$STAGE/cmake-deps" \
     TRITON_KERNELS_SRC_DIR="$WORKTREE/vllm/third_party/triton_kernels" \
     CMAKE_ARGS="-DFETCHCONTENT_FULLY_DISCONNECTED=ON -DVLLM_GPU_ARCHES=gfx1030" \
-    "$VP" -I setup.py bdist_wheel -d "$STAGE/output"
+    "$VP" -s setup.py bdist_wheel -d "$STAGE/output"
 ) 2>&1 | tee "$REPORT/build.log"
 shopt -s nullglob
 WHEELS=("$STAGE/output"/vllm-*.whl)
@@ -267,9 +271,10 @@ EXTRAS=(--with-vllm)
 if [[ -n "$ALU_WHL" ]]; then
   log "install and verify the explicitly approved companion"
   printf '%s\n' "$ALU_SHA" > "$REPORT/alu-wheel.sha256"
-  wheel_requirement "$ALU_FILE" "$STAGE/alu.lock"
   [[ "$(sha256sum -- "$ALU_FILE" | cut -d ' ' -f 1)" == "$ALU_SHA" ]] ||
     die "companion changed after staging"
+  run "$VP" -I -c 'from pathlib import Path; import sys; print(f"{Path(sys.argv[1]).resolve().as_uri()} --hash=sha256:{sys.argv[2]}")' \
+    "$ALU_FILE" "$ALU_SHA" > "$STAGE/alu.lock"
   pip_install -r "$STAGE/alu.lock"
   run "$VP" -I - <<'PY'
 from vllm.v1.attention.backends.alu_policy import load_native
