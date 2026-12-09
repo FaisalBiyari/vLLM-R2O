@@ -5,14 +5,14 @@
 import argparse
 import ctypes
 import fcntl
-import json
 import ipaddress
-import re
-import ssl
+import json
 import os
+import re
 import select
 import signal
 import socket
+import ssl
 import stat
 import struct
 import subprocess
@@ -31,12 +31,23 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def trusted_parents(path):
+    """Do not place control state under a replaceable shared directory."""
+    for parent in path.resolve().parents:
+        info = parent.stat()
+        require(info.st_uid in (0, os.getuid()) and
+                (not info.st_mode & 0o022 or
+                 (info.st_uid == 0 and info.st_mode & stat.S_ISVTX)),
+                f"unsafe shared parent directory: {parent}")
+
+
 def private_dir(path):
     path = Path(path).absolute()
     path.mkdir(parents=True, mode=0o700, exist_ok=True)
     info = path.lstat()
     require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
             and not info.st_mode & 0o077, f"state directory must be owned and private: {path}")
+    trusted_parents(path)
     return path.resolve()
 
 
@@ -60,7 +71,9 @@ def read_state(directory):
     except FileNotFoundError:
         return None
     with os.fdopen(fd, "r") as stream:
-        data = json.load(stream)
+        raw = stream.read(65537)
+    require(len(raw) <= 65536, "supervisor state too large")
+    data = json.loads(raw)
     require(isinstance(data, dict) and isinstance(data.get("run_id"), str)
             and data.get("state") in ACTIVE | {"finished", "failed"},
             "invalid supervisor state; refuse to act")
@@ -100,7 +113,8 @@ def control(directory, data, command):
         conn.sendall((json.dumps({"run_id": data["run_id"], "command": command}) + "\n").encode())
         with conn.makefile("rb") as stream:
             response = json.loads(stream.readline(8192))
-    require(response.get("run_id") == data["run_id"], "supervisor run changed")
+    require(isinstance(response, dict) and response.get("run_id") == data["run_id"],
+            "supervisor run changed")
     require(response.get("ok") is True, "supervisor rejected request")
     return response
 
@@ -112,6 +126,7 @@ def reserve_log(directory, requested):
     else:
         path = directory / ("serve-" + time.strftime("%Y%m%d-%H%M%S") + "-"
                             + uuid.uuid4().hex[:12] + ".log")
+    trusted_parents(path)
     fd = private_file(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
     return path, fd
 
@@ -120,7 +135,7 @@ def read_bool(name, default=False):
     value = os.environ.get(name)
     if value is None:
         return default
-    value = value.strip(" \\t\\n\\r\\v\\f").lower()
+    value = value.strip(" \t\n\r\v\f").lower()
     if value in ("1", "true", "yes", "on"):
         return True
     if value in ("", "0", "false", "no", "off"):
@@ -145,11 +160,13 @@ def serving_policy(port):
     token = os.environ.get("VLLM_API_KEY")
     if key_file:
         require(token is None, "set either VLLM_API_KEY or R2O_API_KEY_FILE, not both")
+        trusted_parents(Path(key_file))
         fd = private_file(Path(key_file), os.O_RDONLY)
         with os.fdopen(fd, "rb") as stream:
             raw = stream.read(260)
+        require(len(raw) < 260, "API key file too large")
         try:
-            token = raw.rstrip(b"\\r\\n").decode("ascii")
+            token = raw.rstrip(b"\r\n").decode("ascii")
         except UnicodeDecodeError:
             raise ValueError("R2O API key file must contain an ASCII bearer token") from None
     if token is not None:
@@ -170,6 +187,7 @@ def serving_policy(port):
         cert_path = Path(cert).absolute()
         key_path = Path(tls_key).absolute()
         require(cert_path.is_file(), "TLS certificate must be a regular file")
+        trusted_parents(key_path)
         fd = private_file(key_path, os.O_RDONLY)
         os.close(fd)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
