@@ -33,24 +33,38 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def trusted_parents(path):
-    """Do not place control state under a replaceable shared directory."""
-    for parent in path.resolve().parents:
-        info = parent.stat()
-        require(info.st_uid in (0, os.getuid()) and
+def trusted_parents(path, *, create=False):
+    """Check the lexical path, not just the target of a symlink.
+
+    Each component must be owned by root/the operator, not replaceable by
+    another user. A root-owned sticky directory (e.g. /tmp) is permitted.
+    Missing parents are created one at a time only under checked parents.
+    """
+    path = Path(path).absolute()
+    require(".." not in path.parts, "parent traversal is not supported")
+    for parent in reversed(path.parents):
+        try:
+            info = parent.lstat()
+        except FileNotFoundError:
+            if not create:
+                raise
+            parent.mkdir(mode=0o700, exist_ok=True)
+            info = parent.lstat()
+        require(stat.S_ISDIR(info.st_mode) and
+                info.st_uid in (0, os.getuid()) and
                 (not info.st_mode & 0o022 or
                  (info.st_uid == 0 and info.st_mode & stat.S_ISVTX)),
-                f"unsafe shared parent directory: {parent}")
+                f"unsafe shared or symlink parent directory: {parent}")
+    return path
 
 
 def private_dir(path):
-    path = Path(path).absolute()
-    path.mkdir(parents=True, mode=0o700, exist_ok=True)
+    path = trusted_parents(path, create=True)
+    path.mkdir(mode=0o700, exist_ok=True)
     info = path.lstat()
     require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
             and not info.st_mode & 0o077, f"state directory must be owned and private: {path}")
-    trusted_parents(path)
-    return path.resolve()
+    return path
 
 
 def private_file(path, flags, mode=0o600):
@@ -98,7 +112,7 @@ def write_state(directory, data):
 
 def socket_path(directory):
     path = directory / "control.sock"
-    require(len(os.fsencode(path)) < 108, "state directory too long for Linux control socket")
+    require(len(os.fsencode(path)) < 108, "state directory too long for Linux control socket; choose a shorter R2O_STATE_DIR")
     return path
 
 
@@ -188,7 +202,11 @@ def serving_policy(port):
     if cert:
         cert_path = Path(cert).absolute()
         key_path = Path(tls_key).absolute()
-        require(cert_path.is_file(), "TLS certificate must be a regular file")
+        trusted_parents(cert_path)
+        cert_info = cert_path.lstat()
+        require(stat.S_ISREG(cert_info.st_mode) and
+                cert_info.st_uid in (0, os.getuid()) and not cert_info.st_mode & 0o022,
+                "TLS certificate must be a regular file owned by root or the current user")
         trusted_parents(key_path)
         fd = private_file(key_path, os.O_RDONLY)
         os.close(fd)
@@ -373,9 +391,15 @@ def supervise(directory, lockfd, ready, grace, command):
         child = subprocess.Popen(command, stdin=subprocess.DEVNULL, close_fds=True)
         data.update(state="running", supervisor_pid=os.getpid(), child_pid=child.pid)
         write_state(directory, data)
-        os.write(ready, b'{"ok":true}\n')
-        ready_sent = True
-        os.close(ready)
+        try:
+            os.write(ready, b'{"ok":true}\n')
+        except BrokenPipeError:
+            # The launcher may have been interrupted after spawning us.
+            # Keep ownership rather than letting a follower control lifetime.
+            pass
+        finally:
+            ready_sent = True
+            os.close(ready)
         while True:
             # Reap every exited direct/adopted child. ChildProcessError is
             # the kernel's confirmation that no child (hence no descendant
@@ -420,6 +444,15 @@ def supervise(directory, lockfd, ready, grace, command):
                 except (OSError, ValueError, TypeError, AttributeError):
                     continue
         code = 0 if requested else (root_code if root_code is not None else 1)
+        # Terminal state means no children remain and private IPC cleanup
+        # has been attempted. If cleanup fails, retain the path as evidence.
+        if rpc_dir is not None:
+            try:
+                shutil.rmtree(rpc_dir)
+                rpc_dir = None
+            except OSError as exc:
+                data["cleanup_error"] = str(exc)
+                code = 1
         data.update(state="finished" if code == 0 else "failed", exit_code=code,
                     child_exit_code=root_code, ended=time.time())
         write_state(directory, data)
@@ -468,9 +501,11 @@ def supervise(directory, lockfd, ready, grace, command):
             socket_path(directory).unlink(missing_ok=True)
         # Only clean the run-owned private directory after confirming that
         # the entire workload is gone. Preserve evidence on uncertain failure.
-        if rpc_dir is not None and data["state"] not in ACTIVE:
-            shutil.rmtree(rpc_dir)
-        os.close(lockfd)
+        try:
+            if rpc_dir is not None and data["state"] not in ACTIVE:
+                shutil.rmtree(rpc_dir)
+        finally:
+            os.close(lockfd)
 
 
 def follow(directory, data):
@@ -512,9 +547,15 @@ def manage(args):
     try:
         control(directory, data, args.action)
     except (OSError, ValueError):
+        current = read_state(directory)
+        if current and current["run_id"] == data["run_id"] and current["state"] not in ACTIVE:
+            print(json.dumps(current, sort_keys=True))
+            return 0 if args.action == "status" or current.get("exit_code") == 0 else 1
         raise ValueError("live supervisor unavailable; refusing PID-based cleanup; inspect state and log") from None
     if args.action == "status":
-        print(json.dumps(read_state(directory), sort_keys=True))
+        current = read_state(directory)
+        require(current and current["run_id"] == data["run_id"], "supervisor run changed")
+        print(json.dumps(current, sort_keys=True))
         return 0
     print("Managed stop requested; waiting for all owned descendants.", flush=True)
     end = time.monotonic() + args.wait
@@ -522,7 +563,7 @@ def manage(args):
         current = read_state(directory)
         if current and (current["run_id"] != data["run_id"] or current["state"] not in ACTIVE):
             print("Managed run stopped.", flush=True)
-            return 0
+            return 0 if current["run_id"] != data["run_id"] or current.get("exit_code") == 0 else 1
         time.sleep(0.2)
     raise ValueError("stop still in progress; consult status, do not kill unrelated processes")
 
@@ -531,6 +572,7 @@ def main():
     os.umask(0o077)
     # Private internal mode receives inherited descriptors only from start.
     if len(sys.argv) > 1 and sys.argv[1] == "_supervise":
+        require(os.getuid() != 0, "serve.sh must run as an unprivileged user")
         directory, lockfd, ready, grace = sys.argv[2:6]
         require(sys.argv[6] == "--" and len(sys.argv) > 7, "missing supervisor command")
         return supervise(Path(directory), int(lockfd), int(ready), int(grace), sys.argv[7:])
