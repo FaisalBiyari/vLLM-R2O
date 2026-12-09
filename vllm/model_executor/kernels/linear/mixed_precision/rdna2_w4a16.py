@@ -2,15 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """W4A16 GPTQ kernel for AMD RDNA2 (gfx1030) — fp16 activations only.
 
-Ported from the opengfx1030-vllm-rdna fork (c6d99ca305 lineage) into the
-ALU-0.9.6 campaign tree (2026-10-10). Two HIP kernels live in
+Ported from opengfx1030/vllm-rdna (reviewed lineage:
+c6d99ca30580f0ce6a97a168fa53bf9c6ee6b2af); modified for R2O. Two HIP kernels live in
 ``csrc/rocm/q_gemm_rdna2.cu`` (decode) and ``csrc/rocm/q_gemm_rdna2_prefill.cu``
 (multi-config prefill), exposed via ``torch.ops._rocm_C.gptq_gemm_rdna2`` and
 ``torch.ops._rocm_C.gptq_gemm_rdna2_prefill``. A runtime dispatcher picks the
 kernel per (M, K, N) and falls through to the upstream Exllama ``gptq_gemm``
 for large-M shapes where Triton/fused GEMM beats the HIP path.
 
-Adaptations vs the fork (see the internal notes plan note, 2026-10-10):
+Adaptations vs the source fork:
   * Follows this tree's ``exllama.py`` conventions: no ``has_g_idx`` config
     field; qzeros is always passed through (GPTQv1 zero-1 +1 handled by the
     kernel via use_v2_format=False).
