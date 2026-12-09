@@ -1,5 +1,19 @@
 # Agent Instructions for vLLM
 
+## R2O fork scope
+
+This repository is the independently maintained R2O fork. For R2O-specific
+work, follow `.github/CONTRIBUTING.md`, `SECURITY.md`,
+`docs/R2O_INSTALLATION_SECURITY.md`, `docs/R2O_CI.md` and
+`docs/R2O_PORTING.md`. The maintainer may authorize small direct commits;
+upstream PR routing below is for contributions to upstream only. Use the
+reviewed offline CPU runner and verified installer for R2O qualification.
+Do not run the upstream bootstrap, unpinned dependency installation or
+precompiled editable-install examples below as an R2O installation method.
+The historical patch and Docker paths are retired. Upstream development
+instructions below are retained for upstream contributions and applicable
+coding/test conventions, not as an alternative R2O release workflow.
+
 > These instructions apply to **all** AI-assisted contributions to `vllm-project/vllm`.
 > Breaching these guidelines can result in automatic banning.
 
