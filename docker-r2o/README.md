@@ -1,38 +1,21 @@
-# R2O serving image (RDNA2 / gfx1030)
+# R2O Docker build — retired
 
-This is the historical image recipe; its dependency/build migration and hardware qualification remain outstanding. Do not treat it as a validated current-main image.
+Correction 9 retires the historical 0.11.0-generation image recipe.
+It used an older vLLM/ALU/Torch stack, unverified downloads, and full working
+tree copies. Do not build or publish it as current-main R2O.
 
-The recipe aims to build a **self-sufficient** Docker image: pre-built vLLM + R2O delta +
-ALU Attention + quick-reduce. Nothing compiles at run time — pull, attach
-RDNA2 GPUs, serve.
+Both build.sh and quickreduce_build.sh fail explicitly. Dockerfile also
+fails from scratch without pulling an image. The old recipe is retained in
+Git history; entrypoint.sh remains only for compatibility/security review
+and is not a supported current image.
 
-- Build: `ALU_TREE=/path/to/ALU-Attention-<ver> bash build.sh`
-  → `r2o-gfx1030:<ver>` (needs ~60 GB disk + hours; **no GPU** — arch pinned)
-- Run (AMD has no nvidia-container-toolkit — manual passthrough):
-  `docker run --device /dev/kfd --device /dev/dri/renderD128
-  --device /dev/dri/renderD129 --security-opt seccomp=unconfined
-  -v /path/to/model:/model:ro -p 8000:8000 IMAGE /model`
-  (full example in the image label `r2o.run.example`)
-- `Dockerfile` = the full multi-stage recipe + in-build verification gates
-  (wheel symbol counts, ALU ABI, quick-reduce, publish-clean artifact scan).
-- `EXTRA_FORBID_PATTERNS` env (comma regexes): build-time-only extra
-  publish-clean patterns (never committed).
+Use the [verified native installer](../docs/R2O_INSTALLATION_SECURITY.md).
+A replacement image must use the same approved dependency manifest and
+wheel hashes, a digest-pinned base, clean tracked source context, native
+and companion ABI gates, an isolated non-root runtime, and clean-room
+hardware qualification. Do not relabel an existing image as corrected.
 
-## Runtime architecture and attention selection
-
-The image's build target remains gfx1030. It does not set an HSA architecture
-override during build or serving, and it does not export the compilation
-target as a runtime architecture claim. If an intentional override is required
-for a qualified deployment, pass it explicitly, for example
-`-e HSA_OVERRIDE_GFX_VERSION=10.3.0`. An unset or explicitly empty value is
-preserved.
-
-The entrypoint now lets vLLM select a compatible attention backend automatically.
-Explicit trailing `--attention-backend` arguments still request that backend
-and must pass validation. These changes do not add code objects for GPU
-architectures absent from the build. See the
-[hardware detection contract](../docs/R2O_HARDWARE_DETECTION.md).
-
-## Startup settings
-
-The runtime image defaults QR and legacy custom AR to off and the QR codec to NONE. It no longer supplies an external QR library path. Pass explicit compatible settings only after rebuilding and qualifying the native module. The entrypoint accepts 1/0, true/false, yes/no, on/off (case-insensitive) for its Boolean knobs; explicit empty means false. See [environment policy](../docs/R2O_ENVIRONMENT_POLICY.md).
+Historical entrypoint behavior still preserves operator HSA settings,
+automatic backend selection and opt-in collective requests as described in
+[environment policy](../docs/R2O_ENVIRONMENT_POLICY.md). These source
+properties do not qualify any published image.
