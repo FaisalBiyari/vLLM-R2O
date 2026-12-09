@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+// Modified for R2O: Gemma (+1) weights, fused add, and validation.
+// Adapted from opengfx1030/vllm-rdna csrc/rocm/layernorm.cu;
+// reviewed source reference: c6d99ca30580f0ce6a97a168fa53bf9c6ee6b2af.
+// See docs/R2O_THIRD_PARTY.md for attribution and review scope.
 // Gemma-flavoured fused RMSNorm for AMD RDNA (gfx1030/gfx1100).
 //
 // The Qwen3.8 model (vLLM `GemmaRMSNorm`) normalizes as  x -> (1 + w) * x / sqrt(E[x^2]+eps)
