@@ -1,0 +1,312 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Offline installer contract tests; use only synthetic, nonexecuted wheels."""
+
+import hashlib
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import zipfile
+from email.message import Message
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, ROOT / "tools" / (name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+lock = load("r2o_install_lock")
+checker = load("r2o_check_environment")
+
+
+class InstallerTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="r2o test ")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.wheelhouse = self.root / "wheels"
+        self.wheelhouse.mkdir()
+        self.policy = {"schema": 1, "profile": lock.PROFILE, "wheels": []}
+        for name in sorted(lock.REQUIRED):
+            ver = lock.PINS.get(name, "1.0")
+            self.policy["wheels"].append(self.make_wheel(name, ver))
+
+    def make_wheel(self, name, version, metadata_name=None, members=()):
+        distribution = name.replace("-", "_")
+        file = f"{distribution}-{version}-py3-none-any.whl"
+        path = self.wheelhouse / file
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr(
+                f"{distribution}-{version}.dist-info/METADATA",
+                f"Metadata-Version: 2.1\nName: {metadata_name or name}\nVersion: {version}\n\n",
+            )
+            for member in members:
+                archive.writestr(member, "bad")
+        return {"name": name, "version": version, "file": file, "sha256": lock.sha256(path)}
+
+    def write_lock(self):
+        path = self.root / "manifest.json"
+        path.write_text(json.dumps(self.policy))
+        return path, lock.sha256(path)
+
+    def test_verified_staging_uses_private_copy_and_exact_hashes(self):
+        path, digest = self.write_lock()
+        validated = lock.read_lock(path, digest)
+        dest = self.root / "staged"
+        lock.stage(validated, self.wheelhouse, dest)
+        lines = (dest / "requirements.lock").read_text().splitlines()
+        self.assertEqual(len(lines), len(lock.REQUIRED))
+        for row in self.policy["wheels"]:
+            self.assertIn(
+                f"{(dest / row['file']).as_uri()} --hash=sha256:{row['sha256']}", lines,
+            )
+            self.assertEqual(lock.sha256(dest / row["file"]), row["sha256"])
+        self.assertEqual(json.loads((dest / "policy.json").read_text()), self.policy)
+
+    def test_manifest_hash_mismatch(self):
+        path, _ = self.write_lock()
+        with self.assertRaisesRegex(ValueError, "lock SHA-256 mismatch"):
+            lock.read_lock(path, "0" * 64)
+
+    def test_duplicate_json_keys(self):
+        path = self.root / "bad.json"
+        path.write_text('{"schema":1,"schema":1}')
+        with self.assertRaisesRegex(ValueError, "duplicate JSON key"):
+            lock.read_lock(path, lock.sha256(path))
+
+    def test_invalid_profile_missing_pin_duplicate_and_forbidden(self):
+        for change in ("profile", "missing", "pin", "duplicate", "forbidden"):
+            with self.subTest(change=change):
+                policy = json.loads(json.dumps(self.policy))
+                if change == "profile":
+                    policy["profile"] = "gfx90a"
+                elif change == "missing":
+                    policy["wheels"].pop()
+                elif change == "pin":
+                    next(r for r in policy["wheels"] if r["name"] == "torch")["version"] = "9.9"
+                elif change == "duplicate":
+                    policy["wheels"].append(policy["wheels"][0])
+                else:
+                    policy["wheels"].append(self.make_wheel("vllm", "1.0"))
+                with self.assertRaises(ValueError):
+                    lock.validate_lock(policy)
+
+    def test_reject_unsafe_filenames_and_urls(self):
+        for name in ("../a.whl", "/tmp/a.whl", "a b.whl", "a\\b.whl", "a.tar.gz"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                lock.filename(name)
+        for url in ("http://example.com/a.whl", "https://user@example.com/a.whl",
+                    "https://example.com/a.whl?token=x", "https://example.com/a.whl#x",
+                    "https://example.com/%2e%2e%2fa.whl"):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                lock.https_wheel(url)
+        self.assertEqual(lock.https_wheel("https://example.com/triton-3.8.0%2Bgit.whl"),
+                         "triton-3.8.0+git.whl")
+
+    def test_local_tamper_fails_without_remote_fallback(self):
+        row = self.policy["wheels"][0]
+        row["url"] = "https://example.com/" + row["file"]
+        source = self.wheelhouse / row["file"]
+        source.write_bytes(b"tampered")
+        with patch.object(lock, "fetch") as fetch:
+            with self.assertRaisesRegex(ValueError, "wheel SHA-256 mismatch"):
+                lock.stage_one(row, source, self.root / row["file"])
+            fetch.assert_not_called()
+
+    def test_missing_local_wheel_is_not_resolved_from_an_index(self):
+        row = self.policy["wheels"][0]
+        source = self.wheelhouse / row["file"]
+        source.unlink()
+        with self.assertRaisesRegex(ValueError, "locked wheel unavailable"):
+            lock.stage_one(row, source, self.root / row["file"])
+
+    def test_remote_fetch_passes_https_only_policy(self):
+        target = self.root / "a.whl"
+        with patch.object(lock.subprocess, "run") as run:
+            lock.fetch("https://example.com/a.whl", target)
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[:2], ["curl", "-q"])
+        for flag in ("--proto", "--proto-redir"):
+            self.assertEqual(argv[argv.index(flag) + 1], "=https")
+        self.assertNotIn("--insecure", argv)
+
+    def test_remote_wheel_bytes_are_verified_after_download(self):
+        row = self.policy["wheels"][0]
+        row["url"] = "https://example.com/" + row["file"]
+        source = self.wheelhouse / row["file"]
+        data = source.read_bytes()
+        source.unlink()
+        with patch.object(lock, "fetch", side_effect=lambda url, dest: dest.write_bytes(data)):
+            lock.stage_one(row, source, self.root / row["file"])
+        with patch.object(lock, "fetch", side_effect=lambda url, dest: dest.write_bytes(b"bad")):
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                lock.stage_one(row, source, self.root / row["file"])
+
+    def test_reject_symlink_and_wrong_metadata(self):
+        row = self.policy["wheels"][0]
+        source = self.wheelhouse / row["file"]
+        target = self.root / "original.whl"
+        source.rename(target)
+        source.symlink_to(target)
+        with self.assertRaisesRegex(ValueError, "regular file"):
+            lock.stage_one(row, source, self.root / row["file"])
+        row = self.make_wheel("example", "1.0", metadata_name="different")
+        with self.assertRaisesRegex(ValueError, "filename/metadata mismatch"):
+            lock.stage_one(row, self.wheelhouse / row["file"], self.root / row["file"])
+
+    def test_unsafe_zip_member(self):
+        row = self.make_wheel("example", "1.0", members=("../outside",))
+        with self.assertRaisesRegex(ValueError, "unsafe wheel archive member"):
+            lock.wheel_metadata(self.wheelhouse / row["file"])
+
+    def test_alu_hash_and_package_identity(self):
+        row = self.make_wheel("alu-attn", "1.2.3")
+        source = self.wheelhouse / row["file"]
+        lock.stage_alu(str(source), row["sha256"], self.root / "alu")
+        with self.assertRaisesRegex(ValueError, "ALU wheel SHA-256 mismatch"):
+            lock.stage_alu(str(source), "f" * 64, self.root / "bad-alu")
+        other = self.policy["wheels"][0]
+        with self.assertRaisesRegex(ValueError, "expected an alu_attn wheel"):
+            lock.stage_alu(str(self.wheelhouse / other["file"]), other["sha256"],
+                           self.root / "wrong-alu")
+
+    def test_lock_generator_never_overwrites_reviewed_manifest(self):
+        path = self.root / "generated.json"
+        lock.create_lock(self.wheelhouse, path)
+        self.assertEqual(lock.read_lock(path, lock.sha256(path)), self.policy)
+        with self.assertRaises(FileExistsError):
+            lock.create_lock(self.wheelhouse, path)
+
+    def test_cli_rejects_missing_values_and_untrusted_companion(self):
+        for args, message in [
+            (["--venv"], "requires a value"),
+            (["--check-only", "--max-jobs", "0"], "max-jobs"),
+            (["--check-only", "--lock", "example"], "lock-sha256"),
+            (["--check-only", "--alu-wheel", "https://example.com/a.whl"], "alu-sha256"),
+            (["--check-only", "--skip-alu", "--alu-sha256", "0" * 64], "conflicts"),
+        ]:
+            with self.subTest(args=args):
+                result = subprocess.run(["bash", str(ROOT / "install-r2o.sh"), *args],
+                                        capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+
+    def test_shell_syntax_and_retired_docker(self):
+        for relative in ("install-r2o.sh", "verify-r2o.sh", "docker-r2o/build.sh",
+                         "docker-r2o/quickreduce_build.sh"):
+            subprocess.run(["bash", "-n", str(ROOT / relative)], check=True)
+        for relative in ("docker-r2o/build.sh", "docker-r2o/quickreduce_build.sh"):
+            result = subprocess.run(["bash", str(ROOT / relative)],
+                                    capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("retired", result.stderr)
+        self.assertIn('FROM scratch\nRUN ["/R2O_DOCKER_RETIRED_SEE_README"]',
+                      (ROOT / "docker-r2o/Dockerfile").read_text())
+
+    def test_actual_installer_check_only_and_failure(self):
+        if sys.version_info[:2] != (3, 12):
+            self.skipTest("installer integration requires Python 3.12")
+        checkout = self.root / "checkout"
+        checkout.mkdir()
+        (checkout / "tools").mkdir()
+        for relative in ("install-r2o.sh", "tools/r2o_install_lock.py"):
+            shutil.copyfile(ROOT / relative, checkout / relative)
+        def git(*args):
+            subprocess.run(["git", "-C", str(checkout), *args], check=True,
+                           capture_output=True, text=True)
+        git("init")
+        git("add", ".")
+        git("-c", "user.name=R2O tests", "-c", "user.email=tests@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "-m", "test checkout")
+        path, digest = self.write_lock()
+        venv = self.root / "fresh venv"
+        args = ["bash", str(checkout / "install-r2o.sh"), "--check-only",
+                "--python", sys.executable, "--venv", str(venv),
+                "--lock", str(path), "--lock-sha256", digest,
+                "--wheelhouse", str(self.wheelhouse), "--skip-alu"]
+        result = subprocess.run(args, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("ARTIFACT_CHECK_COMPLETE", result.stdout)
+        self.assertFalse(venv.exists())
+        row = self.policy["wheels"][0]
+        (self.wheelhouse / row["file"]).write_bytes(b"tampered")
+        result = subprocess.run(args, capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("SHA-256 mismatch", result.stderr)
+        self.assertFalse(venv.exists())
+        self.assertFalse(list(self.root.glob(".r2o-install.*")))
+
+
+def dist(name, version, requires=(), extras=()):
+    message = Message()
+    message["Name"] = name
+    for extra in extras:
+        message["Provides-Extra"] = extra
+    return SimpleNamespace(metadata=message, version=version, requires=requires)
+
+
+class DependencyTests(unittest.TestCase):
+    def setUp(self):
+        self.policy = {"wheels": [{"name": "torch", "version": "2.13.0"},
+                                  {"name": "triton", "version": "3.8.0"}]}
+        self.torch = dist("torch", "2.13.0", ["triton==3.7.0"])
+        self.triton = dist("triton", "3.8.0")
+        self.packages = [self.torch, self.triton]
+
+    def test_no_implicit_vendor_metadata_waiver(self):
+        with self.assertRaisesRegex(ValueError, "torch: requires triton"):
+            checker.check(self.policy, self.packages, [])
+
+    def test_exact_approved_exception_only(self):
+        self.policy["torch_triton_exception"] = {
+            "requirement": "triton==3.7.0", "reason": "Reviewed test example",
+        }
+        checker.check(self.policy, self.packages, [])
+        self.assertEqual(self.torch.requires, ["triton==3.7.0"])
+        self.torch.requires.append("another-package>=1")
+        with self.assertRaisesRegex(ValueError, "missing another-package"):
+            checker.check(self.policy, self.packages, [])
+
+    def test_stale_waiver_rejected(self):
+        self.policy["torch_triton_exception"] = {
+            "requirement": "triton==3.7.0", "reason": "Reviewed test example",
+        }
+        self.torch.requires = ["triton==3.8.0"]
+        with self.assertRaisesRegex(ValueError, "unused"):
+            checker.check(self.policy, self.packages, [])
+
+    def test_changed_unapproved_or_missing_versions(self):
+        self.torch.requires = []
+        for packages, message in [
+            ([self.torch], "locked package missing"),
+            ([self.torch, dist("triton", "4.0")], "locked package missing or changed"),
+            ([*self.packages, dist("unexpected", "1")], "unapproved installed"),
+        ]:
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                checker.check(self.policy, packages, [])
+
+    def test_extras_closure_and_direct_url(self):
+        self.torch.requires = ['device-lib==1; extra == "device-gfx1030"']
+        self.torch.metadata["Provides-Extra"] = "device-gfx1030"
+        checker.check(self.policy, self.packages, [])
+        with self.assertRaisesRegex(ValueError, "missing device-lib"):
+            checker.check(self.policy, self.packages, ["torch[device-gfx1030]"])
+        self.torch.requires = ["triton @ https://example.com/triton.whl"]
+        with self.assertRaisesRegex(ValueError, "direct URL dependency"):
+            checker.check(self.policy, self.packages, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
