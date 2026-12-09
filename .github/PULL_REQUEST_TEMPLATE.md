@@ -1,33 +1,13 @@
-<!-- markdownlint-disable -->
+## Change and motivation
 
-## Overview
+## Scope and upstream provenance
 
-<!-- Summarize the change in 1-2 lines. Link relevant issues and PRs. -->
+## Regression and hardware evidence
 
-## Claims
+- [ ] Offline CPU regression executed or limitations described.
+- [ ] Native/GPU claims backed by applicable qualification evidence.
+- [ ] Defaults, fallback behavior and security controls preserved or explicitly reviewed.
+- [ ] Third-party code and notices reviewed.
+- [ ] No private credentials, machine details or raw sensitive logs included.
 
-<!-- State the accomplishments in a few concrete bullets: speedups, feature support, bug fixes, etc. -->
-
-## Validation
-
-<!-- Show evidence that the claims are met by this change, and steps to reproduce validations. -->
-
-## Details
-
-<!-- Explain motivation, design decisions, root cause, tradeoffs, and limitations concisely. Link or collapse lengthy supporting material. -->
-
----
-
-<details>
-<summary> Pull Request Checklist </summary>
-
-- [ ] I used vLLM's `/pr-checklist` skill. (Mandatory for agents, optional for humans).
-- [ ] AI assistance was used during the creation of this PR.
-
-- [ ] **Design Fit:** Minimizes impact on core components, reuses existing functionality, and justifies added complexity.
-- [ ] **Testing and Validation:** Validates the change and ensures any added tests are meaningful and reliable, with CI coverage or documented CI resource constraints and validation performed outside CI.
-- [ ] **Code Quality and Style:** Keeps code and comments clear and concise, and updates relevant documentation and examples.
-- [ ] **Pull Request Contents:** Includes a brief summary and relevant links, supports claims with evidence, explains root causes and implementation trade-offs, and follows the contributing guide.
-</details>
-
-**BEFORE SUBMITTING, PLEASE READ <https://docs.vllm.ai/en/latest/contributing>** (anything written below this line will be removed by GitHub Actions)
+## Risks and limitations

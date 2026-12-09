@@ -1,5 +1,8 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Questions
+  - name: Upstream vLLM questions
     url: https://discuss.vllm.ai
-    about: Ask questions and discuss with other vLLM community members
+    about: For questions about unmodified upstream vLLM.
+  - name: R2O security policy
+    url: https://github.com/FaisalBiyari/vLLM-R2O/security/policy
+    about: Report vulnerabilities privately, not as public issues.
