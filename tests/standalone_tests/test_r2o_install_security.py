@@ -217,7 +217,7 @@ class InstallerTests(unittest.TestCase):
         ]:
             with self.subTest(args=args):
                 result = subprocess.run(["bash", str(ROOT / "install-r2o.sh"), *args],
-                                        capture_output=True, text=True, timeout=10)
+                                        env=self.installer_env(), capture_output=True, text=True, timeout=10)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stderr)
 
@@ -233,9 +233,7 @@ class InstallerTests(unittest.TestCase):
         self.assertIn('FROM scratch\nRUN ["/R2O_DOCKER_RETIRED_SEE_README"]',
                       (ROOT / "docker-r2o/Dockerfile").read_text())
 
-    def test_actual_installer_check_only_and_failure(self):
-        if sys.implementation.name != "cpython" or sys.version_info[:2] < (3, 12):
-            self.skipTest("artifact preflight requires CPython 3.12 or newer")
+    def make_checkout(self):
         checkout = self.root / "checkout"
         checkout.mkdir()
         (checkout / "tools").mkdir()
@@ -248,19 +246,77 @@ class InstallerTests(unittest.TestCase):
         git("add", ".")
         git("-c", "user.name=R2O tests", "-c", "user.email=tests@example.invalid",
             "-c", "commit.gpgsign=false", "commit", "-m", "test checkout")
+        return checkout, git
+
+    def installer_env(self):
+        # Do not inherit a workstation's own approved lock or venv settings.
+        env = os.environ.copy()
+        for key in ("R2O_INSTALL_LOCK", "R2O_INSTALL_LOCK_SHA256", "R2O_WHEELHOUSE",
+                    "R2O_PYTHON", "ALU_WHEEL", "ALU_WHEEL_SHA256", "VENV", "MAX_JOBS"):
+            env.pop(key, None)
+        return env
+
+    def test_default_manifest_must_be_committed_and_keeps_one_command(self):
+        if sys.implementation.name != "cpython" or sys.version_info[:2] < (3, 12):
+            self.skipTest("artifact preflight requires CPython 3.12 or newer")
+        checkout, git = self.make_checkout()
+        env = self.installer_env()
+        # Exercise default manifest and wheelhouse paths, even when invoked
+        # from outside the checkout. No external lock/hash flags are needed.
+        args = ["bash", str(checkout / "install-r2o.sh"), "--check-only",
+                "--python", sys.executable]
+
+        def invoke():
+            return subprocess.run(args, cwd=self.root, env=env, capture_output=True,
+                                  text=True, timeout=30)
+
+        requirements = checkout / "requirements"
+        requirements.mkdir()
+        manifest = requirements / "r2o-install-lock.json"
+        manifest.write_text(json.dumps(self.policy))
+        shutil.copytree(self.wheelhouse, requirements / "wheels")
+        missing = invoke()
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("no approved dependency lock", missing.stderr)
+        git("add", "requirements/r2o-install-lock.json")
+        git("-c", "user.name=R2O tests", "-c", "user.email=tests@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "-m", "approved synthetic manifest")
+        approved = invoke()
+        self.assertEqual(approved.returncode, 0, approved.stderr)
+        self.assertIn("ARTIFACT_CHECK_COMPLETE", approved.stdout)
+        self.assertFalse((checkout / "r2o-venv").exists())
+        self.assertFalse(list(checkout.glob(".r2o-install.*")))
+        # A modified tracked manifest is rejected before staging.
+        manifest.write_text("{}")
+        dirty = invoke()
+        self.assertNotEqual(dirty.returncode, 0)
+        self.assertIn("tracked source is dirty", dirty.stderr)
+        git("restore", "requirements/r2o-install-lock.json")
+        # A dangling symlink at the intended venv path must not be followed.
+        (checkout / "r2o-venv").symlink_to(self.root / "missing-target")
+        occupied = invoke()
+        self.assertNotEqual(occupied.returncode, 0)
+        self.assertIn("venv already exists", occupied.stderr)
+        self.assertFalse((self.root / "missing-target").exists())
+        self.assertFalse(list(checkout.glob(".r2o-install.*")))
+
+    def test_actual_installer_check_only_and_failure(self):
+        if sys.implementation.name != "cpython" or sys.version_info[:2] < (3, 12):
+            self.skipTest("artifact preflight requires CPython 3.12 or newer")
+        checkout, _ = self.make_checkout()
         path, digest = self.write_lock()
         venv = self.root / "fresh venv"
         args = ["bash", str(checkout / "install-r2o.sh"), "--check-only",
                 "--python", sys.executable, "--venv", str(venv),
                 "--lock", str(path), "--lock-sha256", digest,
                 "--wheelhouse", str(self.wheelhouse), "--skip-alu"]
-        result = subprocess.run(args, capture_output=True, text=True, timeout=30)
+        result = subprocess.run(args, env=self.installer_env(), capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("ARTIFACT_CHECK_COMPLETE", result.stdout)
         self.assertFalse(venv.exists())
         row = self.policy["wheels"][0]
         (self.wheelhouse / row["file"]).write_bytes(b"tampered")
-        result = subprocess.run(args, capture_output=True, text=True, timeout=30)
+        result = subprocess.run(args, env=self.installer_env(), capture_output=True, text=True, timeout=30)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("SHA-256 mismatch", result.stderr)
         self.assertFalse(venv.exists())
