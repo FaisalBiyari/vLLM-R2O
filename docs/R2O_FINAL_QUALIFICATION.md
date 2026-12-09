@@ -42,6 +42,9 @@ dependency checks to fix resolution. Review any precise torch/Triton
 exception, if required. The reviewed lock must be committed to
 requirements/r2o-install-lock.json before selecting the final candidate.
 No lock currently ships; do not manufacture one from arbitrary hashes.
+Follow [R2O_RELEASE_BUILD_HANDOFF.md](R2O_RELEASE_BUILD_HANDOFF.md) for
+approved acquisition, metadata-only closure, independent builds, artifact
+identity/ABI reports and exact owner-signed release manifest.
 
 Use a new venv path for each clean install. First perform --check-only
 with the exact lock and wheelhouse, then run install-r2o.sh with --skip-alu
@@ -51,7 +54,8 @@ run verify-r2o.sh --core-only / full profile as appropriate. Preserve the
 installer's build and wheel audit reports; independently validate native
 symbols, extension architecture, version metadata, imported file paths,
 runtime versions and dependency closure. Verify actual wheel license files,
-SBOM, artifact hashes and build provenance. Never reuse a failed venv.
+SBOM, artifact hashes and build provenance, including installed wheel
+origins and matching wheel-audit.json/native-abi.json. Never reuse a failed venv.
 
 ## 3. Physical matrix and numerical gates
 
@@ -76,8 +80,8 @@ Include W6800X/W6800X Duo and V620 if advertised; report untested cards.
 
 For optional gfx1030 QR, qualify actual TP2 and TP4 peer/atomic groups
 separately, use the approved rebuilt native module with ABI 1 and SHA-256,
-and run gfx1030-qr against RCCL and FP64 reference with missing-module
-fallback. FP16 only, eager; graph collectives use RCCL. Do not enable
+and produce quickreduce-abi.json using qr-audit before running gfx1030-qr
+against RCCL and FP64 reference with missing-module fallback. FP16 only, eager; graph collectives use RCCL. Do not enable
 legacy custom AR by default. Test CDNA QR only on independently qualified
 gfx942/gfx950 TP2 hardware if claiming support. On MI250 (gfx90a), run the
 architecture-model and applicable runtime-policy profiles and demonstrate

@@ -201,10 +201,23 @@ sha256sum "$QR_SO"
 ```
 
 Record build inputs, independently approved digest, ELF/code-object
-targets and licenses. Verify the exact binary digest before native
-import, all QR_REQUIRED_APIS, integer ABI 1, profile
-gfx1030-fp16-fp-v1 and native capacity. Use verify-r2o.sh with explicit
-QR/FP request, reviewed absolute SO path and eligible gfx1030 devices;
+targets and licenses. Set APPROVED_QR_SHA256 from the independent review.
+The isolated interface verifier checks actual binary identity and all APIs:
+
+```bash
+(
+  source "$AUDIT/core-venv/bin/activate"
+  python -I -B "$SRC/tools/r2o_release.py" qr-audit --binary "$QR_SO" \
+    --sha256 "$APPROVED_QR_SHA256" \
+    --runtime-report "$AUDIT/core-venv/r2o-install/native-abi.json" \
+    --output "$AUDIT/quickreduce-abi.json"
+  VLLM_ROCM_GFX1030_QUICK_REDUCE=1 VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=FP \
+    VLLM_ROCM_GFX1030_QUICK_REDUCE_SO="$QR_SO" bash "$SRC/verify-r2o.sh" --core-only
+)
+```
+
+Require QR_ABI_PASS, integer ABI 1, profile gfx1030-fp16-fp-v1, exact
+327680-byte capacity and all methods. On eligible visible gfx1030 devices,
 confirm actual module admission rather than fallback. Run the physical
 TP2/TP4 peer/atomic, numerical/collective and RCCL fallback checks in
 R2O_QUICKREDUCE.md and R2O_CI.md. If any gate is missing, keep QR off and
@@ -219,9 +232,10 @@ candidate wheel, r2o-install-lock.json, matching wheel-audit.json and
 native-abi.json, reviewed sanitized SBOM and public evidence. Additional
 dependency wheels must match the approved lock. If distributing ALU,
 include only the exact separately licensed/qualified companion with
-matching full-profile ABI report. Optional non-wheel artifacts (including
-QR) need separately reviewed provenance, digest, license and physical
-evidence. Do not include raw logs, private data or unreviewed assets.
+matching full-profile ABI report. Optional non-wheel artifacts need separately reviewed provenance, digest,
+license and physical evidence. If distributing QR, include its exact
+qr_gfx1030_vllm031.so and matching quickreduce-abi.json; other standalone
+.so assets are rejected by this release profile. Do not include raw logs, private data or unreviewed assets.
 The manifest utility validates byte/identity consistency, not authorization,
 signatures, licenses or the truth of hardware evidence.
 
@@ -246,7 +260,10 @@ OpenPGP signing-key fingerprint OWNER_SIGNING_FPR and approved unused
 CANDIDATE_TAG (local signing only):
 
 ```bash
-! git -C "$SRC" rev-parse --verify "refs/tags/$CANDIDATE_TAG"
+if git -C "$SRC" rev-parse --verify "refs/tags/$CANDIDATE_TAG"; then
+  echo "Candidate tag already exists" >&2
+  exit 1
+fi
 git -C "$SRC" -c gpg.format=openpgp tag -s -u "$OWNER_SIGNING_FPR!" \
   -m "R2O reviewed candidate $CANDIDATE_TAG" "$CANDIDATE_TAG" "$REVIEWED_R2O_COMMIT"
 test "$(git -C "$SRC" rev-parse "$CANDIDATE_TAG^{commit}")" = "$REVIEWED_R2O_COMMIT"

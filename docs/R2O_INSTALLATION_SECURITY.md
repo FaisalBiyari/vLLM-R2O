@@ -173,8 +173,12 @@ profile and conflicts with companion options.
 Use the same installation command with --check-only to stage and validate
 the exact manifest and all wheel bytes without installing or building.
 Artifact preflight accepts trusted CPython 3.12 or newer; actual installation
-still requires CPython 3.12. Artifact preflight does not verify installed
-dependency closure, wheel tag compatibility or native ABI.
+still requires CPython 3.12. Artifact preflight verifies archive identity, CPython 3.12/Linux x86_64
+profile tags, internal WHEEL declarations and every RECORD hash, but does
+not verify target glibc compatibility, dependency closure or native ABI.
+On an independently trusted target CPython 3.12 with packaging available,
+run the metadata-only wheelhouse closure check documented in
+[R2O_RELEASE_BUILD_HANDOFF.md](R2O_RELEASE_BUILD_HANDOFF.md) before installation.
 A private temporary directory with restrictive permissions is created under
 the venv parent. Files are copied before verification; download redirects
 remain HTTPS and curl ignores user curl configuration. The installer does
@@ -182,8 +186,9 @@ not run as root (artifact-only preflight is permitted).
 
 The actual installation reserves a new directory atomically, installs the
 verified wheels using no-index, no-deps, only-binary and require-hashes, then
-checks exact installed versions and recursive dependency metadata including
-requested extras. No package-index resolution or torch METADATA editing occurs.
+checks exact installed versions, Requires-Python and recursive dependency
+metadata including requested extras. PEP 610 direct_url.json filename and
+SHA-256 records must corroborate every approved wheel consumed by pip. No package-index resolution or torch METADATA editing occurs.
 AMDSMI may be copied from the verified SDK's bare package; otherwise include a
 compatible approved wheel. The build runs with a clean environment, fixed
 gfx1030 settings, vendored Triton sources and CMake FetchContent downloads
@@ -201,8 +206,11 @@ checked. Dependency closure is rechecked after installation.
 
 The venv's r2o-install directory retains the exact source commit and tree,
 dependency lock and digest, Python version, installed-package inventory,
-build log, native symbols, before/after dependency checks, generated wheel
-and SHA256SUMS.txt, and companion digest when requested. INSTALL_COMPLETE
+build log, native symbols, before/after dependency checks, generated wheel(s)
+and SHA256SUMS.txt, build-toolchain.txt, wheel-audit.json, native-abi.json,
+and the actual separately approved companion wheel/digest when requested.
+The ABI report checks imported package/extension bytes against the audited
+wheel(s). INSTALL_COMPLETE
 is written only after all requested gates pass. It is not a hardware pass
 or an attestation. A failed fresh venv is retained for diagnosis; retry with
 a new path. Temporary staged wheels and the private build worktree are
@@ -240,7 +248,8 @@ python3.12 -I tests/standalone_tests/test_r2o_install_security.py -v
 Tests use synthetic nonexecuted wheels for hash failures, manifest validation,
 HTTPS restrictions, metadata mismatch, dependency closure/extras, narrowly
 approved exceptions, CLI failures, actual check-only staging and retired Docker
-behavior. CPython 3.12 or newer with packaging and pip is sufficient for this offline
+behavior, WHEEL tags/RECORD, metadata-only closure and installed origins.
+CPython 3.12 or newer with packaging and pip is sufficient for this offline
 suite; the actual ROCm installer remains pinned to CPython 3.12.
 
 The 24-test suite at commit 96e3a90814fbfbeb97ebb895fc824f279d57af6b
@@ -251,7 +260,8 @@ with committed and external synthetic manifests, dirty/untracked manifest
 rejection, dangling venv symlinks, cleanup, and a real pip --target install
 of a synthetic wheel followed by rejection of altered bytes. No actual
 ROCm, vLLM or ALU wheel was installed or compiled. Correction 11 consolidates installer regressions into the [R2O CPU gate](R2O_CI.md).
-Hosted CI execution and real installation/profile qualification remain open.
+Hosted CPU regression has since passed; actual installation and physical
+profile qualification remain open.
 
 Before publishing, create and review the real complete wheel lock, run the
 installer from a clean checkout in a network-restricted Linux environment,
@@ -265,8 +275,11 @@ replacement will be completed in Corrections 14–15.
 
 The verified build stamps a commit-specific version, not an inherited SCM
 tag or the historical 0.12.0 wheel version. See [release integrity](R2O_RELEASE_INTEGRITY.md).
-The wheel audit binds the new artifact to the source revision/tree and approved
-lock SHA-256, checks its metadata, distribution notices and complete RECORD
-inventory, and requires the audited hash for pip installation. The subsequent
-native import gate verifies the installed package version and ABI. A successful
-artifact preflight alone remains insufficient for any release claim.
+The wheel audit validates the actual clean checkout and lock bytes, exact
+METADATA/WHEEL identity, target tags, distribution notices, native ELF64
+x86_64 header and complete RECORD inventory. Pip uses the audited hash.
+The subsequent native import gate checks the installed version, module bytes
+and ABI and produces structured evidence. A successful artifact preflight
+alone remains insufficient for any release claim. See the
+[maintainer build handoff](R2O_RELEASE_BUILD_HANDOFF.md) for lock acquisition,
+preflight, clean builds, independent artifact verification and owner signing.
