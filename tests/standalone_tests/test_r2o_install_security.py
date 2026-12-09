@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -44,17 +45,37 @@ class InstallerTests(unittest.TestCase):
             ver = lock.PINS.get(name, "1.0")
             self.policy["wheels"].append(self.make_wheel(name, ver))
 
-    def make_wheel(self, name, version, metadata_name=None, members=()):
+    def make_wheel(self, name, version, metadata_name=None, members=(), tag=None,
+                   alter=None):
         distribution = name.replace("-", "_")
-        file = f"{distribution}-{version}-py3-none-any.whl"
+        native = name == "alu-attn"
+        tag = tag or ("cp312-cp312-linux_x86_64" if native else "py3-none-any")
+        file = f"{distribution}-{version}-{tag}.whl"
         path = self.wheelhouse / file
+        dist = f"{distribution}-{version}.dist-info"
+        pure = "false" if native else "true"
+        data = {
+            f"{dist}/METADATA":
+                f"Metadata-Version: 2.1\nName: {metadata_name or name}\nVersion: {version}\n\n".encode(),
+            f"{dist}/WHEEL":
+                f"Wheel-Version: 1.0\nRoot-Is-Purelib: {pure}\nTag: {tag}\n".encode(),
+        }
+        if native:
+            header = bytearray(64)
+            header[:7] = b"\x7fELF\x02\x01\x01"
+            struct.pack_into("<HHI", header, 16, 3, 62, 1)
+            data["alu_attn/_C.cpython-312-x86_64-linux-gnu.so"] = bytes(header)
+        data.update({member: b"bad" for member in members})
+        if alter:
+            alter(data, dist)
+        records = []
+        for member, value in data.items():
+            encoded = base64.urlsafe_b64encode(hashlib.sha256(value).digest()).decode().rstrip("=")
+            records.append(f"{member},sha256={encoded},{len(value)}")
+        data[f"{dist}/RECORD"] = ("\n".join(records + [f"{dist}/RECORD,,"]) + "\n").encode()
         with zipfile.ZipFile(path, "w") as archive:
-            archive.writestr(
-                f"{distribution}-{version}.dist-info/METADATA",
-                f"Metadata-Version: 2.1\nName: {metadata_name or name}\nVersion: {version}\n\n",
-            )
-            for member in members:
-                archive.writestr(member, "bad")
+            for member, value in data.items():
+                archive.writestr(member, value)
         return {"name": name, "version": version, "file": file, "sha256": lock.sha256(path)}
 
     def write_lock(self):
@@ -184,6 +205,63 @@ class InstallerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "expected an alu_attn wheel"):
             lock.stage_alu(str(self.wheelhouse / other["file"]), other["sha256"],
                            self.root / "wrong-alu")
+
+    def test_wheel_profile_and_internal_tags_are_checked(self):
+        for tag in ("cp311-cp311-linux_x86_64", "cp312-cp312-win_amd64",
+                    "cp312-cp312-manylinux_2_28_aarch64"):
+            with self.subTest(tag=tag):
+                row = self.make_wheel("example", "1.0", tag=tag)
+                with self.assertRaisesRegex(ValueError, "CPython 3.12 Linux"):
+                    lock.wheel_metadata(self.wheelhouse / row["file"])
+        for tag in ("cp38-abi3-manylinux2014_x86_64", "py2.py3-none-any",
+                    "cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64"):
+            row = self.make_wheel("example", "1.0", tag=tag)
+            self.assertEqual(lock.wheel_metadata(self.wheelhouse / row["file"]),
+                             ("example", "1.0"))
+        def alter(data, dist):
+            data[dist + "/WHEEL"] = data[dist + "/WHEEL"].replace(
+                b"py3-none-any", b"cp311-cp311-linux_x86_64")
+        row = self.make_wheel("example", "1.0", alter=alter)
+        with self.assertRaisesRegex(ValueError, "WHEEL tags"):
+            lock.wheel_metadata(self.wheelhouse / row["file"])
+
+    def test_record_tamper_rejected_even_when_outer_hash_is_approved(self):
+        row = self.make_wheel("example", "1.0", members=("example.py",))
+        path = self.wheelhouse / row["file"]
+        with zipfile.ZipFile(path) as original:
+            data = {name: original.read(name) for name in original.namelist()}
+        data["example.py"] = b"BAD"
+        with zipfile.ZipFile(path, "w") as archive:
+            for name, value in data.items():
+                archive.writestr(name, value)
+        row["sha256"] = lock.sha256(path)
+        with self.assertRaisesRegex(ValueError, "RECORD digest mismatch"):
+            lock.stage_one(row, path, self.root / row["file"])
+
+    def test_alu_native_identity_rejects_missing_or_wrong_extension(self):
+        def alter(data, dist):
+            member = next(p for p in data if p.startswith("alu_attn/_C"))
+            data[member] = b"x" * 64
+        row = self.make_wheel("alu-attn", "1.2.3", alter=alter)
+        with self.assertRaisesRegex(ValueError, "ALU extension is not"):
+            lock.stage_alu(str(self.wheelhouse / row["file"]), row["sha256"],
+                           self.root / "invalid-native")
+
+    def test_manifest_cannot_claim_different_filename_identity(self):
+        self.policy["wheels"][0]["file"] = "example-1.0-py3-none-any.whl"
+        with self.assertRaisesRegex(ValueError, "locked filename/identity mismatch"):
+            lock.validate_lock(self.policy)
+
+    def test_lock_generator_accepts_only_explicit_reviewed_exception(self):
+        exception = {"requirement": "triton==3.7.0", "reason": "Synthetic reviewed rationale"}
+        output = self.root / "approved.json"
+        lock.create_lock(self.wheelhouse, output, exception=exception)
+        self.assertEqual(lock.read_lock(output, lock.sha256(output))["torch_triton_exception"],
+                         exception)
+        with self.assertRaises(ValueError):
+            lock.create_lock(self.wheelhouse, self.root / "bad.json",
+                             exception={"requirement": "torch==1", "reason": "Invalid rationale"})
+        self.assertFalse((self.root / "bad.json").exists())
 
     def test_lock_generator_never_overwrites_reviewed_manifest(self):
         path = self.root / "generated.json"
