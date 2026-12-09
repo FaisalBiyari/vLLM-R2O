@@ -289,14 +289,18 @@ for name in ("wvSplitK", "gptq_gemm_rdna2", "gptq_gemm_rdna2_prefill",
 print("vLLM", vllm.__version__, "torch", torch.__version__, "Triton", triton.__version__)
 PY
 
-EXTRAS=(--with-vllm)
+EXTRAS=(--with-vllm --vllm-audit "$REPORT/wheel-audit.json")
+REPORT_WHEELS=("$(basename -- "$WHL")")
 if [[ -n "$ALU_WHL" ]]; then
   log "install and verify the explicitly approved companion"
   printf '%s\n' "$ALU_SHA" > "$REPORT/alu-wheel.sha256"
-  [[ "$(sha256sum -- "$ALU_FILE" | cut -d ' ' -f 1)" == "$ALU_SHA" ]] ||
+  ALU_REPORT="$REPORT/wheels/$(basename -- "$ALU_FILE")"
+  cp -- "$ALU_FILE" "$ALU_REPORT"
+  [[ "$(sha256sum -- "$ALU_REPORT" | cut -d ' ' -f 1)" == "$ALU_SHA" ]] ||
     die "companion changed after staging"
+  REPORT_WHEELS+=("$(basename -- "$ALU_REPORT")")
   run "$VP" -I -c 'from pathlib import Path; import sys; print(f"{Path(sys.argv[1]).resolve().as_uri()} --hash=sha256:{sys.argv[2]}")' \
-    "$ALU_FILE" "$ALU_SHA" > "$STAGE/alu.lock"
+    "$ALU_REPORT" "$ALU_SHA" > "$STAGE/alu.lock"
   pip_install -r "$STAGE/alu.lock"
   run "$VP" -I - <<'PY'
 from vllm.v1.attention.backends.alu_policy import load_native
@@ -305,7 +309,7 @@ if native is None:
     raise RuntimeError(reason)
 print("ALU decode ABI 3, attention integration ABI 1 and capabilities verified")
 PY
-  EXTRAS+=(--with-alu)
+  EXTRAS+=(--with-alu --alu-wheel "$ALU_REPORT" --alu-sha256 "$ALU_SHA")
 else
   echo "ALU not installed. Core R2O only; supply a qualified companion and SHA-256 for full acceleration."
 fi
@@ -313,7 +317,7 @@ check_dependencies "${EXTRAS[@]}" | tee "$REPORT/dependency-check-after.txt"
 run "$VP" -I -m pip --isolated list --format=json > "$REPORT/installed-packages.json"
 (
   cd "$REPORT/wheels"
-  sha256sum -- "$(basename -- "$WHL")" > "$REPORT/SHA256SUMS.txt"
+  sha256sum -- "${REPORT_WHEELS[@]}" > "$REPORT/SHA256SUMS.txt"
 )
 
 # Keep the established activation experience. Resolve SDK paths from the

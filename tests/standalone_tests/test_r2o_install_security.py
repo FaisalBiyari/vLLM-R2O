@@ -263,6 +263,20 @@ class InstallerTests(unittest.TestCase):
                              exception={"requirement": "torch==1", "reason": "Invalid rationale"})
         self.assertFalse((self.root / "bad.json").exists())
 
+    def test_wheelhouse_metadata_closure_does_not_import_wheel(self):
+        row = self.make_wheel("example", "1.0",
+                              members=("example.py",),
+                              alter=lambda data, dist: data.__setitem__(
+                                  dist + "/METADATA",
+                                  b"Metadata-Version: 2.1\nName: example\nVersion: 1.0\nRequires-Dist: missing-package==1.0\n\n"))
+        policy = {"wheels": [row]}
+        distributions = checker.wheelhouse_distributions(policy, self.wheelhouse)
+        with self.assertRaisesRegex(ValueError, "missing missing-package"):
+            checker.check(policy, distributions, [])
+        (self.wheelhouse / row["file"]).write_bytes(b"tampered")
+        with self.assertRaisesRegex(ValueError, "wheelhouse digest mismatch"):
+            checker.wheelhouse_distributions(policy, self.wheelhouse)
+
     def test_lock_generator_never_overwrites_reviewed_manifest(self):
         path = self.root / "generated.json"
         lock.create_lock(self.wheelhouse, path)
@@ -310,6 +324,8 @@ class InstallerTests(unittest.TestCase):
         success = install(target)
         self.assertEqual(success.returncode, 0, success.stderr)
         self.assertEqual((target / "r2o_probe.py").read_bytes(), members["r2o_probe.py"])
+        from importlib.metadata import distributions
+        checker.check_origins([row], list(distributions(path=[str(target)])))
         with (destination / file).open("ab") as stream:
             stream.write(b"tampered")
         other = self.root / "rejected"
@@ -497,6 +513,33 @@ class DependencyTests(unittest.TestCase):
         ]:
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
                 checker.check(self.policy, packages, [])
+
+    def test_requires_python_must_admit_target_interpreter(self):
+        self.torch.requires = []
+        self.torch.metadata["Requires-Python"] = "<3"
+        with self.assertRaisesRegex(ValueError, "Requires-Python"):
+            checker.check(self.policy, self.packages, [])
+
+    def test_installed_origins_reject_wrong_digest_filename_and_url_type(self):
+        row = {"name": "torch", "version": "2.13.0", "file": "torch-2.13.0-py3-none-any.whl",
+               "sha256": "a" * 64}
+        good = {"url": "file:///private/" + row["file"],
+                "archive_info": {"hashes": {"sha256": row["sha256"]},
+                                 "hash": "sha256=" + row["sha256"]}}
+        self.torch.read_text = lambda _: json.dumps(good)
+        checker.check_origins([row], [self.torch])
+        for mutation in ("digest", "filename", "remote", "missing"):
+            with self.subTest(mutation=mutation):
+                changed = json.loads(json.dumps(good))
+                if mutation == "digest":
+                    changed["archive_info"]["hashes"]["sha256"] = "b" * 64
+                elif mutation == "filename":
+                    changed["url"] = "file:///private/other.whl"
+                elif mutation == "remote":
+                    changed["url"] = "https://example.com/" + row["file"]
+                self.torch.read_text = lambda _: None if mutation == "missing" else json.dumps(changed)
+                with self.assertRaisesRegex(ValueError, "origin"):
+                    checker.check_origins([row], [self.torch])
 
     def test_extras_closure_and_direct_url(self):
         self.torch.requires = ['device-lib==1; extra == "device-gfx1030"']
