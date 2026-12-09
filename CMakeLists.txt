@@ -1767,8 +1767,9 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     # gfx1030 (RDNA2) wvSplitK opt-in: when the build is invoked with
     # VLLM_ROCM_GFX1030_WVSPLITK=1, compile the wave32 RDNA2 skinny-GEMM
     # kernels and enable the gfx1030 dispatch. Default OFF = safe no-op.
-    if(DEFINED ENV{VLLM_ROCM_GFX1030_WVSPLITK}
-       AND "$ENV{VLLM_ROCM_GFX1030_WVSPLITK}" STREQUAL "1")
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/r2o_env.cmake)
+    r2o_read_env_bool(VLLM_ROCM_GFX1030_WVSPLITK OFF R2O_BUILD_WVSPLITK)
+    if(R2O_BUILD_WVSPLITK)
       message(STATUS "Enabling gfx1030 (RDNA2) wave32 wvSplitK skinny-GEMM path")
       target_compile_definitions(_rocm_C_skinny PRIVATE "-DVLLM_ROCM_GFX1030_WVSPLITK=1")
     endif()

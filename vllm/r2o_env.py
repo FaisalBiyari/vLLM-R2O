@@ -14,7 +14,7 @@ def read_bool(name: str, default: bool = False) -> bool:
     raw = os.getenv(name)
     if raw is None:
         return default
-    value = raw.strip().lower()
+    value = raw.strip(" \t\n\r\v\f").lower()
     if value in _TRUE:
         return True
     if value in _FALSE:
@@ -24,12 +24,12 @@ def read_bool(name: str, default: bool = False) -> bool:
 
 def read_alu_bool(name: str) -> bool:
     """Preserve the companion convention, including fail-closed disables."""
-    return os.getenv(name, "").strip().lower() not in _FALSE
+    return os.getenv(name, "").strip(" \t\n\r\v\f").lower() not in _FALSE
 
 
 def read_gdn_decode_mode() -> int:
     name = "VLLM_ROCM_GFX1030_GDN_ALU"
-    value = os.getenv(name, "0").strip().lower()
+    value = os.getenv(name, "0").strip(" \t\n\r\v\f").lower()
     if value == "2":
         return 2
     return int(read_bool(name))

@@ -2569,11 +2569,15 @@ def disable_envs_cache() -> None:
 
 def r2o_alu_disabled_reason(component: str) -> str | None:
     """A host opt-in or ALU force request cannot waive these vetoes."""
-    for name in ("ALU_DISABLE", "ALU_PLATFORM_COMPAT_ONLY",
-                 f"ALU_DISABLE_{component}"):
-        if __getattr__(name):
+    module = sys.modules[__name__]
+    for name in (
+        "ALU_DISABLE",
+        "ALU_PLATFORM_COMPAT_ONLY",
+        f"ALU_DISABLE_{component}",
+    ):
+        if getattr(module, name):
             return name
-    if __getattr__("VLLM_BATCH_INVARIANT"):
+    if getattr(module, "VLLM_BATCH_INVARIANT"):
         return "VLLM_BATCH_INVARIANT"
     return None
 

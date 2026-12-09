@@ -39,6 +39,7 @@
 
 #include "q_gemm_rdna2_common.cuh"
 #include "rdna2_graph_keepalive.cuh"
+#include "r2o_env.h"
 
 #if defined(__HIPCC__) && defined(__gfx1030__)
   #define __HIP__RDNA2__
@@ -522,7 +523,7 @@ int compute_split_k(int size_m, int size_n, int size_k) {
   }
 
   static const bool debug_split =
-      std::getenv("VLLM_RDNA2_PREFILL_DEBUG") != nullptr;
+      vllm::rocm::read_env_bool("VLLM_RDNA2_PREFILL_DEBUG");
   if (debug_split) {
     printf("[rdna2_prefill_split] m=%d n=%d k=%d split=%d\n", size_m, size_n,
            size_k, result);

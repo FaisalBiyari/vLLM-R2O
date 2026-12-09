@@ -131,12 +131,13 @@ log "step 8: vLLM requirements (preserves the pinned torch/triton stack)"
 log "step 9: build R2O wheel (WVSPLITK=1, vendored triton_kernels, PYTORCH_ROCM_ARCH=$GPU_ARCH, MAX_JOBS=$MAX_JOBS)"
 cd "$REPO" || die
 export PATH="$VENV/bin:$PATH"
-export VLLM_ROCM_GFX1030_WVSPLITK=1
+# The full installer always builds wvSplitK capability; do not change the
+# operator's runtime A/B setting in this process or its later import checks.
 export TRITON_KERNELS_SRC_DIR="$REPO/vllm/third_party/triton_kernels"
 [ -d "$TRITON_KERNELS_SRC_DIR" ] || die "vendored triton_kernels missing in this clone (repo incomplete?)"
 export PYTORCH_ROCM_ARCH="$GPU_ARCH"
 export MAX_JOBS CCACHE_NOHASHDIR=true
-"$VP" setup.py bdist_wheel -d "$REPO/dist" || die "bdist_wheel (build log above)"
+VLLM_ROCM_GFX1030_WVSPLITK=1 "$VP" setup.py bdist_wheel -d "$REPO/dist" || die "bdist_wheel (build log above)"
 WHL=$(ls -t "$REPO"/dist/vllm-*.whl 2>/dev/null | head -1)
 [ -n "$WHL" ] || die "no wheel produced"
 echo "wheel: $WHL"; sha256sum "$WHL"
