@@ -7,18 +7,18 @@
 #  - Chih-Chieh Yang <chih.chieh.yang@ibm.com>
 #  - Thomas Parnell <tpa@zurich.ibm.com>
 
+import math
+import os
+
 import torch
 
 from vllm import _custom_ops as ops
 from vllm.logger import init_logger
-from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 from .prefix_prefill import context_attention_fwd
 
 logger = init_logger(__name__)
-
-float8_info = torch.finfo(current_platform.fp8_dtype())
 
 
 def has_native_kv_cache_layout(
@@ -37,12 +37,10 @@ def has_native_kv_cache_layout(
     )
 
 
-import math
-import os
-
 _DEFAULT_COMPUTE_BLOCK_SIZE = 32
 
 _MAX_SPLITS = 16
+
 
 def _choose_compute_block_size(physical_block_size: int) -> int:
     """Choose the logical attention tile size inside a physical KV block."""
@@ -51,8 +49,10 @@ def _choose_compute_block_size(physical_block_size: int) -> int:
             return min(block_size, _DEFAULT_COMPUTE_BLOCK_SIZE)
     return 1
 
+
 def _cdiv(x: int, y: int) -> int:
     return (x + y - 1) // y
+
 
 @triton.jit
 def cdiv_fn(x, y):
@@ -102,8 +102,8 @@ def kernel_paged_attention_2d(
     USE_SINKS: tl.constexpr,  # bool
     USE_FP8: tl.constexpr,
     INTERLEAVED_V_PACK_FACTOR: tl.constexpr,
-    FP8_MIN: tl.constexpr = float8_info.min,
-    FP8_MAX: tl.constexpr = float8_info.max,
+    FP8_MIN: tl.constexpr,
+    FP8_MAX: tl.constexpr,
 ):
     seq_idx = tl.program_id(0)
     kv_head_idx = tl.program_id(1)
@@ -387,14 +387,21 @@ def chunked_prefill_paged_decode(
     num_queries_per_kv = num_query_heads // num_kv_heads
     head_size = query.shape[2]
 
+    from vllm.platforms.rocm import (
+        RocmPlatform,
+        on_rdna,
+        use_rocm_custom_paged_attention,
+    )
+
     # Conversion of FP8 Tensor from uint8 storage to
     # appropriate torch.dtype for interpretation by Triton
     if "fp8" in kv_cache_dtype:
-        assert key_cache.dtype in [torch.uint8, current_platform.fp8_dtype()]
-        assert value_cache.dtype in [torch.uint8, current_platform.fp8_dtype()]
+        fp8_dtype = RocmPlatform.fp8_dtype(query.device)
+        assert key_cache.dtype in [torch.uint8, fp8_dtype]
+        assert value_cache.dtype in [torch.uint8, fp8_dtype]
 
         if kv_cache_dtype in ("fp8", "fp8_e4m3"):
-            target_dtype = current_platform.fp8_dtype()
+            target_dtype = fp8_dtype
         elif kv_cache_dtype == "fp8_e5m2":
             target_dtype = torch.float8_e5m2
         else:
@@ -408,8 +415,6 @@ def chunked_prefill_paged_decode(
 
     num_queries_per_kv_padded = max(triton.next_power_of_2(num_queries_per_kv), 16)
 
-    from vllm.platforms.rocm import on_rdna, use_rocm_custom_paged_attention
-
     use_custom = use_rocm_custom_paged_attention(
         query.dtype,
         head_size,
@@ -420,6 +425,7 @@ def chunked_prefill_paged_decode(
         kv_cache_dtype,
         alibi_slopes,
         sinks,
+        device=query.device,
     )
     has_native_layout = has_native_kv_cache_layout(key_cache, value_cache)
     # Force Triton for non-standard blocks like Qwen3's 544 and for
@@ -499,7 +505,7 @@ def chunked_prefill_paged_decode(
         else:
             processed_block_table = block_table.to(torch.int32)
 
-        from vllm.platforms.rocm import on_gfx1x
+        from vllm.platforms.rocm import on_gfx1x, on_gfx1030
 
         # R2O: Upstream PR #45916 enables split-KV on gfx11xx/gfx12xx.
         #
@@ -507,16 +513,9 @@ def chunked_prefill_paged_decode(
         # opt-in.  Standalone validation on this host showed numerical
         # agreement with the existing non-split Triton kernel and a large
         # long-context decode speedup.
-        experimental_gfx1030_splitkv = False
-
-        if os.getenv("VLLM_ROCM_GFX1030_SPLITKV", "0") == "1":
-            try:
-                props = torch.cuda.get_device_properties(torch.cuda.current_device())
-                experimental_gfx1030_splitkv = (
-                    getattr(props, "gcnArchName", "") == "gfx1030"
-                )
-            except Exception:
-                experimental_gfx1030_splitkv = False
+        experimental_gfx1030_splitkv = os.getenv(
+            "VLLM_ROCM_GFX1030_SPLITKV", "0"
+        ) == "1" and on_gfx1030(query.device)
 
         if experimental_gfx1030_splitkv:
             logger.warning_once(
@@ -524,7 +523,7 @@ def chunked_prefill_paged_decode(
                 "This configuration is not supported by upstream vLLM."
             )
 
-        splitkv_arch_supported = on_gfx1x() or experimental_gfx1030_splitkv
+        splitkv_arch_supported = on_gfx1x(query.device) or experimental_gfx1030_splitkv
 
         use_splitkv_decode = (
             splitkv_arch_supported
@@ -559,59 +558,64 @@ def chunked_prefill_paged_decode(
         # avoids bad decode output on gfx12 with Triton buffer ops (#62697).
         launch_kwargs: dict[str, int] = {}
         tile_size = TRITON_BLOCK_SIZE * triton.next_power_of_2(head_size)
-        if on_rdna() and (TRITON_BLOCK_SIZE >= 32 or tile_size >= 4096):
+        if on_rdna(query.device) and (TRITON_BLOCK_SIZE >= 32 or tile_size >= 4096):
             num_warps = 16 if tile_size >= 8192 else 8 if tile_size >= 4096 else 4
             launch_kwargs = {"num_warps": num_warps, "num_stages": 1}
 
-        kernel_paged_attention_2d[
-            (
-                num_seqs,
-                num_kv_heads,
+        output_info = torch.finfo(output.dtype)
+        with torch.cuda.device(query.device):
+            kernel_paged_attention_2d[
+                (
+                    num_seqs,
+                    num_kv_heads,
+                )
+            ](
+                output_ptr=output,
+                query_ptr=query,
+                key_cache_ptr=key_cache,
+                value_cache_ptr=value_cache,
+                sink_ptr=sinks,
+                block_tables_ptr=processed_block_table,
+                seq_lens_ptr=seq_lens,
+                alibi_slopes_ptr=alibi_slopes,
+                scale=sm_scale,
+                k_scale=k_scale,
+                v_scale=v_scale,
+                out_scale_inv=1.0 / output_scale if output_scale is not None else 1.0,
+                num_query_heads=num_query_heads,
+                num_queries_per_kv=num_queries_per_kv,
+                num_queries_per_kv_padded=num_queries_per_kv_padded,
+                block_table_stride=processed_block_table.stride(0),
+                query_stride_0=query.stride(0),
+                query_stride_1=query.stride(1),
+                output_stride_0=output.stride(0),
+                output_stride_1=output.stride(1),
+                BLOCK_SIZE=TRITON_BLOCK_SIZE,
+                PHYSICAL_BLOCK_SIZE=real_block_size,
+                HEAD_SIZE=head_size,
+                HEAD_SIZE_PADDED=triton.next_power_of_2(head_size),
+                USE_ALIBI_SLOPES=use_alibi_slopes,
+                SLIDING_WINDOW=sliding_window,
+                x=key_cache.shape[4],
+                stride_k_cache_0=key_cache.stride(0),
+                stride_k_cache_1=key_cache.stride(1),
+                stride_k_cache_2=key_cache.stride(2),
+                stride_k_cache_3=key_cache.stride(3),
+                stride_k_cache_4=key_cache.stride(4),
+                stride_v_cache_0=value_cache.stride(0),
+                stride_v_cache_1=value_cache.stride(1),
+                stride_v_cache_2=value_cache.stride(2),
+                stride_v_cache_3=value_cache.stride(3),
+                filter_by_query_len=True,
+                query_start_len_ptr=query_start_loc,
+                USE_SINKS=sinks is not None,
+                USE_FP8=output_scale is not None,
+                INTERLEAVED_V_PACK_FACTOR=interleaved_v_pack_factor,
+                FP8_MIN=output_info.min,
+                FP8_MAX=output_info.max,
+                **launch_kwargs,
             )
-        ](
-            output_ptr=output,
-            query_ptr=query,
-            key_cache_ptr=key_cache,
-            value_cache_ptr=value_cache,
-            sink_ptr=sinks,
-            block_tables_ptr=processed_block_table,
-            seq_lens_ptr=seq_lens,
-            alibi_slopes_ptr=alibi_slopes,
-            scale=sm_scale,
-            k_scale=k_scale,
-            v_scale=v_scale,
-            out_scale_inv=1.0 / output_scale if output_scale is not None else 1.0,
-            num_query_heads=num_query_heads,
-            num_queries_per_kv=num_queries_per_kv,
-            num_queries_per_kv_padded=num_queries_per_kv_padded,
-            block_table_stride=processed_block_table.stride(0),
-            query_stride_0=query.stride(0),
-            query_stride_1=query.stride(1),
-            output_stride_0=output.stride(0),
-            output_stride_1=output.stride(1),
-            BLOCK_SIZE=TRITON_BLOCK_SIZE,
-            PHYSICAL_BLOCK_SIZE=real_block_size,
-            HEAD_SIZE=head_size,
-            HEAD_SIZE_PADDED=triton.next_power_of_2(head_size),
-            USE_ALIBI_SLOPES=use_alibi_slopes,
-            SLIDING_WINDOW=sliding_window,
-            x=key_cache.shape[4],
-            stride_k_cache_0=key_cache.stride(0),
-            stride_k_cache_1=key_cache.stride(1),
-            stride_k_cache_2=key_cache.stride(2),
-            stride_k_cache_3=key_cache.stride(3),
-            stride_k_cache_4=key_cache.stride(4),
-            stride_v_cache_0=value_cache.stride(0),
-            stride_v_cache_1=value_cache.stride(1),
-            stride_v_cache_2=value_cache.stride(2),
-            stride_v_cache_3=value_cache.stride(3),
-            filter_by_query_len=True,
-            query_start_len_ptr=query_start_loc,
-            USE_SINKS=sinks is not None,
-            USE_FP8=output_scale is not None,
-            INTERLEAVED_V_PACK_FACTOR=interleaved_v_pack_factor,
-            **launch_kwargs,
-        )
+
 
 @triton.jit
 def kernel_paged_attention_2d_splitkv(
@@ -1025,6 +1029,9 @@ def paged_attention_2d_splitkv_decode(
             block_size,
             max_seq_len,
             max_num_splits,
+            num_sms=torch.cuda.get_device_properties(
+                query.device
+            ).multi_processor_count,
         )
 
     if actual_max_splits <= 0:
@@ -1036,51 +1043,55 @@ def paged_attention_2d_splitkv_decode(
         )
 
     if actual_max_splits == 1:
-        kernel_paged_attention_2d[(batch_size, num_kv_heads)](
-            output_ptr=output,
-            query_ptr=query,
-            key_cache_ptr=key_cache,
-            value_cache_ptr=value_cache,
-            sink_ptr=None,
-            block_tables_ptr=block_tables,
-            seq_lens_ptr=seq_lens,
-            alibi_slopes_ptr=None,
-            scale=scale,
-            k_scale=1.0,
-            v_scale=1.0,
-            out_scale_inv=1.0,
-            num_query_heads=num_query_heads,
-            num_queries_per_kv=num_queries_per_kv,
-            num_queries_per_kv_padded=num_queries_per_kv_padded,
-            block_table_stride=block_tables.stride(0),
-            query_stride_0=query.stride(0),
-            query_stride_1=query.stride(1),
-            output_stride_0=output.stride(0),
-            output_stride_1=output.stride(1),
-            BLOCK_SIZE=block_size,
-            PHYSICAL_BLOCK_SIZE=physical_block_size,
-            HEAD_SIZE=head_size,
-            HEAD_SIZE_PADDED=head_size_padded,
-            USE_ALIBI_SLOPES=False,
-            SLIDING_WINDOW=0,
-            x=x,
-            stride_k_cache_0=key_cache.stride(0),
-            stride_k_cache_1=key_cache.stride(1),
-            stride_k_cache_2=key_cache.stride(2),
-            stride_k_cache_3=key_cache.stride(3),
-            stride_k_cache_4=key_cache.stride(4),
-            stride_v_cache_0=value_cache.stride(0),
-            stride_v_cache_1=value_cache.stride(1),
-            stride_v_cache_2=value_cache.stride(2),
-            stride_v_cache_3=value_cache.stride(3),
-            filter_by_query_len=filter_by_query_len,
-            query_start_len_ptr=query_start_loc,
-            USE_SINKS=False,
-            USE_FP8=False,
-            # Standard [page, head, dim, token] V layout is stride-based.
-            # A positive pack factor selects the interleaved addressing path.
-            INTERLEAVED_V_PACK_FACTOR=0,
-        )
+        output_info = torch.finfo(output.dtype)
+        with torch.cuda.device(query.device):
+            kernel_paged_attention_2d[(batch_size, num_kv_heads)](
+                output_ptr=output,
+                query_ptr=query,
+                key_cache_ptr=key_cache,
+                value_cache_ptr=value_cache,
+                sink_ptr=None,
+                block_tables_ptr=block_tables,
+                seq_lens_ptr=seq_lens,
+                alibi_slopes_ptr=None,
+                scale=scale,
+                k_scale=1.0,
+                v_scale=1.0,
+                out_scale_inv=1.0,
+                num_query_heads=num_query_heads,
+                num_queries_per_kv=num_queries_per_kv,
+                num_queries_per_kv_padded=num_queries_per_kv_padded,
+                block_table_stride=block_tables.stride(0),
+                query_stride_0=query.stride(0),
+                query_stride_1=query.stride(1),
+                output_stride_0=output.stride(0),
+                output_stride_1=output.stride(1),
+                BLOCK_SIZE=block_size,
+                PHYSICAL_BLOCK_SIZE=physical_block_size,
+                HEAD_SIZE=head_size,
+                HEAD_SIZE_PADDED=head_size_padded,
+                USE_ALIBI_SLOPES=False,
+                SLIDING_WINDOW=0,
+                x=x,
+                stride_k_cache_0=key_cache.stride(0),
+                stride_k_cache_1=key_cache.stride(1),
+                stride_k_cache_2=key_cache.stride(2),
+                stride_k_cache_3=key_cache.stride(3),
+                stride_k_cache_4=key_cache.stride(4),
+                stride_v_cache_0=value_cache.stride(0),
+                stride_v_cache_1=value_cache.stride(1),
+                stride_v_cache_2=value_cache.stride(2),
+                stride_v_cache_3=value_cache.stride(3),
+                filter_by_query_len=filter_by_query_len,
+                query_start_len_ptr=query_start_loc,
+                USE_SINKS=False,
+                USE_FP8=False,
+                # Standard [page, head, dim, token] V layout is stride-based.
+                # A positive pack factor selects the interleaved addressing path.
+                INTERLEAVED_V_PACK_FACTOR=0,
+                FP8_MIN=output_info.min,
+                FP8_MAX=output_info.max,
+            )
         return output
 
     # In practice the intermediate buffers should be pre-allocated,
@@ -1099,68 +1110,72 @@ def paged_attention_2d_splitkv_decode(
             dtype=torch.float32,
         )
 
-    kernel_paged_attention_2d_splitkv[(batch_size, num_kv_heads, actual_max_splits)](
-        mid_out,
-        mid_lse,
-        query,
-        key_cache,
-        value_cache,
-        block_tables,
-        seq_lens,
-        scale,
-        num_query_heads=num_query_heads,
-        num_queries_per_kv=num_queries_per_kv,
-        num_queries_per_kv_padded=num_queries_per_kv_padded,
-        block_table_stride=block_tables.stride(0),
-        query_stride_0=query.stride(0),
-        query_stride_1=query.stride(1),
-        mid_out_stride_0=mid_out.stride(0),
-        mid_out_stride_1=mid_out.stride(1),
-        mid_out_stride_2=mid_out.stride(2),
-        mid_lse_stride_0=mid_lse.stride(0),
-        mid_lse_stride_1=mid_lse.stride(1),
-        mid_lse_stride_2=mid_lse.stride(2),
-        BLOCK_SIZE=block_size,
-        PHYSICAL_BLOCK_SIZE=physical_block_size,
-        HEAD_SIZE=head_size,
-        HEAD_SIZE_PADDED=head_size_padded,
-        x=x,
-        stride_k_cache_0=key_cache.stride(0),
-        stride_k_cache_1=key_cache.stride(1),
-        stride_k_cache_2=key_cache.stride(2),
-        stride_k_cache_3=key_cache.stride(3),
-        stride_k_cache_4=key_cache.stride(4),
-        stride_v_cache_0=value_cache.stride(0),
-        stride_v_cache_1=value_cache.stride(1),
-        stride_v_cache_2=value_cache.stride(2),
-        stride_v_cache_3=value_cache.stride(3),
-        filter_by_query_len=filter_by_query_len,
-        query_start_len_ptr=query_start_loc,
-        num_warps=4,
-        num_stages=1,
-        waves_per_eu=1,
-    )
-    kernel_paged_attention_2d_splitkv_reduce[(batch_size, num_query_heads)](
-        output,
-        mid_out,
-        mid_lse,
-        seq_lens,
-        output.stride(0),
-        output.stride(1),
-        mid_out.stride(0),
-        mid_out.stride(1),
-        mid_out.stride(2),
-        mid_lse.stride(0),
-        mid_lse.stride(1),
-        mid_lse.stride(2),
-        BLOCK_SIZE=block_size,
-        HEAD_SIZE=head_size,
-        HEAD_SIZE_PADDED=head_size_padded,
-        MAX_NUM_SPLITS=actual_max_splits,
-        filter_by_query_len=filter_by_query_len,
-        query_start_len_ptr=query_start_loc,
-        num_warps=4,
-        num_stages=1,
-        waves_per_eu=1,
-    )
+    with torch.cuda.device(query.device):
+        kernel_paged_attention_2d_splitkv[
+            (batch_size, num_kv_heads, actual_max_splits)
+        ](
+            mid_out,
+            mid_lse,
+            query,
+            key_cache,
+            value_cache,
+            block_tables,
+            seq_lens,
+            scale,
+            num_query_heads=num_query_heads,
+            num_queries_per_kv=num_queries_per_kv,
+            num_queries_per_kv_padded=num_queries_per_kv_padded,
+            block_table_stride=block_tables.stride(0),
+            query_stride_0=query.stride(0),
+            query_stride_1=query.stride(1),
+            mid_out_stride_0=mid_out.stride(0),
+            mid_out_stride_1=mid_out.stride(1),
+            mid_out_stride_2=mid_out.stride(2),
+            mid_lse_stride_0=mid_lse.stride(0),
+            mid_lse_stride_1=mid_lse.stride(1),
+            mid_lse_stride_2=mid_lse.stride(2),
+            BLOCK_SIZE=block_size,
+            PHYSICAL_BLOCK_SIZE=physical_block_size,
+            HEAD_SIZE=head_size,
+            HEAD_SIZE_PADDED=head_size_padded,
+            x=x,
+            stride_k_cache_0=key_cache.stride(0),
+            stride_k_cache_1=key_cache.stride(1),
+            stride_k_cache_2=key_cache.stride(2),
+            stride_k_cache_3=key_cache.stride(3),
+            stride_k_cache_4=key_cache.stride(4),
+            stride_v_cache_0=value_cache.stride(0),
+            stride_v_cache_1=value_cache.stride(1),
+            stride_v_cache_2=value_cache.stride(2),
+            stride_v_cache_3=value_cache.stride(3),
+            filter_by_query_len=filter_by_query_len,
+            query_start_len_ptr=query_start_loc,
+            num_warps=4,
+            num_stages=1,
+            waves_per_eu=1,
+        )
+    with torch.cuda.device(query.device):
+        kernel_paged_attention_2d_splitkv_reduce[(batch_size, num_query_heads)](
+            output,
+            mid_out,
+            mid_lse,
+            seq_lens,
+            output.stride(0),
+            output.stride(1),
+            mid_out.stride(0),
+            mid_out.stride(1),
+            mid_out.stride(2),
+            mid_lse.stride(0),
+            mid_lse.stride(1),
+            mid_lse.stride(2),
+            BLOCK_SIZE=block_size,
+            HEAD_SIZE=head_size,
+            HEAD_SIZE_PADDED=head_size_padded,
+            MAX_NUM_SPLITS=actual_max_splits,
+            filter_by_query_len=filter_by_query_len,
+            query_start_len_ptr=query_start_loc,
+            num_warps=4,
+            num_stages=1,
+            waves_per_eu=1,
+        )
     return output

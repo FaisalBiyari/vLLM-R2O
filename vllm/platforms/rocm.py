@@ -19,6 +19,7 @@ from vllm.v1.attention.backends.alu_policy import AluLayerConfig, layer_reason
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from .interface import DeviceCapability, Platform, PlatformEnum, in_wsl
+from .rocm_arch import get_gcn_arch, refresh_gcn_arches
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -177,65 +178,11 @@ def with_amdsmi_context(fn):
 
 
 @with_amdsmi_context
-def _query_gcn_arch_from_amdsmi() -> str:
-    """Query GCN arch from amdsmi. Raises if not available."""
-    handles = amdsmi_get_processor_handles()
-    if handles:
-        asic_info = amdsmi_get_gpu_asic_info(handles[0])
-        # Use target_graphics_version which contains the gfx name
-        # e.g., 'gfx942' for MI300X/MI325X
-        target_gfx = asic_info.get("target_graphics_version", "")
-        if target_gfx:
-            return target_gfx
-    raise RuntimeError("amdsmi did not return valid GCN arch")
-
-
-@with_amdsmi_context
 def _query_total_memory_from_amdsmi(physical_device_id: int) -> int:
     """Query total VRAM (bytes) from amdsmi. Raises if not available."""
     handles = amdsmi_get_processor_handles()
     handle = handles[physical_device_id]
     return amdsmi_get_gpu_memory_total(handle, AmdSmiMemoryType.VRAM)
-
-
-def _get_gcn_arch() -> str:
-    """Get GCN arch via amdsmi (no CUDA init), fallback to torch.cuda.
-    Called once at module level; result stored in _GCN_ARCH.
-    """
-    try:
-        return _query_gcn_arch_from_amdsmi()
-    except Exception as e:
-        logger.debug("Failed to get GCN arch via amdsmi: %s", e)
-    # Ultimate fallback: use torch.cuda (will initialize CUDA)
-    return torch.cuda.get_device_properties("cuda").gcnArchName
-
-
-# Resolve once at module load. Uses amdsmi (no CUDA init) so Ray workers
-# can still set CUDA_VISIBLE_DEVICES after import.
-# These are plain Python bools — fully torch.compile/Dynamo safe.
-_GCN_ARCH = _get_gcn_arch()
-
-
-_ON_GFX1030 = "gfx1030" in _GCN_ARCH
-
-_ON_GFX1X = any(arch in _GCN_ARCH for arch in ["gfx11", "gfx12"])
-_ON_GFX11 = "gfx11" in _GCN_ARCH
-_ON_GFX1100 = "gfx1100" in _GCN_ARCH
-_ON_GFX1151 = "gfx1151" in _GCN_ARCH
-_ON_GFX115X = "gfx115" in _GCN_ARCH
-_ON_GFX1201 = "gfx1201" in _GCN_ARCH
-_ON_GFX12X = any(arch in _GCN_ARCH for arch in ["gfx12"])
-_ON_MI3XX = any(arch in _GCN_ARCH for arch in ["gfx942", "gfx950"])
-_ON_GFX9 = any(arch in _GCN_ARCH for arch in ["gfx90a", "gfx942", "gfx950"])
-_ON_GFX90A = "gfx90a" in _GCN_ARCH
-_ON_GFX942 = "gfx942" in _GCN_ARCH
-_ON_GFX950 = "gfx950" in _GCN_ARCH
-_ON_GFX1250 = "gfx1250" in _GCN_ARCH
-
-_ON_CDNA = any(arch in _GCN_ARCH for arch in ["gfx9", "gfx1250"])
-# RDNA = gfx11/gfx12 minus the CDNA-classified gfx1250.
-_ON_RDNA = _ON_GFX1X and not _ON_CDNA
-_ON_RDNA4 = any(arch in _GCN_ARCH for arch in ["gfx1200", "gfx1201"])
 
 
 def _capability_from_gcn_arch(gcn_arch: str) -> tuple[int, int] | None:
@@ -309,72 +256,75 @@ def _capability_from_gcn_arch(gcn_arch: str) -> tuple[int, int] | None:
     return (major, minor)
 
 
-def on_gfx1030() -> bool:
-    return _ON_GFX1030
+def on_gfx1030(device: int | str | torch.device | None = None) -> bool:
+    return get_gcn_arch(device) == "gfx1030"
 
 
-def on_gfx1x() -> bool:
-    return _ON_GFX1X and not _ON_CDNA
+def on_gfx1x(device: int | str | torch.device | None = None) -> bool:
+    arch = get_gcn_arch(device)
+    return arch.startswith(("gfx11", "gfx12")) and arch != "gfx1250"
 
 
 def on_gfx11() -> bool:
-    return _ON_GFX11
+    return get_gcn_arch().startswith("gfx11")
 
 
 def on_gfx1100() -> bool:
-    return _ON_GFX1100
+    return get_gcn_arch() == "gfx1100"
 
 
 def on_gfx1151() -> bool:
-    return _ON_GFX1151
+    return get_gcn_arch() == "gfx1151"
 
 
 def on_gfx115x() -> bool:
-    return _ON_GFX115X
+    return get_gcn_arch().startswith("gfx115")
 
 
 def on_gfx1201() -> bool:
-    return _ON_GFX1201
+    return get_gcn_arch() == "gfx1201"
 
 
 def on_gfx12x() -> bool:
-    return _ON_GFX12X and not _ON_CDNA
+    arch = get_gcn_arch()
+    return arch.startswith("gfx12") and arch != "gfx1250"
 
 
 def on_gfx1250() -> bool:
-    return _ON_GFX1250
+    return get_gcn_arch() == "gfx1250"
 
 
 def on_rdna4() -> bool:
-    return _ON_RDNA4
+    return get_gcn_arch() in ("gfx1200", "gfx1201")
 
 
 def on_mi3xx() -> bool:
-    return _ON_MI3XX
+    return get_gcn_arch() in ("gfx942", "gfx950")
 
 
 def on_gfx9() -> bool:
-    return _ON_GFX9
+    return get_gcn_arch() in ("gfx90a", "gfx942", "gfx950")
 
 
 def on_gfx90a() -> bool:
-    return _ON_GFX90A
+    return get_gcn_arch() == "gfx90a"
 
 
 def on_gfx942() -> bool:
-    return _ON_GFX942
+    return get_gcn_arch() == "gfx942"
 
 
 def on_gfx950() -> bool:
-    return _ON_GFX950
+    return get_gcn_arch() == "gfx950"
 
 
 def on_cdna() -> bool:
-    return _ON_CDNA
+    arch = get_gcn_arch()
+    return arch.startswith("gfx9") or arch == "gfx1250"
 
 
-def on_rdna() -> bool:
-    return _ON_RDNA
+def on_rdna(device: int | str | torch.device | None = None) -> bool:
+    return on_gfx1x(device)
 
 
 def get_cdna_version() -> int:
@@ -467,7 +417,6 @@ if torch.version.hip:
     os.environ.setdefault("NCCL_RAS_ENABLE", "0")
 
 
-@cache
 def use_rocm_custom_paged_attention(
     qtype: torch.dtype,
     head_size: int,
@@ -478,10 +427,12 @@ def use_rocm_custom_paged_attention(
     kv_cache_dtype: str,
     alibi_slopes: torch.Tensor | None = None,
     sinks: torch.Tensor | None = None,
+    device: torch.device | None = None,
 ) -> bool:
     # custom paged attn always supported on V0. On V1, requires sliding window
     # disabled due to observed numerical discrepancy.
-    if on_cdna():
+    # Match the native __HIP__GFX9__ implementations; CDNA5 is not one of them.
+    if get_gcn_arch(device) in ("gfx90a", "gfx942", "gfx950"):
         return (
             (sliding_window == 0 or sliding_window == (-1, -1))
             and (qtype == torch.half or qtype == torch.bfloat16)
@@ -494,7 +445,7 @@ def use_rocm_custom_paged_attention(
 
     else:
         return (
-            _ON_GFX1X
+            on_gfx1x(device)
             and (sliding_window == 0 or sliding_window == (-1, -1))
             and (qtype == torch.half or qtype == torch.bfloat16)
             and head_size == 128
@@ -507,7 +458,6 @@ def use_rocm_custom_paged_attention(
         )
 
 
-@cache
 def flash_attn_triton_available() -> bool:
     if not on_gfx1x():
         return False
@@ -651,16 +601,14 @@ def _get_invalid_reasons(
     )
     if backend_class.get_name() == "ALU_ATTN":
         reason = layer_reason(
-            alu_layer_config, attn_selector_config.head_size,
+            alu_layer_config,
+            attn_selector_config.head_size,
             attn_selector_config.dtype,
         )
         if reason:
             invalid_reasons.append(reason)
     if alu_layer_config is not None:
-        if (
-            alu_layer_config.use_alibi_sqrt
-            and not backend_class.supports_alibi_sqrt()
-        ):
+        if alu_layer_config.use_alibi_sqrt and not backend_class.supports_alibi_sqrt():
             invalid_reasons.append("ALiBi sqrt not supported")
         if (
             alu_layer_config.chunk_lookback != -1
@@ -864,7 +812,7 @@ class RocmPlatform(Platform):
         *,
         alu_layer_config: AluLayerConfig | None = None,
     ) -> str:
-        device_capability = cls.get_device_capability()
+        device_capability = cls.get_device_capability(device_id=None)
         assert device_capability is not None
 
         # First try checking just the selected backend, if there is one.
@@ -1073,7 +1021,7 @@ class RocmPlatform(Platform):
             MLAPrefillBackendEnum,
         )
 
-        device_capability = cls.get_device_capability()
+        device_capability = cls.get_device_capability(device_id=None)
         all_invalid_reasons: dict[str, list[str]] = {}
         for backend_enum in (
             MLAPrefillBackendEnum.ROCM_AITER_FA,
@@ -1112,25 +1060,26 @@ class RocmPlatform(Platform):
     def set_device(cls, device: torch.device) -> None:
         """Set the device for the current platform."""
         torch.cuda.set_device(device)
+        refresh_gcn_arches()
 
     @classmethod
     def manual_seed_all(cls, seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
     @classmethod
-    @lru_cache(maxsize=8)
-    def get_device_capability(cls, device_id: int = 0) -> DeviceCapability | None:
-        cap = _capability_from_gcn_arch(_GCN_ARCH)
+    def get_device_capability(
+        cls, device_id: int | None = 0
+    ) -> DeviceCapability | None:
+        arch = get_gcn_arch(device_id)
+        cap = _capability_from_gcn_arch(arch)
         if cap is not None:
             return DeviceCapability(major=cap[0], minor=cap[1])
 
         logger.warning_once(
-            "Could not derive device capability from GCN arch '%s', "
-            "falling back to torch.cuda (this will initialize CUDA).",
-            _GCN_ARCH,
+            "Could not determine the ROCm architecture of visible device %s.",
+            device_id,
         )
-        major, minor = torch.cuda.get_device_capability(device_id)
-        return DeviceCapability(major=major, minor=minor)
+        return None
 
     @classmethod
     @with_amdsmi_context
@@ -1352,20 +1301,20 @@ class RocmPlatform(Platform):
 
     @classmethod
     def supports_mx(cls) -> bool:
-        return any(gfx in _GCN_ARCH for gfx in ["gfx95", "gfx1250"])
+        arch = get_gcn_arch()
+        return arch.startswith("gfx95") or arch == "gfx1250"
 
     @classmethod
     def supports_fp8(cls) -> bool:
         return on_cdna() or on_rdna()
 
     @classmethod
-    def is_fp8_fnuz(cls) -> bool:
-        # only device 0 is checked, this assumes MI300 platforms are homogeneous
-        return "gfx94" in _GCN_ARCH
+    def is_fp8_fnuz(cls, device: int | str | torch.device | None = None) -> bool:
+        return get_gcn_arch(device).startswith("gfx94")
 
     @classmethod
-    def fp8_dtype(cls) -> torch.dtype:
-        if cls.is_fp8_fnuz():
+    def fp8_dtype(cls, device: int | str | torch.device | None = None) -> torch.dtype:
+        if cls.is_fp8_fnuz(device):
             return torch.float8_e4m3fnuz
         else:
             return torch.float8_e4m3fn
@@ -1374,12 +1323,9 @@ class RocmPlatform(Platform):
     def use_custom_allreduce(cls) -> bool:
         # Preserve the host opt-in for QuickReduce. The communicator separately
         # agrees its ABI/topology; legacy custom AR cannot bypass that policy.
-        if (
-            "gfx1030" in _GCN_ARCH
-            and (
-                os.getenv("VLLM_ROCM_GFX1030_CUSTOM_AR", "0") == "1"
-                or os.getenv("VLLM_ROCM_GFX1030_QUICK_REDUCE", "0") == "1"
-            )
+        if on_gfx1030() and (
+            os.getenv("VLLM_ROCM_GFX1030_CUSTOM_AR", "0") == "1"
+            or os.getenv("VLLM_ROCM_GFX1030_QUICK_REDUCE", "0") == "1"
         ):
             logger.warning_once(
                 "gfx1030 optional collectives requested; QuickReduce requires "
@@ -1388,7 +1334,7 @@ class RocmPlatform(Platform):
             return True
 
         # Upstream default: MI300 series only.
-        return any(gfx in _GCN_ARCH for gfx in ["gfx94", "gfx95"])
+        return get_gcn_arch().startswith(("gfx94", "gfx95"))
 
     @classmethod
     def opaque_attention_op(cls) -> bool:
@@ -1396,7 +1342,7 @@ class RocmPlatform(Platform):
 
     @classmethod
     def is_navi(cls) -> bool:
-        return "gfx1" in _GCN_ARCH
+        return get_gcn_arch().startswith("gfx1")
 
     @classmethod
     def enable_multi_stream_overlap(

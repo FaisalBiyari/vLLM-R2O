@@ -4,6 +4,7 @@
 # The kernels in this file are adapted from LightLLM's context_attention_fwd:
 # https://github.com/ModelTC/lightllm/blob/main/lightllm/models/llama/triton_kernel/context_flashattention_nopad.py
 
+from contextlib import nullcontext
 from typing import Any
 
 import torch
@@ -17,7 +18,6 @@ NUM_WARPS = 4 if current_platform.is_rocm() else 8
 
 # To check compatibility
 IS_TURING = current_platform.get_device_capability() == (7, 5)
-float8_info = torch.finfo(current_platform.fp8_dtype())
 
 
 # Here's an example autotuner config for this kernel. This config does provide
@@ -174,12 +174,12 @@ def _fwd_kernel(
     SKIP_DECODE: tl.constexpr,
     USE_SINKS: tl.constexpr,
     USE_FP8: tl.constexpr,
+    FP8_MIN: tl.constexpr,
+    FP8_MAX: tl.constexpr,
     CAUSAL: tl.constexpr = True,
     MAX_Q_LEN: tl.constexpr = 0,
     INTERLEAVED_V_PACK_FACTOR: tl.constexpr = 0,
     MAX_CTX_LEN: tl.constexpr = 0,
-    FP8_MIN: tl.constexpr = float8_info.min,
-    FP8_MAX: tl.constexpr = float8_info.max,
     # When True, the current-chunk K/V are not provided as dense tensors
     # (`K`/`V` are unused placeholders); instead they are read back from the
     # paged KV cache. This supports layers that re-attend an already-cached
@@ -845,11 +845,17 @@ def context_attention_fwd(
     # Conversion of FP8 Tensor from uint8 storage to
     # appropriate torch.dtype for interpretation by Triton
     if "fp8" in kv_cache_dtype:
-        assert k_cache.dtype in [torch.uint8, current_platform.fp8_dtype()]
-        assert v_cache.dtype in [torch.uint8, current_platform.fp8_dtype()]
+        if current_platform.is_rocm():
+            from vllm.platforms.rocm import RocmPlatform
+
+            fp8_dtype = RocmPlatform.fp8_dtype(q.device)
+        else:
+            fp8_dtype = current_platform.fp8_dtype()
+        assert k_cache.dtype in [torch.uint8, fp8_dtype]
+        assert v_cache.dtype in [torch.uint8, fp8_dtype]
 
         if kv_cache_dtype in ("fp8", "fp8_e4m3"):
-            target_dtype = current_platform.fp8_dtype()
+            target_dtype = fp8_dtype
         elif kv_cache_dtype == "fp8_e5m2":
             target_dtype = torch.float8_e5m2
         else:
@@ -927,56 +933,58 @@ def context_attention_fwd(
         BLOCK = BASE_BLOCK // 2 if q_dtype_is_f32 else BASE_BLOCK
         # batch, head,
         grid = (batch, head, triton.cdiv(max_input_len, BLOCK))
-        _fwd_kernel_alibi[grid](
-            q,
-            k,
-            v,
-            k_cache,
-            v_cache,
-            b_loc,
-            sm_scale,
-            k_scale,
-            v_scale,
-            b_start_loc,
-            b_seq_len,
-            alibi_slopes,
-            v_cache.shape[3],
-            k_cache.shape[4],
-            o,
-            b_loc.stride(0),
-            b_loc.stride(1),
-            q.stride(0),
-            q.stride(1),
-            q.stride(2),
-            k.stride(0),
-            k.stride(1),
-            k.stride(2),
-            v.stride(0),
-            v.stride(1),
-            v.stride(2),
-            o.stride(0),
-            o.stride(1),
-            o.stride(2),
-            k_cache.stride(0),
-            k_cache.stride(1),
-            k_cache.stride(2),
-            k_cache.stride(3),
-            k_cache.stride(4),  # [num_blocks, num_kv_heads, head_size/x, block_size, x]
-            v_cache.stride(0),
-            v_cache.stride(1),
-            v_cache.stride(2),
-            v_cache.stride(3),  # [num_blocks, num_kv_heads, head_size, block_size]
-            num_queries_per_kv=num_queries_per_kv,
-            IN_PRECISION=IN_PRECISION,
-            BLOCK_M=BLOCK,
-            BLOCK_DMODEL=Lk,
-            BLOCK_DMODEL_PADDED=Lk_padded,
-            BLOCK_N=BLOCK,
-            SKIP_DECODE=skip_decode,
-            INTERLEAVED_V_PACK_FACTOR=interleaved_v_pack_factor,
-            num_warps=NUM_WARPS,
-            num_stages=1,
-        )
+        with torch.cuda.device(q.device) if q.is_cuda else nullcontext():
+            _fwd_kernel_alibi[grid](
+                q,
+                k,
+                v,
+                k_cache,
+                v_cache,
+                b_loc,
+                sm_scale,
+                k_scale,
+                v_scale,
+                b_start_loc,
+                b_seq_len,
+                alibi_slopes,
+                v_cache.shape[3],
+                k_cache.shape[4],
+                o,
+                b_loc.stride(0),
+                b_loc.stride(1),
+                q.stride(0),
+                q.stride(1),
+                q.stride(2),
+                k.stride(0),
+                k.stride(1),
+                k.stride(2),
+                v.stride(0),
+                v.stride(1),
+                v.stride(2),
+                o.stride(0),
+                o.stride(1),
+                o.stride(2),
+                k_cache.stride(0),
+                k_cache.stride(1),
+                k_cache.stride(2),
+                k_cache.stride(3),
+                # [num_blocks, num_kv_heads, head_size/x, block_size, x]
+                k_cache.stride(4),
+                v_cache.stride(0),
+                v_cache.stride(1),
+                v_cache.stride(2),
+                v_cache.stride(3),  # [num_blocks, num_kv_heads, head_size, block_size]
+                num_queries_per_kv=num_queries_per_kv,
+                IN_PRECISION=IN_PRECISION,
+                BLOCK_M=BLOCK,
+                BLOCK_DMODEL=Lk,
+                BLOCK_DMODEL_PADDED=Lk_padded,
+                BLOCK_N=BLOCK,
+                SKIP_DECODE=skip_decode,
+                INTERLEAVED_V_PACK_FACTOR=interleaved_v_pack_factor,
+                num_warps=NUM_WARPS,
+                num_stages=1,
+            )
         return
 
     max_seq_len = 0 if max_seq_len is None else max_seq_len
@@ -992,64 +1000,67 @@ def context_attention_fwd(
     TRITON_BLOCK_SIZE = 32
 
     grid_fn = lambda META: (batch, head, triton.cdiv(max_input_len, META["BLOCK_M"]))
-    _fwd_kernel[grid_fn](
-        q,
-        k,
-        v,
-        k_cache,
-        v_cache,
-        sinks,
-        processed_b_loc,
-        sm_scale,
-        k_scale,
-        v_scale,
-        1.0 / fp8_out_scale if fp8_out_scale is not None else 1.0,
-        b_start_loc,
-        b_seq_len,
-        k_cache.shape[4],
-        o,
-        processed_b_loc.stride(0),
-        processed_b_loc.stride(1),
-        q.stride(0),
-        q.stride(1),
-        q.stride(2),
-        k.stride(0),
-        k.stride(1),
-        k.stride(2),
-        v.stride(0),
-        v.stride(1),
-        v.stride(2),
-        o.stride(0),
-        o.stride(1),
-        o.stride(2),
-        stride_k_cache_bs=k_cache.stride(0),
-        stride_k_cache_h=k_cache.stride(1),
-        stride_k_cache_d=k_cache.stride(2),
-        stride_k_cache_bl=k_cache.stride(3),
-        stride_k_cache_x=k_cache.stride(4),
-        stride_v_cache_bs=v_cache.stride(0),
-        stride_v_cache_h=v_cache.stride(1),
-        stride_v_cache_d=v_cache.stride(2),
-        stride_v_cache_bl=v_cache.stride(3),
-        BLOCK_SIZE=TRITON_BLOCK_SIZE,
-        PHYSICAL_BLOCK_SIZE=real_block_size,
-        num_queries_per_kv=num_queries_per_kv,
-        IN_PRECISION=IN_PRECISION,
-        BLOCK_DMODEL=Lk,
-        BLOCK_DMODEL_PADDED=Lk_padded,
-        SLIDING_WINDOW=sliding_window,
-        SKIP_DECODE=skip_decode,
-        USE_FP8=fp8_out_scale is not None,
-        BLOCK_M=BLOCK_M,
-        BLOCK_N=BLOCK_N,
-        num_unroll_cache=4,
-        num_unroll_request=1,
-        num_warps=4,
-        num_stages=1,
-        USE_SINKS=sinks is not None,
-        INTERLEAVED_V_PACK_FACTOR=interleaved_v_pack_factor,
-        CAUSAL=causal,
-        KV_FROM_CACHE=kv_from_cache,
-        **extra_kargs,
-    )
+    with torch.cuda.device(q.device) if q.is_cuda else nullcontext():
+        _fwd_kernel[grid_fn](
+            q,
+            k,
+            v,
+            k_cache,
+            v_cache,
+            sinks,
+            processed_b_loc,
+            sm_scale,
+            k_scale,
+            v_scale,
+            1.0 / fp8_out_scale if fp8_out_scale is not None else 1.0,
+            b_start_loc,
+            b_seq_len,
+            k_cache.shape[4],
+            o,
+            processed_b_loc.stride(0),
+            processed_b_loc.stride(1),
+            q.stride(0),
+            q.stride(1),
+            q.stride(2),
+            k.stride(0),
+            k.stride(1),
+            k.stride(2),
+            v.stride(0),
+            v.stride(1),
+            v.stride(2),
+            o.stride(0),
+            o.stride(1),
+            o.stride(2),
+            stride_k_cache_bs=k_cache.stride(0),
+            stride_k_cache_h=k_cache.stride(1),
+            stride_k_cache_d=k_cache.stride(2),
+            stride_k_cache_bl=k_cache.stride(3),
+            stride_k_cache_x=k_cache.stride(4),
+            stride_v_cache_bs=v_cache.stride(0),
+            stride_v_cache_h=v_cache.stride(1),
+            stride_v_cache_d=v_cache.stride(2),
+            stride_v_cache_bl=v_cache.stride(3),
+            BLOCK_SIZE=TRITON_BLOCK_SIZE,
+            PHYSICAL_BLOCK_SIZE=real_block_size,
+            num_queries_per_kv=num_queries_per_kv,
+            IN_PRECISION=IN_PRECISION,
+            BLOCK_DMODEL=Lk,
+            BLOCK_DMODEL_PADDED=Lk_padded,
+            SLIDING_WINDOW=sliding_window,
+            SKIP_DECODE=skip_decode,
+            USE_FP8=fp8_out_scale is not None,
+            FP8_MIN=torch.finfo(o.dtype).min,
+            FP8_MAX=torch.finfo(o.dtype).max,
+            BLOCK_M=BLOCK_M,
+            BLOCK_N=BLOCK_N,
+            num_unroll_cache=4,
+            num_unroll_request=1,
+            num_warps=4,
+            num_stages=1,
+            USE_SINKS=sinks is not None,
+            INTERLEAVED_V_PACK_FACTOR=interleaved_v_pack_factor,
+            CAUSAL=causal,
+            KV_FROM_CACHE=kv_from_cache,
+            **extra_kargs,
+        )
     return
