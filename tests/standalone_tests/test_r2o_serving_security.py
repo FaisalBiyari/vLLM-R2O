@@ -126,6 +126,7 @@ class ServingTests(unittest.TestCase):
         (self.bin / "python").symlink_to(sys.executable)
         self.capture = self.root / "capture.json"
         self.worker = self.root / "worker.pid"
+        self.worker_ready = self.root / "worker.ready"
         self.probe = self.bin / "vllm"
         self.probe.write_text("#!" + sys.executable + "\n" + """
 import json, os, pathlib, signal, subprocess, sys, time
@@ -137,7 +138,8 @@ payload = {"argv": sys.argv[1:], "has_key": bool(os.getenv("VLLM_API_KEY")),
                       "VLLM_USE_RUST_FRONTEND")]}
 if os.environ.get("PROBE_MODE") == "tree":
     child = subprocess.Popen([sys.executable, "-c",
-        "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(20)"],
+        "import os,pathlib,signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "pathlib.Path(os.environ['PROBE_WORKER_READY']).touch(); time.sleep(20)"],
         start_new_session=True)
     pathlib.Path(os.environ["PROBE_WORKER"]).write_text(str(child.pid))
 pending = capture.with_suffix(".tmp")
@@ -156,7 +158,8 @@ time.sleep(20)
                     "VENV": str(self.venv), "MODEL": "/model",
                     "R2O_STATE_DIR": str(self.root / "s"),
                     "R2O_STOP_GRACE": "1", "R2O_STOP_WAIT": "8",
-                    "PROBE_CAPTURE": str(self.capture), "PROBE_WORKER": str(self.worker)}
+                    "PROBE_CAPTURE": str(self.capture), "PROBE_WORKER": str(self.worker),
+                    "PROBE_WORKER_READY": str(self.worker_ready)}
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             self.env["PORT"] = str(sock.getsockname()[1])
@@ -319,12 +322,15 @@ time.sleep(20)
         try:
             self.start(PROBE_MODE="tree")
             self.wait_for(self.worker.exists)
+            self.wait_for(self.worker_ready.exists)
             worker_pid = int(self.worker.read_text())
             worker_fd = os.pidfd_open(worker_pid)
             try:
                 # Historical cleanup name must use the same owned supervisor.
+                before = time.monotonic()
                 result = self.command(script=ROOT / "scripts/kill_vllm-python.sh")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertGreaterEqual(time.monotonic() - before, 1.0)
                 self.assertIsNone(unrelated.poll())
                 self.assertEqual(self.status()["state"], "finished")
                 # pidfd remains tied to that exact worker, even if PID is reused.
@@ -365,6 +371,52 @@ time.sleep(20)
         self.wait_for(lambda: self.status()["state"] == "finished")
         self.assertNotEqual(prior["run_id"], self.status()["run_id"])
         self.assertNotEqual(prior["log"], self.status()["log"])
+
+    def test_two_ports_are_independent(self):
+        self.start()
+        first = self.status()
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            second_port = str(probe.getsockname()[1])
+        self.assertNotEqual(second_port, self.env["PORT"])
+        second_capture = self.root / "second.json"
+        second_env = dict(PORT=second_port, PROBE_CAPTURE=str(second_capture))
+        second_dir = self.directory.parent / second_port
+        try:
+            result = self.command("--detach", env=second_env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.wait_for(second_capture.exists)
+            second = json.loads((second_dir / "state.json").read_text())
+            self.assertNotEqual(first["run_id"], second["run_id"])
+            self.assertNotEqual(first["rpc_dir"], second["rpc_dir"])
+            self.assertEqual(self.command("stop").returncode, 0)
+            self.assertEqual(self.status()["state"], "finished")
+            result = self.command("status", env=second_env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(json.loads(result.stdout)["state"], "running")
+        finally:
+            if (second_dir / "state.json").exists():
+                self.command("stop", env=second_env)
+
+    def test_ctrl_c_only_ends_the_log_follower(self):
+        follower = subprocess.Popen(["bash", str(ROOT / "serve.sh")],
+                                    env=self.env, start_new_session=True,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True)
+        try:
+            self.wait_for(self.capture.exists)
+            self.wait_for(lambda: self.status()["state"] == "running")
+            follower.send_signal(signal.SIGINT)
+            stdout, stderr = follower.communicate(timeout=5)
+            self.assertEqual(follower.returncode, 130, stdout + stderr)
+            result = self.command("status")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(json.loads(result.stdout)["state"], "running")
+            self.assertEqual(self.command("stop").returncode, 0)
+        finally:
+            if follower.poll() is None:
+                follower.terminate()
+                follower.communicate(timeout=5)
 
     def test_incomplete_verified_install_and_extra_cli_args_are_rejected(self):
         (self.venv / "r2o-install").mkdir()
