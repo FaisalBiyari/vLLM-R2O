@@ -121,6 +121,7 @@ def validate_junit(path, profile, suite):
                    and cls.endswith("test_r2o_attention_numerics")
                    and name.startswith("test_alu_backend_dense_reference[")
                    and "SPP" in name
+                   and skipped.get("type") == "pytest.skip"
                    and skipped.get("message") == "SPP is deliberately FP16-only")
         require(allowed and expected_skips == 0, f"unexpected skip/xfail: {cls}::{name}")
         expected_skips += 1
