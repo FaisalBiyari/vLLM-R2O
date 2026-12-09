@@ -54,8 +54,9 @@ The current `serve.sh` retains the six tuned compute requests, preserves explici
 - **Independent native GPTQ outputs** (`rdna2_graph_keepalive.cuh`): the old global keepalive slots are retired; native GPTQ graph serving requires explicit qualification opt-in.
 - **Wide unified attention + split-KV** — attention tuning for RDNA2.
 - **Vendored `triton_kernels`** — shipped in-tree so the build never reaches out to git.
-- **GDN static winners + force-first Triton config** — determinism for
-  Mamba/hybrid models (Qwen3.8).
+- **GDN static winners + scoped first-valid Triton config** — six explicitly
+  reviewed GDN kernels on gfx1030 with the pinned AMD Triton build; other
+  kernels retain stock autotuning. See [Triton selection](docs/R2O_TRITON_SELECTION.md).
 - **MTP speculative decoding** works alongside all of the above
   (`serve.sh` `MTP=K` knob; `MTP=0` = off).
 
@@ -147,7 +148,7 @@ VLLM_ROCM_GFX1030_CUSTOM_AR=0       # legacy route withheld in current serving
 VLLM_ROCM_GFX1030_QUICK_REDUCE=0    # explicit opt-in only; compatible R2O ABI 1 required
 VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=NONE
 VLLM_ROCM_USE_SKINNY_GEMM=1         # skinny GEMM
-VLLM_TRITON_FORCE_FIRST_CONFIG=1    # first-valid Triton config
+VLLM_TRITON_FORCE_FIRST_CONFIG=1    # scoped first-valid GDN config
 VLLM_ROCM_GFX1030_GDN_STATIC_WINNERS=1 # gfx1030 GDN static configuration requests
 ```
 Build-time: `VLLM_ROCM_GFX1030_WVSPLITK=1` at compile enables the C++ path too.
