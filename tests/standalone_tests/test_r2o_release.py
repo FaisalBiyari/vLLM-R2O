@@ -261,3 +261,29 @@ def test_manifest_rejects_unqualified_companion_wheel(tmp_path):
     with pytest.raises(ValueError, match="unqualified companion"):
         release.bundle_manifest(assets, REV, TREE, digest,
                                 [p.name for p in assets.iterdir()])
+
+
+def test_qr_interface_requires_exact_profile_capacity_and_full_api():
+    def forbidden(*args):
+        raise AssertionError("collective must not run during ABI gate")
+    native = SimpleNamespace(qr_abi_version=lambda: 1,
+                             qr_profile=lambda: "gfx1030-fp16-fp-v1",
+                             qr_max_size=lambda: 327680,
+                             qr_all_reduce=forbidden)
+    methods = ("qr_abi_version", "qr_profile", "qr_max_size", "qr_all_reduce")
+    assert release.qr_interface(native, methods)["abi"] == 1
+    native.qr_max_size = lambda: 1
+    with pytest.raises(ValueError, match="capacity"):
+        release.qr_interface(native, methods)
+    native.qr_max_size = lambda: 327680
+    native.qr_all_reduce = None
+    with pytest.raises(ValueError, match="missing QuickReduce"):
+        release.qr_interface(native, methods)
+
+
+def test_manifest_rejects_unqualified_standalone_native_asset(tmp_path):
+    assets, digest, _ = bundle_fixture(tmp_path)
+    (assets / "qr_gfx1030_vllm031.so").write_bytes(b"unqualified")
+    with pytest.raises(ValueError, match="standalone native"):
+        release.bundle_manifest(assets, REV, TREE, digest,
+                                [p.name for p in assets.iterdir()])

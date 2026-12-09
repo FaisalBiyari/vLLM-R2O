@@ -21,11 +21,13 @@ if spec is None or spec.loader is None:
     raise RuntimeError(f"Cannot load built QuickReduce module: {source}")
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
-if module.qr_abi_version() != 1 or module.qr_profile() != "gfx1030-fp16-fp-v1":
-    raise RuntimeError("Built QuickReduce module has the wrong ABI or profile")
-required = ("qr_device_identity", "qr_peer_access", "qr_quiesce", "qr_close_peers")
-if not all(callable(getattr(module, method, None)) for method in required):
+from vllm.distributed.device_communicators.quick_reduce_policy import QR_REQUIRED_APIS
+if not all(callable(getattr(module, method, None)) for method in QR_REQUIRED_APIS):
     raise RuntimeError("Built QuickReduce module is missing ABI 1 methods")
+abi, profile, capacity = module.qr_abi_version(), module.qr_profile(), module.qr_max_size()
+if (type(abi) is not int or abi != 1 or profile != "gfx1030-fp16-fp-v1"
+        or type(capacity) is not int or capacity != 327680):
+    raise RuntimeError("Built QuickReduce module has the wrong ABI, profile or capacity")
 shutil.copyfile(source, name + ".so")
 PY
 echo "built: $HERE/qr_gfx1030_vllm031.so"

@@ -286,6 +286,52 @@ def runtime_audit(wheel, audit_file, lock_file, alu_wheel=None, alu_sha=None):
             "status": "NATIVE_ABI_PASS"}
 
 
+def qr_interface(module, required):
+    """Inspect only interface queries, not peer access or collectives."""
+    for name in required:
+        require(callable(getattr(module, name, None)), "missing QuickReduce API: " + name)
+    abi, profile, capacity = module.qr_abi_version(), module.qr_profile(), module.qr_max_size()
+    require(type(abi) is int and abi == 1 and profile == "gfx1030-fp16-fp-v1",
+            "QuickReduce ABI/profile mismatch")
+    require(type(capacity) is int and capacity == 327680, "QuickReduce capacity mismatch")
+    return {"abi": abi, "profile": profile, "max_bytes": capacity}
+
+
+def qr_audit(binary, expected_sha, runtime_report):
+    """Import only a separately approved QR binary in the candidate runtime."""
+    require(binary.name == "qr_gfx1030_vllm031.so", "unexpected QuickReduce module basename")
+    require(file_sha(binary) == sha(expected_sha, 64), "QuickReduce binary digest mismatch")
+    info = read_json(runtime_report)
+    require(info["status"] == "NATIVE_ABI_PASS" and info["scope"] == "import_and_interface_only"
+            and info["version"] == wheel_version(info["revision"]),
+            "candidate runtime report identity mismatch")
+    sha(info["tree"], 40)
+    sha(info["lock_sha256"], 64)
+    sha(info["wheel_sha256"], 64)
+    with binary.open("rb") as stream:
+        header = stream.read(64)
+    require(len(header) == 64 and header[:7] == b"\x7fELF\x02\x01\x01"
+            and struct.unpack_from("<HHI", header, 16) == (3, 62, 1),
+            "QuickReduce extension is not a Linux x86_64 ELF shared object")
+    os.environ["VLLM_ROCM_GFX1030_QUICK_REDUCE_SO"] = str(binary.resolve())
+    from importlib.metadata import version
+    import torch
+    import vllm
+    from vllm.distributed.device_communicators.quick_all_reduce import _load_gfx1030_external_qr
+    from vllm.distributed.device_communicators.quick_reduce_policy import QR_REQUIRED_APIS
+
+    require(torch.version.hip and version("vllm") == vllm.__version__ == info["version"]
+            and version("torch") == info["torch"], "QuickReduce installed runtime mismatch")
+    native = _load_gfx1030_external_qr()
+    require(Path(native.__file__).resolve() == binary.resolve()
+            and file_sha(binary) == expected_sha, "QuickReduce imported binary mismatch")
+    return {"schema": 1, "revision": info["revision"], "tree": info["tree"],
+            "lock_sha256": info["lock_sha256"], "wheel_sha256": info["wheel_sha256"],
+            "binary": binary.name, "binary_sha256": expected_sha,
+            **qr_interface(native, QR_REQUIRED_APIS),
+            "scope": "import_and_interface_only", "status": "QR_ABI_PASS"}
+
+
 def unique_json(pairs):
     result = {}
     for key, value in pairs:
@@ -342,6 +388,21 @@ def bundle_manifest(directory, revision, tree, lock, approved_names):
     name, version, build, _ = parse_wheel_filename(wheel)
     require(name == "vllm" and version == Version(expected) and not build,
             "bundle candidate wheel identity mismatch")
+    shared_objects = {name for name in files if name.endswith(".so")}
+    if shared_objects:
+        require(shared_objects == {"qr_gfx1030_vllm031.so"} and "quickreduce-abi.json" in files,
+                "unqualified standalone native artifact")
+        qr = read_json(directory / "quickreduce-abi.json")
+        require(qr["schema"] == 1 and qr["status"] == "QR_ABI_PASS"
+                and qr["scope"] == "import_and_interface_only"
+                and qr["revision"] == revision and qr["tree"] == tree
+                and qr["lock_sha256"] == lock and qr["wheel_sha256"] == audit_info["wheel_sha256"]
+                and qr["binary"] == "qr_gfx1030_vllm031.so"
+                and qr["binary_sha256"] == files[qr["binary"]]["sha256"]
+                and type(qr["abi"]) is int and qr["abi"] == 1
+                and qr["profile"] == "gfx1030-fp16-fp-v1"
+                and type(qr["max_bytes"]) is int and qr["max_bytes"] == 327680,
+                "QuickReduce evidence identity mismatch")
     # If other wheels are distributed, their bytes must be in the approved
     # dependency lock or the separately qualified companion record.
     lock_info = read_json(directory / "r2o-install-lock.json")
@@ -398,6 +459,11 @@ def main():
     runtime.add_argument("--alu-wheel", type=Path)
     runtime.add_argument("--alu-sha256")
     runtime.add_argument("--output", type=Path, required=True)
+    qr = sub.add_parser("qr-audit")
+    qr.add_argument("--binary", type=Path, required=True)
+    qr.add_argument("--sha256", required=True)
+    qr.add_argument("--runtime-report", type=Path, required=True)
+    qr.add_argument("--output", type=Path, required=True)
     create = sub.add_parser("manifest-create")
     verify = sub.add_parser("manifest-verify")
     for command in (create, verify):
@@ -430,6 +496,8 @@ def main():
             if args.command == "audit":
                 verify_inputs(args.source, args.revision, args.tree, args.lock, args.lock_sha256)
                 result = audit(args.wheel, args.source, args.revision, args.tree, args.lock_sha256)
+            elif args.command == "qr-audit":
+                result = qr_audit(args.binary, args.sha256, args.runtime_report)
             else:
                 result = runtime_audit(args.wheel, args.audit, args.lock,
                                        args.alu_wheel, args.alu_sha256)
