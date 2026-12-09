@@ -43,7 +43,7 @@ def test_selected_architecture_preserves_llm_backend_and_generation(vllm_runner)
     for backend in (None, "TRITON_ATTN"):
         options = {} if backend is None else {"attention_config": {"backend": backend}}
         with vllm_runner(
-            "Qwen/Qwen2.5-0.5B-Instruct",
+            os.environ.get("R2O_TEST_MODEL_DIR", "Qwen/Qwen2.5-0.5B-Instruct"),
             dtype="half",
             trust_remote_code=False,
             seed=0,

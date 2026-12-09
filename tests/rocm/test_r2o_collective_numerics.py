@@ -252,7 +252,8 @@ def _missing_module_generation_worker(result_queue, world, missing_module):
             llm = None
             try:
                 llm = LLM(
-                    model="Qwen/Qwen2.5-0.5B-Instruct",
+                    model=os.environ.get("R2O_TEST_MODEL_DIR", "Qwen/Qwen2.5-0.5B-Instruct"),
+                    trust_remote_code=False,
                     tensor_parallel_size=world,
                     distributed_executor_backend="mp",
                     dtype="half",

@@ -349,6 +349,12 @@ def _log_prompt_summaries() -> None:
 
 @lru_cache(maxsize=1)
 def _get_model_path() -> str:
+    approved = os.environ.get("R2O_TEST_MODEL_DIR")
+    if approved is not None:
+        path = Path(approved)
+        assert path.is_dir() and (path / "config.json").is_file()
+        assert any(path.glob("*.safetensors")), "local model weights missing"
+        return str(path)
     try:
         path = hf_api().snapshot_download(repo_id=MODEL_NAME, local_files_only=True)
         if not any(Path(path).glob("*.safetensors")):
