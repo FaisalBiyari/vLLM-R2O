@@ -4,6 +4,7 @@
 
 import importlib.util
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -67,6 +68,24 @@ class EvidenceTests(unittest.TestCase):
                 self.assertEqual(len(xml.findall("testcase")), 2)
                 self.assertEqual(xml.find("testcase").get("name"), "case-00001")
                 self.assertIsNone(xml.find(".//system-out"))
+
+    def test_real_isolated_cli(self):
+        command = [sys.executable, "-I", "-B", str(ROOT / "tools/r2o_ci_evidence.py"),
+                   "--input", str(self.source), "--output", str(self.output),
+                   "--revision", REVISION, "--tree", TREE]
+        result = subprocess.run(command, cwd=self.root, capture_output=True,
+                                text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = json.loads((self.output / "summary.json").read_text())
+        self.assertEqual(summary["total_passed"], 2 * len(evidence.OFFLINE))
+        command[command.index("--output") + 1] = str(self.root / "rejected")
+        self.summary["status"] = PRIVATE
+        self.write_summary()
+        result = subprocess.run(command, cwd=self.root, capture_output=True,
+                                text=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn(PRIVATE, result.stdout + result.stderr)
+        self.assertFalse((self.root / "rejected").exists())
 
     def test_rejects_unmatched_or_failed_summary(self):
         for key, value in (("revision", "c" * 40), ("tree", "c" * 40),

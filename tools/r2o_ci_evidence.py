@@ -6,10 +6,12 @@ import argparse
 import json
 import os
 import re
+import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from r2o_ci_policy import OFFLINE, require, validate_junit
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from r2o_ci_policy import OFFLINE, require, validate_junit  # noqa: E402
 
 
 def regular_report(path, limit):
