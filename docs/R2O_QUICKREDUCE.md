@@ -101,8 +101,9 @@ The experimental source files now include the shared implementation under
 `csrc/rocm/quickreduce/`; copying the experimental subdirectory alone is
 insufficient. The builder targets gfx1030, derives the extension suffix and
 PyTorch C++ ABI from the selected interpreter, and checks the resulting module's
-ABI/profile. The Docker QR builder uses the same source. Successful compilation
-and import are prerequisites for physical qualification, not its completion.
+ABI/profile. The historical Docker QR builder is retired and refuses to build;
+use only the reviewed native build path above. Successful compilation and import
+are prerequisites for physical qualification, not its completion.
 
 With the intended QR request environment set, `bash verify-r2o.sh` also checks
 the requested native ABI/profile and required callable interface, and reports
