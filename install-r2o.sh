@@ -310,5 +310,7 @@ ACT
 printf 'source=%s\nlock=%s\nalu=%s\n' "$COMMIT" "$LOCK_SHA" "${ALU_SHA:-none}" > "$REPORT/INSTALL_COMPLETE"
 echo "=== INSTALL_COMPLETE ==="
 printf '  venv: %s\n  wheel: %s\n  report: %s\n' "$VENV" "$WHL" "$REPORT"
-printf '  next: source %q && bash %q\n' "$VENV/bin/activate" "$REPO/verify-r2o.sh"
+printf '  next: source %q && bash %q' "$VENV/bin/activate" "$REPO/verify-r2o.sh"
+if [[ -z "$ALU_WHL" ]]; then printf ' --core-only'; fi
+printf '\n'
 printf '  serve: VENV=%q MODEL=/path/to/your-model bash %q\n' "$VENV" "$REPO/serve.sh"
