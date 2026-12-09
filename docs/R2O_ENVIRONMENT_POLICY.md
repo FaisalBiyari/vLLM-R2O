@@ -107,8 +107,8 @@ respective launchers. MTP in serve.sh is a nonnegative decimal integer.
 R2O_SERVED_NAME, R2O_BLOCK_SIZE, R2O_MAX_NUM_SEQS,
 R2O_MAX_NUM_BATCHED_TOKENS and R2O_COMPILE_CONFIG provide reference-preset
 overrides; they do not imply arbitrary combinations are qualified.
-The legacy Docker recipe retains its own model defaults and requires separate
-migration/build validation. Historical scripts/ templates are not current
+Correction 9 retires the legacy Docker build recipe; its entrypoint is retained
+for compatibility/security review only, not as a supported current image. Historical scripts/ templates are not current
 serving instructions. Process lifecycle and network/security settings are
 outside this correction.
 
