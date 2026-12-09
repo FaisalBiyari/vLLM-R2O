@@ -82,10 +82,10 @@ release candidate still requires an independently obtained upstream clone
 and separately archived patch and manifest.
 
 
-## Maintainer handoff — independent full-clone verification (Ziyad)
+## Maintainer handoff — independent full-clone verification
 
 Perform this once against the reviewed candidate on an authorized Linux host
-(e.g. MicroAI, using an unprivileged account). Repeat on the final release
+(using an unprivileged account). Repeat on the final release
 candidate if the source revision changes. No GPUs, package installation,
 service changes, production checkout changes or credential disclosure are
 needed. Use a private directory with sufficient disk space for two full
