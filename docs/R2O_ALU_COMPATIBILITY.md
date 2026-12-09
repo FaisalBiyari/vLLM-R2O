@@ -25,7 +25,7 @@ been benchmarked. The actual query device architecture is checked at forward
 time, preserving intentional runtime-reported HSA architecture overrides.
 A force setting does not waive the ABI, runtime architecture or precision
 checks. ALU_DISABLE, ALU_DISABLE_BACKEND and ALU_PLATFORM_COMPAT_ONLY
-take precedence; use startup environment settings and restart after changes.
+take precedence; use startup environment settings and restart after changes. Correction 7 centralizes these vetoes, also applies them to the respective external GDN and gfx1030 QR routes, and retains the companion's Boolean compatibility convention. See [environment policy](R2O_ENVIRONMENT_POLICY.md).
 
 ## Selection and fallback
 

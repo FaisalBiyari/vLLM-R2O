@@ -23,7 +23,7 @@ including CDNA: QuickReduce requires group qualification, legacy custom-AR/AITER
 IPC is withheld, and graph capture uses RCCL. See the
 [optimization and hardware matrix](docs/OPTIMIZATIONS.md).
 
-The historical production profile sets all 8 optimization switches via `serve.sh`. Full acceleration requires a compatible `alu_attn` companion wheel; the installer consumes it via `--alu-wheel` (see step 12). Current main checks the native attention ABI before selecting ALU; the historical release asset is not evidence of compatibility.
+The current `serve.sh` retains the six tuned compute requests, preserves explicit environment overrides, and leaves QuickReduce and legacy custom AR off by default. See [environment policy](docs/R2O_ENVIRONMENT_POLICY.md). Full acceleration requires a compatible `alu_attn` companion wheel; the installer consumes it via `--alu-wheel` (see step 12). Current main checks the native attention ABI before selecting ALU; the historical release asset is not evidence of compatibility.
 
 ## Versions (read this first)
 
@@ -137,16 +137,18 @@ selection unless the user explicitly selects a backend. See
 
 ## The optimization switches
 
-All are **environment variables** (see `serve.sh` for the full set). Key ones:
+These are startup environment variables. The reference preset fills in unset compute switches only; explicit false or empty values remain off. See the [defaults and precedence table](docs/R2O_ENVIRONMENT_POLICY.md). Key preset defaults:
 
 ```
 VLLM_ROCM_GFX1030_WVSPLITK=1        # skinny-GEMM wvSplitK
 VLLM_ROCM_GFX1030_WIDE_UA=1         # wide unified attention
 VLLM_ROCM_GFX1030_SPLITKV=1         # split-KV
-VLLM_ROCM_GFX1030_CUSTOM_AR=1       # historical request; withheld in current serving
-VLLM_ROCM_GFX1030_QUICK_REDUCE=1    # requests qualified QR; needs rebuilt R2O ABI 1 .so
+VLLM_ROCM_GFX1030_CUSTOM_AR=0       # legacy route withheld in current serving
+VLLM_ROCM_GFX1030_QUICK_REDUCE=0    # explicit opt-in only; compatible R2O ABI 1 required
+VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=NONE
 VLLM_ROCM_USE_SKINNY_GEMM=1         # skinny GEMM
-VLLM_TRITON_FORCE_FIRST_CONFIG=1    # deterministic Triton config
+VLLM_TRITON_FORCE_FIRST_CONFIG=1    # first-valid Triton config
+VLLM_ROCM_GFX1030_GDN_STATIC_WINNERS=1 # gfx1030 GDN static configuration requests
 ```
 Build-time: `VLLM_ROCM_GFX1030_WVSPLITK=1` at compile enables the C++ path too.
 
@@ -175,9 +177,8 @@ cd <this-tree>
 # 2) build install -- build env is MANDATORY:
 #    WVSPLITK=1  -> compiles the R2O skinny-GEMM decode kernels (default OFF = plain vLLM)
 #    TRITON_KERNELS_SRC_DIR -> the VENDORED kernels (build never reaches git)
-export VLLM_ROCM_GFX1030_WVSPLITK=1
 export TRITON_KERNELS_SRC_DIR=$(pwd)/vllm/third_party/triton_kernels
-CCACHE_NOHASHDIR=true \
+VLLM_ROCM_GFX1030_WVSPLITK=1 CCACHE_NOHASHDIR=true \
   python -m pip install --no-build-isolation --no-deps .
 
 # 3) ALU Attention (separate repo, build and verify a compatible wheel)
@@ -202,12 +203,15 @@ python -c "import alu_attn; print('alu_attn', alu_attn.__version__)"
 
 ```bash
 export VENV=/path/to/your/venv
-bash serve.sh            # starts the server, prints log + pidfile paths
+MODEL=/path/to/model bash serve.sh # starts the server, prints log + pidfile paths
 # knobs: PORT(8000) TP(4) GU(0,1,2,3) GMU(0.92) MTP(2|0) NOYARN(1=262K plain)
 ```
-On a machine outside the lab: edit the two lab defaults at the top of
-`serve.sh` — MODEL= (model path) and LOG= (log/pidfile base; the lab default
-lives on the `/sync` share). Everything else is env or knobs above.
+Set MODEL explicitly and VENV if not using the installer default. LOG defaults
+under the checkout's logs directory. Caches default under the operator's
+XDG cache directory (or ~/.cache), with per-host and TP subdirectories.
+Existing explicit cache settings are preserved; R2O_CACHE_ROOT sets the
+common preset root. Historical files under scripts/ are archival templates,
+not current launch instructions.
 
 Then: `curl http://localhost:8000/v1/chat/completions` (OpenAI-compatible).
 Stop: `kill $(cat <pidfile>)` (path printed at start).

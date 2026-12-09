@@ -9,7 +9,7 @@ and native execution failures require the worker group to stop.
 
 ## Defaults and supported profiles
 
-The gfx1030 route remains an explicit opt-in. Set
+The gfx1030 route remains an explicit opt-in. Correction 7 defaults both the canonical serving preset and the legacy Docker recipe to QR off and codec NONE, without a default external library path. See [environment policy](R2O_ENVIRONMENT_POLICY.md). Set
 `VLLM_ROCM_GFX1030_QUICK_REDUCE=1` and
 `VLLM_ROCM_GFX1030_QUICK_REDUCE_SO` to the absolute path of a compatible,
 source-built module, with `VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=FP`.

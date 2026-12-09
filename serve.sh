@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 # R2O-0.12.0 : R2O gfx1030 delta (from R2O-0.11.1) ported onto vLLM v0.34.0.
-# Ported 2026-12-04 via /home/faisal/r2o-port-kit (resolve+audit+rebuild kit).
-# Derived from: /sync/serve/R2O/2026-11-29T2312-R2O-0.11.1--Qwen3.8-27B-fp16.xgmi.sh
+# Ported from the 0.11.1 Qwen3.8-27B FP16 reference profile.
 #
 # 0.34 deltas vs the 0.11.1 reference:
 #   - wheel is self-contained (no PYTHONPATH source-tree shadowing)
-#   - QR .so: qr_gfx1030_vllm034.so (ALU 0.13.1 wheel)
+#   - QuickReduce is opt-in and requires an explicit, compatible R2O ABI 1 binary
 #   - --no-disable-custom-all-reduce -> --enable-custom-all-reduce (0.34 flag)
 #   - SITE resolved via sysconfig (cp312)
 # Knobs: PORT (8000) | TP (4) | GU (0,1,2,3) | GMU (0.92) | MTP (2|0) | NOYARN (1=262K plain)
@@ -31,7 +30,7 @@ r2o_bool() {
 
 REPO_DIR="$(cd "$(dirname "$0")" && pwd)"
 VENV="${VENV-$REPO_DIR/r2o-venv}"  # ./install-r2o.sh default location
-[ -x "$VENV/bin/vllm" ] || die "no R2O venv found (run ./install-r2o.sh first, or set VENV=/path/to/venv)"
+[ -n "$VENV" ] && [ -x "$VENV/bin/vllm" ] || die "no R2O venv found (run ./install-r2o.sh first, or set VENV=/path/to/venv)"
 PORT="${PORT:-8000}"
 TP="${TP:-4}"
 GU="${GU:-0,1,2,3}"
@@ -40,7 +39,7 @@ MTP="${MTP:-0}"
 NOYARN=$(r2o_bool NOYARN "${NOYARN-0}") || exit 1
 [[ "$MTP" =~ ^(0|[1-9][0-9]*)$ ]] || die "MTP must be a non-negative integer"
 HOST_TAG=$(hostname -s | tr 'A-Z' 'a-z')
-CACHE_BASE="${R2O_CACHE_ROOT-${XDG_CACHE_HOME:-$HOME/.cache}/vllm-r2o/$HOST_TAG/tp$TP}"
+CACHE_BASE="${R2O_CACHE_ROOT:-${XDG_CACHE_HOME:-$HOME/.cache}/vllm-r2o/$HOST_TAG/tp$TP}"
 DEFAULT_COMPILE_CONFIG='{"mode":3,"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,3,4,5,6,7,8,9]}'
 LOG="${LOG:-$REPO_DIR/logs/$HOST_TAG-r2o0120-$PORT.log}"
 PIDFILE=${LOG%.log}.pid
@@ -72,7 +71,7 @@ s = socket.socket(); rc = s.connect_ex(("127.0.0.1", int(sys.argv[1]))); s.close
 sys.exit(0 if rc != 0 else 1)
 PY
 
-MODEL="${MODEL:?set MODEL=/path/to/your/model — e.g. MODEL=/sync/models/hf/Qwen3.8/Qwen3.8-27B bash serve.sh}"
+MODEL="${MODEL:?set MODEL=/path/to/your/model before running serve.sh}"
 
 log "launch: R2O-0.12.0 (vllm 0.34 base) TP=$TP GU=$GU PORT=$PORT MTP=$MTP MAX_LEN=$MAX_LEN"
 # Inherit explicit architecture overrides verbatim; serving has no spoof default.

@@ -46,7 +46,7 @@ throughout ROCm serving.
 - **MTP speculative decoding**: `serve.sh MTP=K` (`MTP=0` off) — works with the full set above
 - **quick-reduce sources + provenance**: `experimental/gfx1030/quickreduce/`
 
-The eight switches above describe the original production profile. Native GPTQ graph eligibility remains a separate, default-off qualification gate. Current main also uses FP32 split-K accumulation, corrected attention addressing, boundary-aware Triton for packed GDN prefill and uncompressed FP16-only gfx1030 QuickReduce. See [numerical validation](R2O_NUMERICAL_VALIDATION.md); the historical measurements have not yet qualified these corrections.
+The eight switches above describe the original production profile, not the current default requests. Correction 7 keeps six compute defaults on in the reference preset; QR and legacy custom AR default off, with no implicit external QR library. See [environment policy](R2O_ENVIRONMENT_POLICY.md) for direct-runtime defaults, precedence and typed values. Native GPTQ graph eligibility remains a separate, default-off qualification gate. Current main also uses FP32 split-K accumulation, corrected attention addressing, boundary-aware Triton for packed GDN prefill and uncompressed FP16-only gfx1030 QuickReduce. See [numerical validation](R2O_NUMERICAL_VALIDATION.md); the historical measurements have not yet qualified these corrections.
 
 Correction 5 adds unanimous startup policy and binary agreement, directed peer
 access/native-atomic checks, explicit selected-device ownership and coordinated

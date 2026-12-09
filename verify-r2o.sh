@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# verify-r2o.sh — prove an R2O install is complete and optimizations are armed.
-# Run INSIDE the activated venv (or pass VENV=...):
+# verify-r2o.sh — check the installed interfaces and parsed startup requests.
+# Run INSIDE the activated venv (or pass PYTHON=/path/to/venv/bin/python):
 #   source /path/to/r2o-venv/bin/activate && bash verify-r2o.sh
 set -uo pipefail
 PY="${PYTHON:-$(command -v python)}"
@@ -65,6 +65,25 @@ echo "== 5. gfx1030 environment switches =="
 if "$PY" - <<'PY'
 from vllm import envs
 
+required = {
+    "VLLM_ROCM_GFX1030_" + suffix for suffix in (
+        "CUSTOM_AR", "QUICK_REDUCE", "QUICK_REDUCE_SO", "GPTQ_GRAPH",
+        "WIDE_UA", "SPLITKV", "WVSPLITK", "WVSPLITK_EXT",
+        "WVSPLITK_EXT_MAX", "WVSPLITK_SINGLE", "WVSPLITK_SINGLE_MAX",
+        "WVSPLITK_CHUNK", "GDN_STATIC_WINNERS", "GDN_ALU", "GDN_PREFILL_ALU",
+    )
+} | {
+    "VLLM_ROCM_USE_SKINNY_GEMM", "VLLM_TRITON_FORCE_FIRST_CONFIG",
+    "VLLM_ROCM_QUICK_REDUCE_QUANTIZATION",
+    "VLLM_ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16",
+    "VLLM_RDNA2_PREFILL_DEBUG", "ALU_DISABLE", "ALU_PLATFORM_COMPAT_ONLY",
+    "ALU_DISABLE_BACKEND", "ALU_DISABLE_QUICK_REDUCE",
+    "ALU_DISABLE_GDN_DECODE", "ALU_DISABLE_GDN_PREFILL",
+    "ALU_DISPATCH_DEBUG", "ALU_GEMM_DEBUG",
+}
+missing = required.difference(envs.environment_variables)
+if missing:
+    raise SystemExit("Missing R2O startup settings: " + ", ".join(sorted(missing)))
 names = sorted(
     name for name in envs.environment_variables
     if name.startswith(("VLLM_ROCM_GFX1030_", "VLLM_ROCM_QUICK_REDUCE_"))
