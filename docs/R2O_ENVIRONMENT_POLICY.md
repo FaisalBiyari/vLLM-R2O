@@ -94,7 +94,8 @@ The canonical profile retains the reference model settings, TP4, FP16,
 MTP default 0 and FULL_DECODE_ONLY graph mode, but all six compute flags
 and other exposed tuning settings can be overridden. MODEL must be supplied.
 VENV defaults to the installer's r2o-venv directory; there is no host-specific
-fallback. LOG defaults under logs/. R2O_CACHE_ROOT sets the common cache
+fallback. LOG is an optional exclusive new log path; the default is a
+private unique log in the per-port state directory. R2O_CACHE_ROOT sets the common cache
 directory (default under XDG_CACHE_HOME or ~/.cache), with explicit
 VLLM_CACHE_ROOT, TORCHINDUCTOR_CACHE_DIR and TRITON_CACHE_DIR taking precedence.
 Existing operator allocator, tunable-op and HSA settings are preserved.
@@ -102,15 +103,19 @@ GU remains the preset's selected-device list; other GPU visibility masks
 are cleared in that preset. The launcher continues to isolate Python and
 ROCm library resolution and fixes VLLM_SKIP_P2P_CHECK=0.
 
-NOYARN, R2O_MAMBA and R2O_LM_ONLY use the Boolean grammar above in their
-respective launchers. MTP in serve.sh is a nonnegative decimal integer.
+NOYARN, R2O_ALLOW_REMOTE and R2O_TRUST_REMOTE_CODE use the Boolean grammar
+above. MTP in serve.sh is a nonnegative decimal integer.
 R2O_SERVED_NAME, R2O_BLOCK_SIZE, R2O_MAX_NUM_SEQS,
 R2O_MAX_NUM_BATCHED_TOKENS and R2O_COMPILE_CONFIG provide reference-preset
 overrides; they do not imply arbitrary combinations are qualified.
-Correction 9 retires the legacy Docker build recipe; its entrypoint is retained
-for compatibility/security review only, not as a supported current image. Historical scripts/ templates are not current
-serving instructions. Process lifecycle and network/security settings are
-outside this correction.
+Correction 9 retires the legacy Docker build recipe; Correction 10 also
+retires its entrypoint. Historical scripts/ launch names delegate to the
+canonical managed launcher (MTP takes precedence over MTP_K).
+Network/process policy is specified in [serving security](R2O_SERVING_SECURITY.md).
+That policy deliberately fixes the Python HTTP frontend, internal loopback
+addresses, private RPC directory, safe development/LoRA/debug settings and
+explicit TLS/authentication requirements; these are not compute tuning knobs.
+Ordinary direct vLLM launches do not inherit the managed-launcher policy.
 
 Example: disable specific compute requests while retaining the other defaults.
 
