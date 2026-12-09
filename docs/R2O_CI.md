@@ -11,7 +11,7 @@ revision and independently approved build inputs before claiming support.
 pushes and pull requests targeting main and on explicit manual dispatch
 from main. It uses an ephemeral Ubuntu 24.04 GitHub-hosted runner, CPython
 3.12, full-SHA-pinned checkout and artifact-upload actions, no persisted
-checkout credential, and read-only repository permissions. Only trusted main runs fetch full Git history for the exact upstream-to-R2O tree reproduction gate; external PR runs retain shallow checkout. The generated patch is private runner-local data, never uploaded. No repository secrets, privileged PR/comment
+checkout credential, and read-only repository permissions. Only trusted main runs fetch full Git history for the exact upstream-to-R2O tree reproduction gate; external PR runs retain shallow checkout. The exporter reconstructs the target in a fresh local bare object store containing only the pinned base snapshot, without target commit/tree objects or alternate object stores. The generated patch is private runner-local data, never uploaded. This is not a separately acquired upstream clone; complete the independent release-candidate handoff in [R2O_PORTING.md](R2O_PORTING.md). No repository secrets, privileged PR/comment
 events, self-hosted runner, deployment or publishing jobs are used.
 CPU tools are installed from the runner's signed Ubuntu repositories before
 contributed code is checked out; versions are printed. Distro security
