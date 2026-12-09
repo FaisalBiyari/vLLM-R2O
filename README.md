@@ -1,10 +1,14 @@
-# R2O 0.12.0 — RDNA2 (gfx1030) vLLM Optimization
+# R2O 0.12.1-rc.1 — RDNA2 (gfx1030) vLLM Optimization
 
-**One line:** a buildable vLLM 0.34 fork that makes **AMD RDNA2 / gfx1030** a
+**One line:** an independently maintained vLLM 0.34 fork that makes **AMD RDNA2 / gfx1030** a
 first-class, fast inference target. Upstream vLLM tunes ROCm for datacenter CDNA
 parts; this fork fixes the workstation/pro RDNA2 path.
 
-**Author:** Faisal Biyari (vLLM fork + ALU Attention)
+**Fork maintainer:** Faisal Biyari (R2O + ALU Attention)
+
+**Release status:** qualification candidate, not an approved public release.
+See [release integrity](docs/R2O_RELEASE_INTEGRITY.md) and
+[final qualification](docs/R2O_FINAL_QUALIFICATION.md) for the outstanding gates.
 
 ## Quick start (one command with an approved dependency bundle)
 
@@ -40,15 +44,15 @@ The current `serve.sh` retains the six tuned compute requests, preserves explici
 
 | Component | Version | What it is |
 |---|---|---|
-| **R2O** (this tree) | **0.12.0** | The RDNA2 optimization line (vLLM-side). |
+| **R2O** (this tree) | **0.12.1-rc.1** | Unqualified candidate on the 0.12 optimization line. |
 | **vLLM** | 0.34.0 line (`0.34.1.dev0+g62d4bc3c7`) | The upstream base this is applied to. |
 | **ALU Attention** | 0.13.1 (historical release) | Current main requires decode ABI 3 and attention integration ABI 1; rebuild/verify the companion. |
 
 - **R2O** = the optimization work on top of vLLM → this tree.
 - **ALU Attention** = the attention/kernel package + platform plugin → separate repo (`ALU`).
-- **vLLM** = upstream, unchanged version. We never re-version vLLM.
+- **vLLM** = upstream public version component, with an explicit R2O local version for candidate wheels (`0.34.1.dev0+r2o.0.12.1.rc1.rocm101.g<12-hex-commit>`). This is not an official upstream wheel.
 
-## What R2O 0.12.0 adds (over stock vLLM 0.34)
+## What the R2O 0.12 optimization line adds (over stock vLLM 0.34)
 
 - **ALU Attention backend, automatically eligible** — R2O selects its in-tree
   `ALU_ATTN` backend for compatible gfx1030 layers, with or without the
@@ -266,8 +270,10 @@ The inherited upstream Actions definitions are inactive references.
 - A 240K-context decode runs (the RDNA2 long-context target).
 - Tool-calling + reasoning work (`qwen3_coder` / `qwen3` parsers).
 
-Smoke-validated 2026-12-05 on 4× W6800X XGMI: temp=0 correctness (391 / Paris /
-13), tools pass, 51.5 t/s @ MTP:2.
+Historical 0.12.0 smoke result (2026-12-05 on 4× W6800X XGMI): temp=0
+correctness (391 / Paris / 13), tools pass, 51.5 t/s @ MTP:2. These are not
+qualification results for the current candidate; reproduce with the reviewed
+benchmark configuration and approved artifacts.
 
 ## Docker (retired legacy recipe)
 
@@ -281,5 +287,5 @@ lock and native/hardware qualification. See [Docker status](docker-r2o/README.md
 
 - Base: vLLM 0.34.0 line (Apache-2.0, see `LICENSE`).
 - Consumes: the separately distributed ALU Attention companion; consult its own LICENSE and NOTICE. The historical release used 0.13.1.
-- Vendored `triton_kernels`: from the upstream Triton project (see its own
-  license in `vllm/third_party/triton_kernels/`).
+- Vendored `triton_kernels`: exact pinned ROCm/triton source, with its original
+  license. See [third-party attribution](docs/R2O_THIRD_PARTY.md) and `NOTICE`.
