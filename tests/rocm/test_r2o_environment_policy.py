@@ -1,0 +1,187 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""R2O startup policy tests, including independent host-native/build parsers."""
+
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from vllm import envs
+from vllm.r2o_env import read_bool
+
+ROOT = Path(__file__).resolve().parents[2]
+BOOL_DEFAULTS = {
+    "VLLM_ROCM_GFX1030_CUSTOM_AR": False,
+    "VLLM_ROCM_GFX1030_QUICK_REDUCE": False,
+    "VLLM_ROCM_GFX1030_GPTQ_GRAPH": False,
+    "VLLM_ROCM_GFX1030_WIDE_UA": False,
+    "VLLM_ROCM_GFX1030_SPLITKV": False,
+    "VLLM_ROCM_GFX1030_WVSPLITK": False,
+    "VLLM_ROCM_GFX1030_WVSPLITK_EXT": True,
+    "VLLM_ROCM_GFX1030_WVSPLITK_SINGLE": True,
+    "VLLM_ROCM_GFX1030_GDN_STATIC_WINNERS": False,
+    "VLLM_ROCM_GFX1030_GDN_PREFILL_ALU": False,
+    "VLLM_TRITON_FORCE_FIRST_CONFIG": False,
+    "VLLM_ROCM_USE_SKINNY_GEMM": True,
+    "VLLM_ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16": True,
+    "VLLM_RDNA2_PREFILL_DEBUG": False,
+}
+BOOLEANS = [
+    ("1", True), (" True ", True), ("YES", True), ("on", True),
+    ("0", False), (" False ", False), ("NO", False), ("off", False),
+    ("", False), (" \t", False),
+]
+COMPONENTS = ["BACKEND", "QUICK_REDUCE", "GDN_DECODE", "GDN_PREFILL"]
+
+
+@pytest.fixture(autouse=True)
+def clean_policy(monkeypatch):
+    envs.disable_envs_cache()
+    for name in (
+        *BOOL_DEFAULTS,
+        "VLLM_ROCM_GFX1030_GDN_ALU",
+        "VLLM_ROCM_GFX1030_WVSPLITK_EXT_MAX",
+        "VLLM_ROCM_GFX1030_WVSPLITK_SINGLE_MAX",
+        "VLLM_ROCM_GFX1030_WVSPLITK_CHUNK",
+        "ALU_DISABLE",
+        "ALU_PLATFORM_COMPAT_ONLY",
+        "ALU_FORCE",
+        "ALU_DISPATCH_DEBUG",
+        "ALU_GEMM_DEBUG",
+        "VLLM_BATCH_INVARIANT",
+        *(f"ALU_DISABLE_{part}" for part in COMPONENTS),
+        *(f"ALU_FORCE_{part}" for part in COMPONENTS),
+    ):
+        monkeypatch.delenv(name, raising=False)
+    yield
+    envs.disable_envs_cache()
+
+
+@pytest.mark.parametrize("name", BOOL_DEFAULTS)
+def test_defaults_and_explicit_values(monkeypatch, name):
+    assert getattr(envs, name) is BOOL_DEFAULTS[name]
+    assert not envs.is_set(name)
+    for value, expected in BOOLEANS:
+        monkeypatch.setenv(name, value)
+        assert getattr(envs, name) is expected
+        assert envs.is_set(name)
+    for invalid in ("2", "-1", "maybe", "enable"):
+        monkeypatch.setenv(name, invalid)
+        with pytest.raises(ValueError, match=name):
+            getattr(envs, name)
+
+
+@pytest.mark.parametrize("value,expected", [(None, 0), ("2", 2), *[(v, int(b)) for v, b in BOOLEANS]])
+def test_gdn_mode_is_not_a_boolean(monkeypatch, value, expected):
+    name = "VLLM_ROCM_GFX1030_GDN_ALU"
+    if value is not None:
+        monkeypatch.setenv(name, value)
+    assert envs.VLLM_ROCM_GFX1030_GDN_ALU == expected
+    monkeypatch.setenv(name, "3")
+    with pytest.raises(ValueError, match=name):
+        getattr(envs, name)
+
+
+@pytest.mark.parametrize(
+    "name,default,low,high",
+    [
+        ("VLLM_ROCM_GFX1030_WVSPLITK_EXT_MAX", 25, 5, 25),
+        ("VLLM_ROCM_GFX1030_WVSPLITK_SINGLE_MAX", 23, 5, 25),
+        ("VLLM_ROCM_GFX1030_WVSPLITK_CHUNK", 12, 2, 25),
+    ],
+)
+def test_wvsplitk_limits_are_typed_and_bounded(monkeypatch, name, default, low, high):
+    assert getattr(envs, name) == default
+    for value in (low, high):
+        monkeypatch.setenv(name, f" {value} ")
+        assert getattr(envs, name) == value
+    for invalid in ("", "true", "3.5", str(low - 1), str(high + 1), "9" * 5000):
+        monkeypatch.setenv(name, invalid)
+        with pytest.raises(ValueError, match=name):
+            getattr(envs, name)
+
+
+@pytest.mark.parametrize("component", COMPONENTS)
+def test_alu_precedence_and_component_isolation(monkeypatch, component):
+    monkeypatch.setenv("ALU_FORCE", "1")
+    monkeypatch.setenv(f"ALU_FORCE_{component}", "1")
+    assert envs.r2o_alu_disabled_reason(component) is None
+    flag = f"ALU_DISABLE_{component}"
+    # Unknown nonempty companion values remain true for backward compatibility.
+    for value in ("yes", "1", "unknown"):
+        monkeypatch.setenv(flag, value)
+        assert envs.r2o_alu_disabled_reason(component) == flag
+    for other in COMPONENTS:
+        if other != component:
+            assert envs.r2o_alu_disabled_reason(other) is None
+    monkeypatch.setenv("ALU_PLATFORM_COMPAT_ONLY", "on")
+    assert envs.r2o_alu_disabled_reason(component) == "ALU_PLATFORM_COMPAT_ONLY"
+    monkeypatch.setenv("ALU_DISABLE", " true ")
+    assert envs.r2o_alu_disabled_reason(component) == "ALU_DISABLE"
+    monkeypatch.setenv("ALU_DISABLE", "False")
+    monkeypatch.setenv("ALU_PLATFORM_COMPAT_ONLY", "")
+    monkeypatch.setenv(flag, "off")
+    assert envs.r2o_alu_disabled_reason(component) is None
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    assert envs.r2o_alu_disabled_reason(component) == "VLLM_BATCH_INVARIANT"
+
+
+@pytest.mark.parametrize("name", ["ALU_DISPATCH_DEBUG", "ALU_GEMM_DEBUG"])
+def test_debug_flags_honor_explicit_off(monkeypatch, name):
+    for value, expected in BOOLEANS:
+        monkeypatch.setenv(name, value)
+        assert getattr(envs, name) is expected
+
+
+@pytest.fixture(scope="module")
+def native_bool_probe(tmp_path_factory):
+    compiler = shutil.which("c++")
+    cmake = shutil.which("cmake")
+    if not compiler or not cmake:
+        pytest.skip("requires host C++ compiler and CMake")
+    if not (ROOT / "csrc/rocm/r2o_env.h").is_file():
+        pytest.skip("requires source checkout")
+    root = tmp_path_factory.mktemp("r2o-bool")
+    source = root / "probe.cpp"
+    source.write_text(
+        '#include "csrc/rocm/r2o_env.h"\n'
+        '#include <iostream>\n'
+        'int main() { try { std::cout << vllm::rocm::read_env_bool("R2O_BOOL", true); }'
+        ' catch (const std::invalid_argument& e) { std::cerr << e.what(); return 2; } }\n'
+    )
+    binary = root / "probe"
+    subprocess.run(
+        [compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT),
+         str(source), "-o", str(binary)],
+        check=True, capture_output=True, text=True,
+    )
+    script = root / "probe.cmake"
+    script.write_text(
+        f'include("{ROOT / "cmake/r2o_env.cmake"}")\n'
+        'r2o_read_env_bool(R2O_BOOL ON value)\n'
+        'message(STATUS "RESULT=${value}")\n'
+    )
+    return [str(binary)], [cmake, "-P", str(script)]
+
+
+@pytest.mark.parametrize("value,expected", [(None, True), *BOOLEANS, ("2", None), ("maybe", None)])
+def test_native_build_and_python_boolean_agree(monkeypatch, native_bool_probe, value, expected):
+    monkeypatch.delenv("R2O_BOOL", raising=False)
+    if value is not None:
+        monkeypatch.setenv("R2O_BOOL", value)
+    native, cmake = native_bool_probe
+    results = [subprocess.run(cmd, capture_output=True, text=True, env=os.environ.copy())
+               for cmd in (native, cmake)]
+    if expected is None:
+        with pytest.raises(ValueError, match="R2O_BOOL"):
+            read_bool("R2O_BOOL", True)
+        for result in results:
+            assert result.returncode != 0 and "R2O_BOOL" in result.stderr
+    else:
+        assert read_bool("R2O_BOOL", True) is expected
+        assert results[0].returncode == results[1].returncode == 0
+        assert results[0].stdout == str(int(expected))
+        assert f"RESULT={'ON' if expected else 'OFF'}" in results[1].stdout

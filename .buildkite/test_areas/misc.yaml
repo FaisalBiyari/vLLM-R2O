@@ -862,6 +862,10 @@ steps:
   - tests/multimodal
   - tests/rocm/test_r2o_architecture.py
   - tests/rocm/test_r2o_launch_environment.py
+  - tests/rocm/test_r2o_environment_policy.py
+  - vllm/r2o_env.py
+  - cmake/r2o_env.cmake
+  - csrc/rocm/r2o_env.h
   - vllm/v1/attention/ops/chunked_prefill_paged_decode.py
   - tests/renderers
   - tests/standalone_tests/lazy_imports.py
@@ -899,6 +903,7 @@ steps:
     pytest -v -s
     rocm/test_r2o_architecture.py
     rocm/test_r2o_launch_environment.py
+    rocm/test_r2o_environment_policy.py
   - pytest -v -s tools/test_check_test_tethering.py
   - pytest -v -s tools/test_check_agent_files.py
   - pytest -v -s tools/test_check_trust_remote_code.py

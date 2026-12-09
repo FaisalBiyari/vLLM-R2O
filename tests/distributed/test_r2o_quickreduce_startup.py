@@ -521,3 +521,25 @@ def test_asymmetric_startup_with_two_processes_and_pipe_transport(tmp_path):
         for receive, send in pipes:
             receive.close()
             send.close()
+
+@pytest.mark.parametrize("raw", ["0", "false", "no", "OFF", ""])
+def test_gfx1030_explicit_false_never_loads_native(monkeypatch, quickreduce_runtime, raw):
+    runtime = quickreduce_runtime
+    runtime.arch = "gfx1030"
+    monkeypatch.setenv("VLLM_ROCM_GFX1030_QUICK_REDUCE", raw)
+    monkeypatch.setenv("ALU_FORCE_QUICK_REDUCE", "1")
+    communicator = runtime.make(quant_level="FP")
+    assert communicator.disabled
+    assert "not explicitly enabled" in communicator.disabled_reason
+    assert not runtime.native.calls
+
+
+@pytest.mark.parametrize("regime", ["NONE", "INT4"])
+def test_gfx1030_disallowed_regime_never_loads_native(monkeypatch, quickreduce_runtime, regime):
+    runtime = quickreduce_runtime
+    runtime.arch = "gfx1030"
+    monkeypatch.setenv("VLLM_ROCM_GFX1030_QUICK_REDUCE", " true ")
+    communicator = runtime.make(quant_level=regime)
+    assert communicator.disabled
+    assert "uncompressed FP16" in communicator.disabled_reason
+    assert not runtime.native.calls
