@@ -1,204 +1,309 @@
 #!/usr/bin/env bash
-# ============================================================================
-# install-r2o.sh — one-shot R2O installer (gfx1030 / AMD RDNA2)
-#
-# Builds R2O (vLLM 0.34 + RDNA2 optimization line) from THIS repo into a
-# fresh, self-contained Python 3.12 venv:
-#   uv (auto-installed) -> CPython 3.12 -> ROCm SDK 10.1 (pip, TheRock)
-#   -> torch 2.13.0+rocm10.1.0 stack -> AMD fork-triton -> R2O wheel -> gates
-#
-# The recipe mirrors the lab's blessed build/MakeVenv scripts (pinned below).
-#
-# Usage:
-#   ./install-r2o.sh [--venv DIR] [--max-jobs N] [--alu-wheel PATH|URL] [--skip-alu]
-#
-# After install, activate and serve:
-#   source <venv>/bin/activate
-#   edit serve.sh: MODEL= and LOG= (or keep defaults)  ->  bash serve.sh
-#
-# Exit codes: 0 = built + gates passed. Anything else = read the FATAL line.
-# ============================================================================
-set -uo pipefail
+# R2O verified one-command installation (Linux x86_64 / Python 3.12 / gfx1030).
+# See docs/R2O_INSTALLATION_SECURITY.md for the dependency bundle contract.
+set -Eeuo pipefail
+umask 077
 
-# ---- blessed pins (verified against the shipped 0.12.0 wheel stack) --------
-ROCM_SDK_VERSION=${ROCM_SDK_VERSION:-10.1.0}
-TORCH_VERSION=${TORCH_VERSION:-2.13.0+rocm10.1.0}
-TORCHVISION_VERSION=${TORCHVISION_VERSION:-0.28.0+rocm10.1.0}
-TORCHAUDIO_VERSION=${TORCHAUDIO_VERSION:-2.11.0+rocm10.1.0}
-TRITON_BRANCH=${TRITON_BRANCH:-669b31ac}
-TRITON_VERSION_BASE=${TRITON_VERSION_BASE:-3.8.0}
-ROCM_INDEX=${ROCM_INDEX:-https://stable.repo.amd.com/rocm/whl-next/}
-ROCM_NIGHTLY_INDEX=${ROCM_NIGHTLY_INDEX:-https://nightly.repo.amd.com/rocm/whl-next/}
-GPU_ARCH=${GPU_ARCH:-gfx1030}
-
-VENV="${VENV:-$PWD/r2o-venv}"
+REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+VENV="${VENV:-$REPO/r2o-venv}"
 MAX_JOBS="${MAX_JOBS:-}"
+LOCK="${R2O_INSTALL_LOCK:-}"
+LOCK_SHA="${R2O_INSTALL_LOCK_SHA256:-}"
+WHEELHOUSE="${R2O_WHEELHOUSE:-}"
+PYTHON="${R2O_PYTHON:-}"
 ALU_WHL="${ALU_WHEEL:-}"
+ALU_SHA="${ALU_WHEEL_SHA256:-}"
 SKIP_ALU=0
-REPO="$(cd "$(dirname "$0")" && pwd)"
+CHECK_ONLY=0
+STAGE=""
+WORKTREE=""
+CREATED=0
 
-log() { printf '\n=== [%s] %s\n' "$(date '+%F %T')" "$*"; }
+log() { printf '\n=== %s\n' "$*"; }
 die() { printf '\n!!! FATAL: %s\n' "$*" >&2; exit 1; }
+usage() {
+  cat <<'USAGE'
+Usage: ./install-r2o.sh [--venv DIR] [--python PATH] [--max-jobs N]
+       [--lock FILE --lock-sha256 HEX] [--wheelhouse DIR]
+       [--alu-wheel PATH|HTTPS_URL --alu-sha256 HEX | --skip-alu]
+       [--check-only]
 
-while [ $# -gt 0 ]; do
+The installer uses a committed dependency lock, or an explicitly trusted
+external lock and SHA-256. Each wheel must be locally available or have an
+exact HTTPS URL in that lock. No live package-index resolution is performed.
+An existing trusted Python 3.12 interpreter (system or managed) is required.
+--check-only stages and verifies artifacts without installing or building.
+USAGE
+}
+need_value() { [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || die "$1 requires a value"; }
+
+while [[ $# -gt 0 ]]; do
   case "$1" in
-    --venv)      VENV="$2"; shift 2 ;;
-    --max-jobs)  MAX_JOBS="$2"; shift 2 ;;
-    --alu-wheel) ALU_WHL="$2"; shift 2 ;;
-    --skip-alu)  SKIP_ALU=1; shift ;;
-    *) die "unknown arg: $1" ;;
+    --help|-h) usage; exit 0 ;;
+    --venv) need_value "$@"; VENV="$2"; shift 2 ;;
+    --python) need_value "$@"; PYTHON="$2"; shift 2 ;;
+    --max-jobs) need_value "$@"; MAX_JOBS="$2"; shift 2 ;;
+    --lock) need_value "$@"; LOCK="$2"; shift 2 ;;
+    --lock-sha256) need_value "$@"; LOCK_SHA="$2"; shift 2 ;;
+    --wheelhouse) need_value "$@"; WHEELHOUSE="$2"; shift 2 ;;
+    --alu-wheel) need_value "$@"; ALU_WHL="$2"; shift 2 ;;
+    --alu-sha256) need_value "$@"; ALU_SHA="$2"; shift 2 ;;
+    --skip-alu) SKIP_ALU=1; shift ;;
+    --check-only) CHECK_ONLY=1; shift ;;
+    *) die "unknown argument: $1" ;;
   esac
 done
 
-[ -f "$REPO/README.md" ] && grep -q "R2O" "$REPO/README.md" || die "run this script from the R2O repo root"
-[ -e "$VENV" ] && die "$VENV already exists (refusing to touch an existing venv; pass --venv DIR)"
-[ "$(uname -s)-$(uname -m)" = "Linux-x86_64" ] || die "Linux x86_64 required"
-[ -n "$MAX_JOBS" ] || MAX_JOBS=$(( $(nproc) > 16 ? 16 : $(nproc) > 2 ? $(nproc) - 2 : 1 ))
-
-log "step 0: preflight"
-if [ ! -e /dev/kfd ]; then
-  echo "NOTE: /dev/kfd not found — build will proceed, but SERVING needs an AMD ROCm host."
-elif ! ls /dev/dri/renderD* >/dev/null 2>&1; then
-  echo "WARN: /dev/dri/renderD* missing — add your user to the render/video groups before serving."
+[[ "$(uname -s)-$(uname -m)" == Linux-x86_64 ]] || die "Linux x86_64 required"
+[[ $CHECK_ONLY == 1 || $EUID != 0 ]] || die "run as an unprivileged user, not root"
+if [[ -z "$MAX_JOBS" ]]; then
+  CORES=$(nproc)
+  MAX_JOBS=$(( CORES > 16 ? 16 : CORES > 2 ? CORES - 2 : 1 ))
 fi
-grep -qi "gfx1030\|Navi 21" <<<"$(lspci -nn 2>/dev/null || true)" || \
-  echo "WARN: no gfx1030/Navi21 GPU detected. R2O builds (kernels compile for gfx1030) but its optimizations only engage on RDNA2 gfx1030 hardware (RX 6800/6900 family, Radeon Pro V620/W6800X/W6900X)."
-
-log "step 1: Python 3.12 + virtualenv (uv)"
-if ! command -v uv >/dev/null 2>&1; then
-  echo "installing uv (astral.sh installer)…"
-  curl -LsSf https://astral.sh/uv/install.sh | sh || die "uv install failed"
-  export PATH="$HOME/.local/bin:$PATH"
+[[ "$MAX_JOBS" =~ ^[1-9][0-9]{0,2}$ ]] && (( MAX_JOBS <= 256 )) ||
+  die "max-jobs must be an integer in 1..256"
+if [[ $SKIP_ALU == 1 && ( -n "$ALU_WHL" || -n "$ALU_SHA" ) ]]; then
+  die "--skip-alu conflicts with companion wheel options"
 fi
-command -v uv >/dev/null 2>&1 || export PATH="$HOME/.local/bin:$PATH"
-uv python install 3.12 || die "uv python install 3.12"
-uv venv "$VENV" --python 3.12 --seed --managed-python || die "uv venv"
-VP="$VENV/bin/python"
-"$VP" -m pip install -U pip >/dev/null || die "pip upgrade"
-
-log "step 2: ROCm SDK $ROCM_SDK_VERSION (pip TheRock)"
-"$VP" -m pip install --index-url "$ROCM_INDEX" --extra-index-url "$ROCM_NIGHTLY_INDEX" \
-  "rocm[libraries,devel,device-$GPU_ARCH]==$ROCM_SDK_VERSION" || die "rocm sdk"
-"$VENV/bin/rocm-sdk" init || die "rocm-sdk init"
-
-log "step 3: torch stack"
-"$VP" -m pip install --index-url "$ROCM_INDEX" --extra-index-url "$ROCM_NIGHTLY_INDEX" \
-  "torch[device-$GPU_ARCH]==$TORCH_VERSION" \
-  "torchvision[device-$GPU_ARCH]==$TORCHVISION_VERSION" \
-  "torchaudio[device-$GPU_ARCH]==$TORCHAUDIO_VERSION" || die "torch stack"
-
-log "step 4: build tools"
-"$VP" -m pip install -U packaging 'cmake<4' ninja 'wheel==0.48.0' 'setuptools<80' pybind11==3.0.4 Cython || die "build tools"
-
-log "step 5: amd_smi (from SDK)"
-SDK_CORE_DIR=$("$VP" -c 'import _rocm_sdk_core, os; print(os.path.dirname(_rocm_sdk_core.__file__))')
-if ! "$VP" -c "import amdsmi" 2>/dev/null; then
-  if [ -f "$SDK_CORE_DIR/share/amd_smi/setup.py" ] || [ -f "$SDK_CORE_DIR/share/amd_smi/pyproject.toml" ]; then
-    "$VP" -m pip install "$SDK_CORE_DIR/share/amd_smi" >/dev/null || die "amd_smi"
-  elif [ -d "$SDK_CORE_DIR/share/amd_smi/amdsmi" ]; then
-    # SDK >= 10.1 ships amd_smi as a BARE package (no build backend) — install by copy
-    cp -a "$SDK_CORE_DIR/share/amd_smi/amdsmi" "$("$VP" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')/"
-  else
-    die "amd_smi: unknown SDK layout under $SDK_CORE_DIR/share/amd_smi"
+if [[ -n "$ALU_WHL" || -n "$ALU_SHA" ]]; then
+  [[ -n "$ALU_WHL" && "$ALU_SHA" =~ ^[0-9a-f]{64}$ ]] ||
+    die "--alu-wheel requires an independently trusted --alu-sha256"
+  if [[ "$ALU_WHL" != *://* ]]; then
+    [[ -f "$ALU_WHL" && ! -L "$ALU_WHL" ]] || die "companion must be a regular wheel"
+    ALU_WHL=$(realpath -e -- "$ALU_WHL")
   fi
 fi
-"$VP" -c "import amdsmi; print('amdsmi ok')" || die "amdsmi import"
-
-log "step 6: AMD fork-triton ${TRITON_VERSION_BASE}+git${TRITON_BRANCH}"
-TRITON_WHL=""; TRITON_FROM=""
-for IDX in "$ROCM_INDEX" "$ROCM_NIGHTLY_INDEX"; do
-  W=$(timeout 60 curl -sL "${IDX%/}/triton/" \
-    | grep -oE "triton-${TRITON_VERSION_BASE}%2Bgit${TRITON_BRANCH:0:8}[^\"<]*-cp312-cp312-[^\"]*linux[^\"<]*\.whl" | head -1)
-  [ -z "$W" ] || { TRITON_WHL="$W"; TRITON_FROM=$IDX; break; }
-done
-[ -n "$TRITON_WHL" ] || die "no prebuilt fork-triton wheel found for cp312 on the AMD indexes (branch $TRITON_BRANCH)"
-"$VP" -m pip install "${TRITON_FROM%/}/triton/$TRITON_WHL" || die "triton wheel install"
-# Protect the fork triton from later pip calls re-resolving TheRock's triton
-SP=$("$VP" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
-TORCH_DI=$(ls -d "$SP"/torch-*.dist-info 2>/dev/null | head -1)
-if [ -n "$TORCH_DI" ] && grep -q '^Requires-Dist: triton' "$TORCH_DI/METADATA"; then
-  sed -i '/^Requires-Dist: triton/d' "$TORCH_DI/METADATA"
-  sed -i "s|^\\(${TORCH_DI##*/}/METADATA\\),.*|\\1,,|" "$TORCH_DI/RECORD"
-  echo "torch METADATA triton requirement removed (fork triton protected)"
+if [[ -n "$LOCK" ]]; then
+  [[ "$LOCK_SHA" =~ ^[0-9a-f]{64}$ ]] ||
+    die "--lock requires an independently trusted --lock-sha256"
+  [[ -f "$LOCK" && ! -L "$LOCK" ]] || die "lock must be a regular file"
+  LOCK="$(realpath -e -- "$LOCK")" || die "lock does not exist"
+else
+  [[ -z "$LOCK_SHA" ]] || die "--lock-sha256 requires --lock"
 fi
-"$VP" -c "import triton; print('triton', triton.__version__)" || die "triton import"
 
-log "step 7: rust — not required (ROCm source builds ship the Python frontend; the reference wheel contains no Rust artifacts)"
+for tool in git realpath mktemp sha256sum curl nm; do
+  command -v "$tool" >/dev/null || die "required host tool missing: $tool"
+done
+if [[ -z "$PYTHON" ]]; then
+  PYTHON=$(command -v python3.12 || true)
+  if [[ -z "$PYTHON" ]] && command -v uv >/dev/null; then
+    PYTHON=$(UV_OFFLINE=1 UV_PYTHON_DOWNLOADS=never uv python find 3.12 2>/dev/null || true)
+  fi
+fi
+[[ -n "$PYTHON" ]] || die "install trusted Python 3.12 first or supply --python"
+PYTHON=$(command -v -- "$PYTHON") || die "Python executable not found"
+PYTHON=$(realpath -e -- "$PYTHON") || die "Python executable not found"
+"$PYTHON" -I -c 'import sys; assert sys.version_info[:2] == (3, 12)' ||
+  die "Python 3.12 required"
 
-log "step 8: vLLM requirements (preserves the pinned torch/triton stack)"
-"$VP" -m pip install -r "$REPO/requirements/rocm.txt" || die "requirements"
+COMMIT=$(git -C "$REPO" rev-parse --verify HEAD) || die "a Git source checkout is required"
+[[ -z "$(git -C "$REPO" status --porcelain --untracked-files=no)" ]] ||
+  die "tracked source is dirty; commit or restore changes before installing"
+if [[ -z "$LOCK" ]]; then
+  DEFAULT_LOCK="requirements/r2o-install-lock.json"
+  git -C "$REPO" cat-file -e "$COMMIT:$DEFAULT_LOCK" 2>/dev/null ||
+    die "no approved dependency lock is shipped yet; see docs/R2O_INSTALLATION_SECURITY.md"
+  WHEELHOUSE="${WHEELHOUSE:-$REPO/requirements/wheels}"
+else
+  WHEELHOUSE="${WHEELHOUSE:-$(dirname -- "$LOCK")/wheels}"
+fi
+WHEELHOUSE=$(realpath -m -- "$WHEELHOUSE")
+# Reject even a dangling symlink. Resolve only the parent, never an existing target.
+[[ ! -e "$VENV" && ! -L "$VENV" ]] || die "venv already exists: $VENV"
+PARENT=$(realpath -e -- "$(dirname -- "$VENV")") || die "venv parent must exist"
+VENV="$PARENT/$(basename -- "$VENV")"
+[[ ! -e "$VENV" && ! -L "$VENV" ]] || die "venv already exists: $VENV"
 
-log "step 9: build R2O wheel (WVSPLITK=1, vendored triton_kernels, PYTORCH_ROCM_ARCH=$GPU_ARCH, MAX_JOBS=$MAX_JOBS)"
-cd "$REPO" || die
-export PATH="$VENV/bin:$PATH"
-# The full installer always builds wvSplitK capability; do not change the
-# operator's runtime A/B setting in this process or its later import checks.
-export TRITON_KERNELS_SRC_DIR="$REPO/vllm/third_party/triton_kernels"
-[ -d "$TRITON_KERNELS_SRC_DIR" ] || die "vendored triton_kernels missing in this clone (repo incomplete?)"
-export PYTORCH_ROCM_ARCH="$GPU_ARCH"
-export MAX_JOBS CCACHE_NOHASHDIR=true
-VLLM_ROCM_GFX1030_WVSPLITK=1 "$VP" setup.py bdist_wheel -d "$REPO/dist" || die "bdist_wheel (build log above)"
-WHL=$(ls -t "$REPO"/dist/vllm-*.whl 2>/dev/null | head -1)
-[ -n "$WHL" ] || die "no wheel produced"
-echo "wheel: $WHL"; sha256sum "$WHL"
-"$VP" -m pip install --no-build-isolation --no-deps "$WHL" || die "wheel install"
+cleanup() {
+  local rc=$?
+  trap - EXIT
+  if [[ -n "$WORKTREE" && -d "$WORKTREE" ]]; then
+    git -C "$REPO" worktree remove --force "$WORKTREE" >/dev/null 2>&1 ||
+      printf 'WARNING: could not unregister private build worktree: %s\n' "$WORKTREE" >&2
+  fi
+  if [[ -n "$STAGE" ]]; then rm -rf -- "$STAGE"; fi
+  if (( rc != 0 )); then
+    printf 'INSTALL FAILED (status %s).\n' "$rc" >&2
+    if [[ $CREATED == 1 ]]; then
+      printf 'Incomplete venv retained for diagnosis: %s\n' "$VENV" >&2
+      printf 'Use a fresh --venv path on retry. Do not serve from this venv.\n' >&2
+    fi
+  fi
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+STAGE=$(mktemp -d -- "$PARENT/.r2o-install.XXXXXXXX") || die "private staging failed"
+mkdir -- "$STAGE/home" "$STAGE/tmp" "$STAGE/run" "$STAGE/output"
+WORKTREE="$STAGE/source"
+git -C "$REPO" -c core.hooksPath=/dev/null worktree add --detach "$WORKTREE" "$COMMIT"
 
-log "step 10: self-contained activate (SDK runtime env)"
-if ! grep -q "TheRock ROCm SDK runtime env" "$VENV/bin/activate"; then
-  cat >> "$VENV/bin/activate" <<'ACT'
+# Use an isolated build environment. The source, host interpreter, host
+# utilities, Git checkout and approved lock are the explicit trust roots.
+run() {
+  env -i PATH="${VENV}/bin:/usr/bin:/bin" HOME="$STAGE/home" TMPDIR="$STAGE/tmp" \
+    LANG=C.UTF-8 LC_ALL=C.UTF-8 PYTHONNOUSERSITE=1 \
+    PIP_CONFIG_FILE=/dev/null PIP_NO_INDEX=1 PIP_NO_INPUT=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_CACHE_DIR=1 \
+    CARGO_NET_OFFLINE=true UV_OFFLINE=1 \
+    ROCM_HOME="${SDK:-}" ROCM_PATH="${SDK:-}" HIP_PATH="${SDK:-}" \
+    LD_LIBRARY_PATH="${SDK_LIBS:-}" "$@"
+}
+cd "$STAGE/run"
+if [[ -z "$LOCK" ]]; then
+  LOCK="$STAGE/default-lock.json"
+  git -C "$REPO" show "$COMMIT:$DEFAULT_LOCK" > "$LOCK"
+  LOCK_SHA=$(sha256sum -- "$LOCK" | cut -d ' ' -f 1)
+fi
 
-# --- TheRock ROCm SDK runtime env (appended by install-r2o.sh) ---
-_SITE="$(python -c "import sysconfig; print(sysconfig.get_paths()[\"purelib\"])")"
-export ROCM_HOME="$_SITE/_rocm_sdk_devel"
+log "verify dependency manifest and wheel bytes before installing anything"
+run "$PYTHON" -I "$WORKTREE/tools/r2o_install_lock.py" stage \
+  "$LOCK" "$LOCK_SHA" "$WHEELHOUSE" "$STAGE/deps"
+if [[ -n "$ALU_WHL" ]]; then
+  ALU_FILE=$(run "$PYTHON" -I "$WORKTREE/tools/r2o_install_lock.py" alu \
+    "$ALU_WHL" "$ALU_SHA" "$STAGE/alu")
+fi
+if [[ $CHECK_ONLY == 1 ]]; then
+  echo "ARTIFACT_CHECK_COMPLETE (no package installed; no dependency or native qualification)"
+  exit 0
+fi
+
+log "create a fresh isolated Python environment"
+# Atomic directory creation protects against existing paths and concurrent runs.
+mkdir -- "$VENV" || die "could not reserve fresh venv directory"
+CREATED=1
+run "$PYTHON" -I -m venv "$VENV"
+VP="$VENV/bin/python"
+REPORT="$VENV/r2o-install"
+mkdir -- "$REPORT" "$REPORT/wheels"
+cp -- "$LOCK" "$REPORT/dependency-lock.json"
+[[ "$(sha256sum -- "$REPORT/dependency-lock.json" | cut -d ' ' -f 1)" == "$LOCK_SHA" ]] ||
+  die "lock changed after staging"
+printf '%s\n' "$COMMIT" > "$REPORT/source-commit.txt"
+printf '%s\n' "$LOCK_SHA" > "$REPORT/dependency-lock.sha256"
+git -C "$REPO" rev-parse "$COMMIT^{tree}" > "$REPORT/source-tree.txt"
+"$VP" -I --version > "$REPORT/python-version.txt"
+
+pip_install() {
+  run "$VP" -I -m pip --isolated install --no-index --no-deps \
+    --require-hashes --only-binary=:all: --no-cache-dir --disable-pip-version-check "$@"
+}
+log "install only verified locked wheels, including build tools"
+pip_install --force-reinstall -r "$STAGE/deps/requirements.lock"
+check_dependencies() {
+  run "$VP" -I "$WORKTREE/tools/r2o_check_environment.py" \
+    "$STAGE/deps/policy.json" "$WORKTREE" "$@"
+}
+check_dependencies | tee "$REPORT/dependency-check-before.txt"
+
+log "initialize verified ROCm SDK"
+run "$VENV/bin/rocm-sdk" init
+SITE=$(run "$VP" -I -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
+SDK="$SITE/_rocm_sdk_devel"
+SDK_LIBS="$SDK/lib:$SITE/_rocm_sdk_core/lib:$SITE/lib"
+[[ -x "$SDK/bin/hipcc" ]] || die "locked ROCm SDK compiler missing"
+run "$VP" -I -c 'import torch; assert torch.version.hip, "ROCm PyTorch required"'
+if ! run "$VP" -I -c 'import amdsmi' 2>/dev/null; then
+  # TheRock 10.1 can ship the bare AMD SMI package inside the verified SDK.
+  # Do not execute a separate setup.py or resolve another dependency.
+  [[ ! -e "$SITE/amdsmi" && ! -L "$SITE/amdsmi" &&
+     -d "$SITE/_rocm_sdk_core/share/amd_smi/amdsmi" ]] ||
+    die "AMD SMI unavailable; include its compatible wheel in the approved lock"
+  cp -a -- "$SITE/_rocm_sdk_core/share/amd_smi/amdsmi" "$SITE/"
+fi
+run "$VP" -I -c 'import amdsmi; print("amdsmi import OK")'
+
+log "build from the exact clean commit, without package-index or CMake fetches"
+[[ -d "$WORKTREE/vllm/third_party/triton_kernels" ]] || die "vendored Triton kernels missing"
+(
+  cd "$WORKTREE"
+  run env VLLM_TARGET_DEVICE=rocm VLLM_USE_PRECOMPILED=0 \
+    VLLM_USE_PRECOMPILED_RUST=0 VLLM_REQUIRE_RUST_FRONTEND=0 \
+    VLLM_ROCM_GFX1030_WVSPLITK=1 PYTORCH_ROCM_ARCH=gfx1030 \
+    MAX_JOBS="$MAX_JOBS" FETCHCONTENT_BASE_DIR="$STAGE/cmake-deps" \
+    TRITON_KERNELS_SRC_DIR="$WORKTREE/vllm/third_party/triton_kernels" \
+    CMAKE_ARGS="-DFETCHCONTENT_FULLY_DISCONNECTED=ON -DVLLM_GPU_ARCHES=gfx1030" \
+    "$VP" -I setup.py bdist_wheel -d "$STAGE/output"
+) 2>&1 | tee "$REPORT/build.log"
+shopt -s nullglob
+WHEELS=("$STAGE/output"/vllm-*.whl)
+[[ ${#WHEELS[@]} == 1 ]] || die "fresh build must produce exactly one vLLM wheel"
+WHL="$REPORT/wheels/$(basename -- "${WHEELS[0]}")"
+cp -- "${WHEELS[0]}" "$WHL"
+
+# Pin the exact newly built artifact, not an older dist/ wheel.
+wheel_requirement() {
+  run "$VP" -I -c 'import sys, hashlib
+from pathlib import Path
+p = Path(sys.argv[1]).resolve()
+with p.open("rb") as f:
+    digest = hashlib.file_digest(f, "sha256").hexdigest()
+print(f"{p.as_uri()} --hash=sha256:{digest}")' "$1" > "$2"
+}
+wheel_requirement "$WHL" "$STAGE/built.lock"
+pip_install -r "$STAGE/built.lock"
+
+log "verify native symbols, registered operators and graph-output ABI"
+ROCM_SO="$SITE/vllm/_rocm_C.abi3.so"
+[[ -f "$ROCM_SO" ]] || die "ROCm extension missing"
+nm -D "$ROCM_SO" > "$REPORT/rocm-symbols.txt"
+grep -q wvSplitK "$REPORT/rocm-symbols.txt" || die "wvSplitK symbols missing"
+run "$VP" -I - <<'PY'
+import torch, triton, vllm, vllm._rocm_C
+from vllm.triton_utils.force_first_config import _supported_triton
+
+assert torch.version.hip, "ROCm PyTorch required"
+assert _supported_triton(), "unrecognized AMD Triton distribution"
+assert torch.ops._rocm_C.rdna2_graph_output_abi() == 2
+for name in ("wvSplitK", "gptq_gemm_rdna2", "gptq_gemm_rdna2_prefill",
+             "gemma_rms_norm", "fused_add_gemma_rms_norm"):
+    assert callable(getattr(torch.ops._rocm_C, name)), name
+print("vLLM", vllm.__version__, "torch", torch.__version__, "Triton", triton.__version__)
+PY
+
+EXTRAS=(--with-vllm)
+if [[ -n "$ALU_WHL" ]]; then
+  log "install and verify the explicitly approved companion"
+  printf '%s\n' "$ALU_SHA" > "$REPORT/alu-wheel.sha256"
+  wheel_requirement "$ALU_FILE" "$STAGE/alu.lock"
+  [[ "$(sha256sum -- "$ALU_FILE" | cut -d ' ' -f 1)" == "$ALU_SHA" ]] ||
+    die "companion changed after staging"
+  pip_install -r "$STAGE/alu.lock"
+  run "$VP" -I - <<'PY'
+from vllm.v1.attention.backends.alu_policy import load_native
+native, reason = load_native()
+if native is None:
+    raise RuntimeError(reason)
+print("ALU decode ABI 3, attention integration ABI 1 and capabilities verified")
+PY
+  EXTRAS+=(--with-alu)
+else
+  echo "ALU not installed. Core R2O only; supply a qualified companion and SHA-256 for full acceleration."
+fi
+check_dependencies "${EXTRAS[@]}" | tee "$REPORT/dependency-check-after.txt"
+run "$VP" -I -m pip --isolated list --format=json > "$REPORT/installed-packages.json"
+(
+  cd "$REPORT/wheels"
+  sha256sum -- "$(basename -- "$WHL")" > "$REPORT/SHA256SUMS.txt"
+)
+
+# Keep the established activation experience. Resolve SDK paths from the
+# activated interpreter and replace (rather than append) host ROCm libs.
+cat >> "$VENV/bin/activate" <<'ACT'
+
+# R2O verified ROCm SDK runtime environment
+_R2O_SITE="$("$VIRTUAL_ENV/bin/python" -I -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+export ROCM_HOME="$_R2O_SITE/_rocm_sdk_devel"
 export ROCM_PATH="$ROCM_HOME"
 export HIP_PATH="$ROCM_HOME"
-export LD_LIBRARY_PATH="$_SITE/_rocm_sdk_devel/lib:$_SITE/_rocm_sdk_core/lib:$_SITE/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_LIBRARY_PATH="$ROCM_HOME/lib:$_R2O_SITE/_rocm_sdk_core/lib:$_R2O_SITE/lib"
+unset _R2O_SITE
 ACT
-fi
-
-log "step 11: gate — R2O kernels actually compiled in"
-# NOTE: run from /tmp — inside the repo dir, sys.path[0] is the SOURCE tree
-# (no .so files) and shadows the installed package.
-SP_DIR=$("$VP" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
-ROCM_SO="$SP_DIR/vllm/_rocm_C.abi3.so"
-[ -f "$ROCM_SO" ] || die "KERNEL GATE FAILED — $ROCM_SO missing (extension not built?)"
-NMSYM=$(nm -D "$ROCM_SO" | grep -cE "wvSplitK" || true)
-echo "wvSplitK symbols: $NMSYM"
-[ "$NMSYM" -gt 0 ] || die "KERNEL GATE FAILED — R2O wvSplitK kernels missing from _rocm_C (built without WVSPLITK=1?)"
-for sym in gptq_gemm_rdna2 rdna2_graph_output_abi gemma_rms_norm; do
-  echo "$sym: $(nm -D "$ROCM_SO" | grep -c "$sym" || true)"
-done
-( cd /tmp && "$VP" -c "import vllm, vllm._rocm_C, torch; assert torch.ops._rocm_C.rdna2_graph_output_abi() == 2; print('import ok:', vllm.__version__)" ) || die "installed-package import or RDNA2 independent-output ABI gate failed"
-
-log "step 12: alu_attn (attention/GDN kernels + platform plugin)"
-if [ "$SKIP_ALU" = "1" ]; then
-  echo "SKIPPED by request — full optimizations require the alu_attn wheel."
-elif [ -n "$ALU_WHL" ]; then
-  case "$ALU_WHL" in
-    http*) curl -fL -o /tmp/alu_attn.whl "$ALU_WHL" && ALU_WHL=/tmp/alu_attn.whl ;;
-  esac
-  "$VP" -m pip install --no-deps "$ALU_WHL" || die "alu_attn install"
-  "$VP" -c "import alu_attn; print('alu_attn', alu_attn.__version__)" || die "alu_attn import"
-elif "$VP" -c "import alu_attn" 2>/dev/null; then
-  "$VP" -c "import alu_attn; print('alu_attn', alu_attn.__version__, 'already installed')"
-else
-  echo "──────────────────────────────────────────────────────────────"
-  echo " alu_attn wheel NOT installed — the R2O build itself is done."
-  echo " For FULL optimizations download alu_attn (cp312):"
-  echo "   • attached as an asset on THIS repo's Releases page, or"
-  echo "   • from the ALU repository releases"
-  echo " then re-run:"
-  echo "   $VP -m pip install --no-deps /path/to/alu_attn-<ver>-cp312-cp312-linux_x86_64.whl"
-  echo "──────────────────────────────────────────────────────────────"
-fi
-
-log "step 13: import smoke"
-( cd /tmp && "$VP" -c "import vllm, torch; print('vllm', vllm.__version__); print('torch', torch.__version__)" ) || die "import smoke"
-[ -e /dev/kfd ] && "$VP" -c "import torch; print('gpus visible:', torch.cuda.device_count())" || echo "(no /dev/kfd — GPU check skipped)"
-
-echo
+# Only this marker means the complete requested install passed all gates.
+printf 'source=%s\nlock=%s\nalu=%s\n' "$COMMIT" "$LOCK_SHA" "${ALU_SHA:-none}" > "$REPORT/INSTALL_COMPLETE"
 echo "=== INSTALL_COMPLETE ==="
-echo "  venv   : $VENV"
-echo "  wheel  : $WHL"
-echo "  next   : source $VENV/bin/activate && bash $REPO/verify-r2o.sh"
-echo "  serve  : MODEL=/path/to/your-model bash $REPO/serve.sh   (knobs: PORT TP GMU MTP NOYARN LOG)"
+printf '  venv: %s\n  wheel: %s\n  report: %s\n' "$VENV" "$WHL" "$REPORT"
+printf '  next: source %q && bash %q\n' "$VENV/bin/activate" "$REPO/verify-r2o.sh"
+printf '  serve: VENV=%q MODEL=/path/to/your-model bash %q\n' "$VENV" "$REPO/serve.sh"
