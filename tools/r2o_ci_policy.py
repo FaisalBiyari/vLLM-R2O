@@ -9,7 +9,8 @@ from pathlib import Path
 # Each suite runs in a fresh pytest interpreter. Selectors intentionally
 # separate supported core, companion and withheld experimental routes.
 OFFLINE = (
-    ("ci-policy", ("tests/standalone_tests/test_r2o_ci_policy.py",), ""),
+    ("ci-policy", ("tests/standalone_tests/test_r2o_ci_policy.py",
+                   "tests/standalone_tests/test_r2o_ci_runner.py"), ""),
     ("installer", ("tests/standalone_tests/test_r2o_install_security.py",), ""),
     ("serving", ("tests/standalone_tests/test_r2o_serving_security.py",), ""),
     ("launcher", ("tests/rocm/test_r2o_launch_environment.py",), ""),
@@ -127,9 +128,14 @@ def validate_junit(path, profile, suite):
         require(allowed and expected_skips == 0, f"unexpected skip/xfail: {cls}::{name}")
         expected_skips += 1
     require(passed > 0, "no passing test cases")
-    for summary in ([root] if root.tag == "testsuite" else root.findall("testsuite")):
-        require(int(summary.get("failures", "0")) == 0
-                and int(summary.get("errors", "0")) == 0, "JUnit summary reports failures")
+    summaries = [root] if root.tag == "testsuite" else root.findall("testsuite")
+    require(len(summaries) == 1, "expected one pytest suite summary")
+    summary = summaries[0]
+    require(int(summary.get("failures", "0")) == 0
+            and int(summary.get("errors", "0")) == 0, "JUnit summary reports failures")
+    require(int(summary.get("tests", str(len(cases)))) == len(cases)
+            and int(summary.get("skipped", str(expected_skips))) == expected_skips,
+            "JUnit counts disagree with reported cases")
     return {"passed": passed, "expected_skips": expected_skips, "selected": len(cases)}
 
 
@@ -171,16 +177,21 @@ def validate_workflows(root):
         require(isinstance(jobs, dict) and bool(jobs), "workflow contains no jobs")
         for job in jobs.values():
             require(job.get("runs-on") == "ubuntu-24.04", "CI must use ephemeral hosted runner")
-            require(not set(job) & {"permissions", "uses", "environment", "container", "services"},
+            require(not set(job) & {"permissions", "uses", "environment", "container", "services",
+                                    "continue-on-error"},
                     "unreviewed job-level privilege or execution environment")
             steps = job.get("steps", [])
             require(isinstance(steps, list) and bool(steps), "workflow contains no steps")
+            checkouts = 0
             for step in steps:
+                require("continue-on-error" not in step, "CI steps cannot ignore failures")
                 if "uses" in step:
+                    checkouts += 1
                     require(re.fullmatch(r"actions/checkout@[0-9a-f]{40}", step["uses"]) is not None,
                             "only SHA-pinned checkout is approved")
-                    require(step.get("with", {}).get("persist-credentials") == "false",
-                            "checkout must not persist credentials")
+                    require(step.get("with") == {"persist-credentials": "false"},
+                            "checkout must use the triggering revision without persisted credentials")
                 if "run" in step:
                     require("$" + "{{" not in step["run"], "interpolated expression in shell")
+            require(checkouts == 1, "CI job must check out exactly one triggering revision")
     return [p.name for p in active]
