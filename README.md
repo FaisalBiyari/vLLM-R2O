@@ -247,6 +247,12 @@ scripts/                 # legacy names delegate to the canonical managed launch
 
 ## Validate
 
+The [R2O CI and qualification policy](docs/R2O_CI.md) defines the hosted
+CPU gate, installed-runtime tests, real gfx1030/ALU/Triton/QR profiles,
+and architecture isolation. Run `python3 -I -B tools/run_r2o_ci.py --plan`
+to inspect the test matrix. CPU checks do not establish ROCm qualification.
+The inherited upstream Actions definitions are inactive references.
+
 - `bash verify-r2o.sh` after full-profile install (use `--core-only` for core R2O; symbols, modules, switches and requested
   QuickReduce native ABI/profile; physical collective qualification is separate).
 - Server comes up and ALU engagement is confirmed by **kernel names** in a
