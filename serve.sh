@@ -8,9 +8,12 @@
 #   - --no-disable-custom-all-reduce -> --enable-custom-all-reduce (0.34 flag)
 #   - SITE resolved via sysconfig (cp312)
 # Knobs: PORT (8000) | TP (4) | GU (0,1,2,3) | GMU (0.92) | MTP (2|0) | NOYARN (1=262K plain)
-# Stop:  kill $(cat <pidfile>)   (path printed at start)
+# Management: bash serve.sh status|stop|logs (same PORT and R2O_STATE_DIR).
+# Default: follow private log; --detach starts without following.
 
-set -uo pipefail
+set -euo pipefail
+set +x
+umask 077
 log() { echo "[$(date -u +%H:%M:%S)] $*"; }
 die() { log "FATAL: $*"; exit 1; }
 
@@ -28,11 +31,40 @@ r2o_bool() {
   fi
 }
 
-REPO_DIR="$(cd "$(dirname "$0")" && pwd)"
-VENV="${VENV-$REPO_DIR/r2o-venv}"  # ./install-r2o.sh default location
-[ -n "$VENV" ] && [ -x "$VENV/bin/vllm" ] || die "no R2O venv found (run ./install-r2o.sh first, or set VENV=/path/to/venv)"
+REPO_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 PORT="${PORT:-8000}"
+[[ "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] && (( PORT <= 65535 )) || die "PORT must be 1..65535"
+STATE_DIR="${R2O_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/vllm-r2o}"
+CONTROL_PYTHON=$(command -v python3) || die "trusted host Python 3 required"
+CONTROL=(env -u LD_PRELOAD -u LD_LIBRARY_PATH -u PYTHONPATH -u PYTHONHOME
+         "$CONTROL_PYTHON" -I -S "$REPO_DIR/tools/r2o_serve_supervisor.py")
+CONTROL_ARGS=(--state-dir "$STATE_DIR" --port "$PORT"
+              --grace "${R2O_STOP_GRACE:-30}" --wait "${R2O_STOP_WAIT:-45}")
+DETACH=()
+case "${1:-}" in
+  status|stop|logs)
+    [[ $# == 1 ]] || die "management commands accept no extra arguments"
+    exec "${CONTROL[@]}" "$1" "${CONTROL_ARGS[@]}"
+    ;;
+  --help|-h)
+    echo "Usage: MODEL=/path/to/model bash serve.sh [--detach]"
+    echo "       PORT=8000 bash serve.sh status|stop|logs"
+    echo "See docs/R2O_SERVING_SECURITY.md for network, authentication and state settings."
+    exit 0 ;;
+  --detach) DETACH=(--detach); shift ;;
+  "") ;;
+  *) die "unknown command: $1" ;;
+esac
+[[ $# == 0 ]] || die "unexpected launcher arguments"
+[[ $EUID != 0 ]] || die "run serving as an unprivileged user"
+VENV="${VENV-$REPO_DIR/r2o-venv}"
+[ -n "$VENV" ] && [ -x "$VENV/bin/vllm" ] || die "no R2O venv found (run ./install-r2o.sh first, or set VENV=/path/to/venv)"
+VENV="$(cd -- "$VENV" && pwd -P)"
+if [[ -e "$VENV/r2o-install" && ! -f "$VENV/r2o-install/INSTALL_COMPLETE" ]]; then
+  die "incomplete verified installation; use a qualified venv"
+fi
 TP="${TP:-4}"
+[[ "$TP" =~ ^[1-9][0-9]{0,3}$ ]] || die "TP must be a positive decimal integer"
 GU="${GU:-0,1,2,3}"
 GMU="${GMU:-0.92}"
 MTP="${MTP:-0}"
@@ -41,11 +73,11 @@ NOYARN=$(r2o_bool NOYARN "${NOYARN-0}") || exit 1
 HOST_TAG=$(hostname -s | tr 'A-Z' 'a-z')
 CACHE_BASE="${R2O_CACHE_ROOT:-${XDG_CACHE_HOME:-$HOME/.cache}/vllm-r2o/$HOST_TAG/tp$TP}"
 DEFAULT_COMPILE_CONFIG='{"mode":3,"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,3,4,5,6,7,8,9]}'
-LOG="${LOG:-$REPO_DIR/logs/$HOST_TAG-r2o0120-$PORT.log}"
-PIDFILE=${LOG%.log}.pid
-mkdir -p "$(dirname "$LOG")"; : > "$LOG"
+LOG_ARGS=()
+if [[ -n "${LOG:-}" ]]; then LOG_ARGS=(--log "$LOG"); fi
 
-SITE=$("$VENV/bin/python" -c 'import sysconfig;print(sysconfig.get_paths()["purelib"])') \
+SITE=$(env -u LD_PRELOAD -u LD_LIBRARY_PATH -u PYTHONPATH -u PYTHONHOME \
+  "$VENV/bin/python" -I -c 'import sysconfig;print(sysconfig.get_paths()["purelib"])') \
   || die "venv python broken"
 
 if [ "$NOYARN" = "1" ]; then
@@ -64,28 +96,24 @@ else
   SPEC_ARGS=()
 fi
 
-# port-busy guard (never touch another server)
-"$VENV/bin/python" - "$PORT" <<'PY' || die "port $PORT already in use - set PORT=<other>"
-import socket, sys
-s = socket.socket(); rc = s.connect_ex(("127.0.0.1", int(sys.argv[1]))); s.close()
-sys.exit(0 if rc != 0 else 1)
-PY
-
 MODEL="${MODEL:?set MODEL=/path/to/your/model before running serve.sh}"
+[[ "$MODEL" != -* ]] || die "MODEL must not start with an option prefix"
 
 log "launch: R2O-0.12.0 (vllm 0.34 base) TP=$TP GU=$GU PORT=$PORT MTP=$MTP MAX_LEN=$MAX_LEN"
 # Inherit explicit architecture overrides verbatim; serving has no spoof default.
-nohup setsid env \
+exec "${CONTROL[@]}" start "${CONTROL_ARGS[@]}" "${LOG_ARGS[@]}" "${DETACH[@]}" -- env \
   -u ROCP_TOOL_ATTACH \
   -u LD_PRELOAD -u PYTHONPATH -u PYTHONHOME \
   -u HIP_VISIBLE_DEVICES -u CUDA_VISIBLE_DEVICES \
   -u GPU_DEVICE_ORDINAL \
   PYTHONNOUSERSITE=1 \
   PYTHONUNBUFFERED=1 \
-  ROCM_HOME=$SITE/_rocm_sdk_devel \
-  LD_LIBRARY_PATH=$SITE/_rocm_sdk_devel/lib:$SITE/_rocm_sdk_core/lib:$SITE/lib \
+  ROCM_HOME="$SITE/_rocm_sdk_devel" \
+  ROCM_PATH="$SITE/_rocm_sdk_devel" \
+  HIP_PATH="$SITE/_rocm_sdk_devel" \
+  LD_LIBRARY_PATH="$SITE/_rocm_sdk_devel/lib:$SITE/_rocm_sdk_core/lib:$SITE/lib" \
   VLLM_TARGET_DEVICE=rocm \
-  ROCR_VISIBLE_DEVICES=$GU \
+  ROCR_VISIBLE_DEVICES="$GU" \
   HIP_FORCE_DEV_KERNARG="${HIP_FORCE_DEV_KERNARG-1}" \
   NCCL_P2P_DISABLE="${NCCL_P2P_DISABLE-0}" \
   VLLM_SKIP_P2P_CHECK=0 \
@@ -132,7 +160,6 @@ nohup setsid env \
   --enable-chunked-prefill \
   --max-num-batched-tokens "${R2O_MAX_NUM_BATCHED_TOKENS:-8192}" \
   "${YARN_ARGS[@]}" \
-  --trust-remote-code \
   --skip-mm-profiling \
   --language-model-only \
   --generation-config auto \
@@ -145,18 +172,4 @@ nohup setsid env \
   --chat-template "$MODEL/chat_template.jinja" \
   --enable-per-request-metrics \
   --enable-force-include-usage \
-  --enable-prompt-tokens-details \
-  --host 0.0.0.0 \
-  --port "$PORT" \
-  > "$LOG" 2>&1 < /dev/null &
-
-sleep 1
-VPID=$(pgrep -o -f "$VENV/bin/vllm serve" 2>/dev/null)
-echo "${VPID:-$!}" > "$PIDFILE"
-log "launcher PID: $! (server: $(cat "$PIDFILE"))"
-log "Log:   $LOG"
-log "Stop:  kill \$(cat $PIDFILE)"
-log "Health: curl -s http://127.0.0.1:$PORT/health"
-log "following log (Ctrl-C stops the tail only; server keeps running)"
-
-tail -n +1 -F "$LOG"
+  --enable-prompt-tokens-details
