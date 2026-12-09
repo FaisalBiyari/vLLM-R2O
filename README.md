@@ -6,14 +6,25 @@ parts; this fork fixes the workstation/pro RDNA2 path.
 
 **Author:** Faisal Biyari (vLLM fork + ALU Attention)
 
-## Quick start (one command)
+## Quick start (one command with an approved dependency bundle)
+
+Current main requires an independently approved wheel manifest. The release
+lock has not yet been qualified or shipped. See
+[verified installation](docs/R2O_INSTALLATION_SECURITY.md) before installing.
+The historical release wheels are not evidence of current-main compatibility.
 
 ```bash
 git clone https://github.com/FaisalBiyari/vLLM-R2O.git && cd vLLM-R2O
-./install-r2o.sh                      # builds a self-contained ./r2o-venv (Python 3.12 + ROCm SDK via pip — no system packages needed)
-bash verify-r2o.sh                    # proves the R2O kernels are in the build (activate the venv first: source r2o-venv/bin/activate)
-MODEL=/path/to/your-model bash serve.sh     # env-overridable: MODEL PORT TP GMU MTP NOYARN LOG
+./install-r2o.sh --lock /trusted/r2o-install-lock.json \
+  --lock-sha256 "$APPROVED_LOCK_SHA256" --wheelhouse /trusted/wheels --skip-alu
+source r2o-venv/bin/activate
+bash verify-r2o.sh --core-only
+MODEL=/path/to/your-model bash serve.sh
 ```
+
+Once the approved dependency lock ships in the trusted release commit, the
+plain `./install-r2o.sh` entry point will consume it automatically. Supply a
+verified ALU wheel and its SHA-256 to enable the full profile.
 
 ⚠️ **Hardware scope:** the R2O compute-kernel additions target **gfx1030 /
 Navi 21** (RX 6800/6800 XT/6900 XT/6900 XTX, Radeon Pro
@@ -23,7 +34,7 @@ including CDNA: QuickReduce requires group qualification, legacy custom-AR/AITER
 IPC is withheld, and graph capture uses RCCL. See the
 [optimization and hardware matrix](docs/OPTIMIZATIONS.md).
 
-The current `serve.sh` retains the six tuned compute requests, preserves explicit environment overrides, and leaves QuickReduce and legacy custom AR off by default. See [environment policy](docs/R2O_ENVIRONMENT_POLICY.md). Full acceleration requires a compatible `alu_attn` companion wheel; the installer consumes it via `--alu-wheel` (see step 12). Current main checks the native attention ABI before selecting ALU; the historical release asset is not evidence of compatibility.
+The current `serve.sh` retains the six tuned compute requests, preserves explicit environment overrides, and leaves QuickReduce and legacy custom AR off by default. See [environment policy](docs/R2O_ENVIRONMENT_POLICY.md). Full acceleration requires a compatible `alu_attn` companion wheel; the installer consumes it via `--alu-wheel` and mandatory `--alu-sha256`. Current main checks the native attention ABI before selecting ALU; the historical release asset is not evidence of compatibility.
 
 ## Versions (read this first)
 
@@ -153,52 +164,27 @@ VLLM_ROCM_GFX1030_GDN_STATIC_WINNERS=1 # gfx1030 GDN static configuration reques
 ```
 Build-time: `VLLM_ROCM_GFX1030_WVSPLITK=1` at compile enables the C++ path too.
 
-## Requirements
+## Requirements and verified source build
 
-- Linux x86_64, **Python 3.12** — the installer provisions it via `uv --managed-python`; no system Python changes needed.
-- ROCm stack comes from the AMD wheel indexes (pip), not system `/opt/rocm`:
-  `rocm[libraries,devel,device-gfx1030]==10.1.0`,
-  `torch==2.13.0+rocm10.1.0` (+ torchvision `0.28.0+rocm10.1.0`, torchaudio `2.11.0+rocm10.1.0`),
-  AMD fork `triton==3.8.0+git669b31ac.rocm10.0.0` (prebuilt wheel picked automatically).
-- ~15 GB disk for the venv + build, 1–2 CPU-hours for the HIP compile.
-- 4× gfx1030 GPU for the reference config (W6800X / V620 / W6900X).
-- A companion `alu_attn` wheel meeting the ABI gates above. The historical 0.13.1 release wheel is not yet qualified against current main; use a source-built, verified companion. The attention kernels live in the ALU repository.
+- Linux x86_64, trusted **Python 3.12** with venv support, and host build tools.
+  An existing uv-managed Python is supported; no bootstrap script is executed.
+- Independently approved, complete dependency lock for gfx1030 / ROCm 10.1,
+  torch 2.13.0+rocm10.1.0 and the exact AMD Triton fork.
+- Free disk space for both staged dependency wheels and a clean native build.
+- For the reference workload, 4× gfx1030 GPUs (W6800X / V620 / W6900X).
+- Optional current ALU companion wheel, with independently trusted hash and
+  compatible ABI. The historical 0.13.1 wheel is not qualified against main.
 
-## Build (manual path — what `install-r2o.sh` automates)
+The supported source-build path is the verified installer, not an unpinned
+manual pip install. See [installation security](docs/R2O_INSTALLATION_SECURITY.md)
+for lock preparation, artifact-only preflight, optional ALU installation,
+build reports and outstanding qualification. Use a dedicated shell when
+activating the resulting venv to select its ROCm SDK libraries.
 
-⚠️ Always `source <venv>/bin/activate` before building or running — a bare
-venv-python without activation mixes system/host ROCm with the venv SDK and
-aborts (MLIR double-register).
-
-```bash
-cd <this-tree>
-# (no Rust step — the ROCm source build ships the Python frontend; the
-#  reference wheel contains no Rust artifacts)
-
-# 2) build install -- build env is MANDATORY:
-#    WVSPLITK=1  -> compiles the R2O skinny-GEMM decode kernels (default OFF = plain vLLM)
-#    TRITON_KERNELS_SRC_DIR -> the VENDORED kernels (build never reaches git)
-export TRITON_KERNELS_SRC_DIR=$(pwd)/vllm/third_party/triton_kernels
-VLLM_ROCM_GFX1030_WVSPLITK=1 CCACHE_NOHASHDIR=true \
-  python -m pip install --no-build-isolation --no-deps .
-
-# 3) ALU Attention (separate repo, build and verify a compatible wheel)
-python -m pip install /absolute/path/to/compatible_alu_attn.whl
-python -c "from vllm.v1.attention.backends.alu_policy import load_native; native, reason = load_native(); assert native is not None, reason"
-
-# 4) optional QuickReduce: rebuild experimental/gfx1030/quickreduce/ from this
-#    corrected source and qualify the resulting R2O ABI 1 module. Historical
-#    alu_attn QR libraries are not assumed compatible. See docs/R2O_QUICKREDUCE.md.
-
-# 5) verify the R2O kernels actually compiled in (must print > 0, not 0):
-python - <<'PY'
-import subprocess, vllm._rocm_C as c
-n = subprocess.run(["nm", "-D", c.__file__], capture_output=True, text=True).stdout
-print("wvSplitK symbols:", n.count("wvSplitK"))
-assert n.count("wvSplitK") > 0, "R2O kernels MISSING - rebuild with VLLM_ROCM_GFX1030_WVSPLITK=1"
-PY
-python -c "import alu_attn; print('alu_attn', alu_attn.__version__)"
-```
+Optional QuickReduce is a separate build/qualification of the corrected
+experimental/gfx1030/quickreduce sources; see
+[QuickReduce](docs/R2O_QUICKREDUCE.md). Do not assume a historical external
+library meets the current ABI.
 
 ## Run (reference: Qwen3.8-27B fp16, TP4, XGMI hive)
 
@@ -237,14 +223,14 @@ install-r2o.sh           # one-command installer (venv + SDK + torch + fork-trit
 verify-r2o.sh            # kernel symbols + switches + GPU visibility + requested QR ABI
 docs/OPTIMIZATIONS.md    # complete optimization catalog + hardware matrix + engagement proofs
 experimental/gfx1030/    # quick-reduce (src + build.sh) + provenance
-docker-r2o/              # ⚠ 0.11.0-generation image recipe (NOT re-validated on 0.34)
+docker-r2o/              # retired build recipe; entrypoint retained for review
 patches/                 # every R2O change as a .patch + apply/kit scripts
 scripts/                 # per-host lab launch helpers (historical)
 ```
 
 ## Validate
 
-- `bash verify-r2o.sh` after install (symbols, modules, switches and requested
+- `bash verify-r2o.sh` after full-profile install (use `--core-only` for core R2O; symbols, modules, switches and requested
   QuickReduce native ABI/profile; physical collective qualification is separate).
 - Server comes up and ALU engagement is confirmed by **kernel names** in a
   trace/metrics (e.g. `gdn_dec_v4` / `m1_ksplit` present) or the ALU capability
@@ -256,11 +242,12 @@ scripts/                 # per-host lab launch helpers (historical)
 Smoke-validated 2026-12-05 on 4× W6800X XGMI: temp=0 correctness (391 / Paris /
 13), tools pass, 51.5 t/s @ MTP:2.
 
-## Docker (legacy recipe)
+## Docker (retired legacy recipe)
 
-`docker-r2o/` is the **0.11.0-generation** self-sufficient image recipe. It has
-not been re-validated against this 0.34 tree; use the venv path above, or
-contribute the port.
+The unqualified 0.11.0-generation image recipe is retired. Its build helpers
+and Dockerfile refuse to build; the old recipe is preserved in Git history.
+Use the verified native installer. A future image needs the same approved
+lock and native/hardware qualification. See [Docker status](docker-r2o/README.md).
 
 ## Lineage
 
