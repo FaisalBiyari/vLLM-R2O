@@ -70,7 +70,33 @@ def verify_patch(repo, base, expected_tree, patch, expected_sha256):
     return actual
 
 
+def verify_from_base_only(repo, base, revision, expected_tree, patch, sha256):
+    """Round-trip using only the pinned base snapshot, not the target objects."""
+    require(bool(patch), "empty patch")
+    source = Path(repo).resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix="r2o-port-base-") as tmp:
+        scratch = Path(tmp) / "base.git"
+        git(Path(tmp), "init", "--bare", "--object-format=sha1", "--template=",
+            str(scratch))
+        # Fetch a single base snapshot from the trusted local source. No
+        # network transport, clone hardlinks, alternates or target history.
+        git(scratch, "-c", "protocol.allow=never", "-c", "protocol.file.allow=always",
+            "fetch", "--no-tags", "--no-recurse-submodules", "--depth=1",
+            "--no-write-fetch-head", "--", str(source), base)
+        require(not (scratch / "objects/info/alternates").exists(),
+                "base verification must not use alternate objects")
+        require(commit_tree(scratch, base) == commit_tree(source, base),
+                "isolated base tree mismatch")
+        missing = git(scratch, "cat-file", "--batch-check",
+                      data=f"{revision}\n{expected_tree}\n".encode()).decode().splitlines()
+        require(missing == [f"{revision} missing", f"{expected_tree} missing"],
+                "base verification unexpectedly contains target objects")
+        return verify_patch(scratch, base, expected_tree, patch, sha256)
+
+
 def export_patch(repo, base, revision, output):
+    require(git(repo, "rev-parse", "--is-shallow-repository").strip() == b"false",
+            "export requires a full, non-shallow source repository")
     base_tree = commit_tree(repo, base)
     target_tree = commit_tree(repo, revision)
     git(repo, "merge-base", "--is-ancestor", base, revision)
@@ -79,7 +105,7 @@ def export_patch(repo, base, revision, output):
                 "--src-prefix=a/", "--dst-prefix=b/", "--ignore-submodules=none",
                 "--submodule=short", base, revision, "--")
     sha256 = hashlib.sha256(patch).hexdigest()
-    verify_patch(repo, base, target_tree, patch, sha256)
+    verify_from_base_only(repo, base, revision, target_tree, patch, sha256)
     manifest = {"schema": 1, "base": base, "base_tree": base_tree,
                 "revision": revision, "tree": target_tree, "patch_sha256": sha256}
     # Publish only after exact tree reproduction. Never overwrite existing
