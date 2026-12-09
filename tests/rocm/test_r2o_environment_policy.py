@@ -2,17 +2,38 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """R2O startup policy tests, including independent host-native/build parsers."""
 
+import importlib.util
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
-from vllm import envs
-from vllm.r2o_env import read_bool
-
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def _load_source(name, filename):
+    spec = importlib.util.spec_from_file_location(name, ROOT / "vllm" / filename)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+# Import the exact registry and parser without vLLM's Torch-dependent package
+# initialization. No policy function is mocked. The registry consults its
+# own module identity, so keep the uniquely named source module registered.
+_parser = _load_source("_r2o_test_env_parser", "r2o_env.py")
+with patch.dict(sys.modules, {"vllm.r2o_env": _parser}):
+    _registry = _load_source("_r2o_test_env_registry", "envs.py")
+sys.modules[_registry.__name__] = _registry
+envs = _registry
+read_bool = _parser.read_bool
+
 BOOL_DEFAULTS = {
     "VLLM_ROCM_GFX1030_CUSTOM_AR": False,
     "VLLM_ROCM_GFX1030_QUICK_REDUCE": False,
