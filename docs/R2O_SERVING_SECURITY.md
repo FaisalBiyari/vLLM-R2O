@@ -184,8 +184,9 @@ These tests use a synthetic executable, real local sockets, ASGI scopes,
 test-only TLS material, process ownership and real Linux pidfds. They
 exercise authentication, invalid inputs, lifecycle, unrelated process
 preservation, filesystem permissions and reference arguments without
-allocating a GPU or downloading a model. The dedicated serving-security
-workflow runs the standalone suite on Ubuntu 24.04. They are not evidence
+allocating a GPU or downloading a model. The [R2O CPU gate](R2O_CI.md) includes both standalone and launcher suites;
+the installed-runtime profile also tests the actual CLI and application
+middleware construction. These regressions are not evidence
 of end-to-end TLS/frontend, native ROCm, ALU, performance, or distributed
 qualification. Before release, use a clean current-main build on the
 target hardware: verify authenticated and rejected HTTP/WebSocket
