@@ -3,14 +3,15 @@
 Architecture selection follows the visible GPU that will execute the operation.
 R2O no longer treats the first physical AMD SMI device, the first device used
 by a native helper, or a compilation target as the architecture of every GPU.
-The serving script and image also stop supplying an implicit HSA override.
+The serving script and historical image entrypoint stop supplying an implicit
+HSA override. Correction 9 retires the historical Docker build recipe.
 
 ## Explicit overrides remain supported
 
 `HSA_OVERRIDE_GFX_VERSION` remains an operator-controlled ROCm setting. R2O
 preserves an inherited value verbatim, including an explicitly empty value.
-An unset override stays unset. Neither `serve.sh` nor the Dockerfile injects
-`10.3.0`; the Dockerfile no longer sets it during compilation either.
+An unset override stays unset. Neither `serve.sh` nor the retained historical
+entrypoint injects `10.3.0`. The retired Dockerfile cannot build an image.
 
 For an environment that intentionally requires the existing override, set it
 before starting the process:
@@ -19,10 +20,10 @@ before starting the process:
 HSA_OVERRIDE_GFX_VERSION=10.3.0 MODEL=/path/to/model bash serve.sh
 ```
 
-For Docker, pass the setting explicitly with
-`-e HSA_OVERRIDE_GFX_VERSION=10.3.0` when it is part of the qualified deployment.
-The image retains its gfx1030 compilation target. Removing the runtime
-override does not turn a gfx1030-only image into a multi-architecture build.
+For a future qualified Docker deployment, pass the setting explicitly with
+`-e HSA_OVERRIDE_GFX_VERSION=10.3.0` if required. Removing the runtime override
+never turns a gfx1030-only build into a multi-architecture build. See the
+[retirement notice](../docker-r2o/README.md).
 
 R2O uses the effective architecture reported by ROCm under that configuration.
 It does not convert the override text into proof that a GPU is compatible.
