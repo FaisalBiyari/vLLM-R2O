@@ -52,7 +52,6 @@ def export_evidence(source, destination, revision, tree):
     # Never copy raw XML, test identifiers/parameters, captured output,
     # traceback text, arbitrary metadata, host paths or environment values.
     # Numbered synthetic case IDs preserve the independently validated counts.
-    os.umask(0o077)
     destination.mkdir(mode=0o700)
     for record in clean:
         name, count = record["suite"], record["passed"]
@@ -77,6 +76,7 @@ def main():
     parser.add_argument("--revision", required=True)
     parser.add_argument("--tree", required=True)
     args = parser.parse_args()
+    os.umask(0o077)
     try:
         export_evidence(args.input, args.output, args.revision, args.tree)
     except (OSError, ValueError, ET.ParseError):

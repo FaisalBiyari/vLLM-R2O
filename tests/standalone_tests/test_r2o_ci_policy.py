@@ -12,25 +12,7 @@ spec = importlib.util.spec_from_file_location("r2o_ci_policy", ROOT / "tools/r2o
 policy = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(policy)
 
-CHECKOUT = "actions/checkout@" + "a" * 40
-WORKFLOW = f"""name: R2O fixture
-on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
-  workflow_dispatch:
-permissions:
-  contents: read
-jobs:
-  test:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: {CHECKOUT}
-        with:
-          persist-credentials: false
-      - run: python3 test.py
-"""
+WORKFLOW = (ROOT / ".github/workflows/r2o-cpu.yml").read_text()
 
 
 class PolicyTests(unittest.TestCase):
@@ -101,29 +83,47 @@ class PolicyTests(unittest.TestCase):
         self.assertIn("tests/rocm/test_r2o_triton_selection_gpu.py", policy.inventory(ROOT))
 
     def test_workflow_trust_boundary(self):
-        path = self.workflows / "r2o-test.yml"
+        path = self.workflows / "r2o-cpu.yml"
         path.write_text(WORKFLOW)
-        self.assertEqual(policy.validate_workflows(self.root), ["r2o-test.yml"])
+        self.assertEqual(policy.validate_workflows(self.root), ["r2o-cpu.yml"])
         mutations = (
-            WORKFLOW.replace("contents: read", "contents: write"),
-            WORKFLOW.replace("ubuntu-24.04", "self-hosted"),
-            WORKFLOW.replace("pull_request:", "pull_request_target:"),
-            WORKFLOW.replace(CHECKOUT, "actions/checkout@v4"),
-            WORKFLOW.replace("persist-credentials: false", "persist-credentials: true"),
-            WORKFLOW.replace("branches: [main]", "branches: [other]"),
-            WORKFLOW.replace("python3 test.py", "echo $" + "{{ github.event.issue.title }}"),
-            WORKFLOW.replace("python3 test.py", "echo $" + "{{ secrets.API_KEY }}"),
-            WORKFLOW.replace("runs-on: ubuntu-24.04", "runs-on: ubuntu-24.04\n    environment: production"),
-            WORKFLOW.replace("contents: read", "contents: read\n  contents: write"),
+            ("contents: read", "contents: write"),
+            ("ubuntu-24.04", "self-hosted"),
+            ("pull_request:", "pull_request_target:"),
+            ("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", "actions/checkout@v7"),
+            ("persist-credentials: false", "persist-credentials: true"),
+            ("branches: [main]", "branches: [other]"),
+            ("    timeout-minutes: 20", "    timeout-minutes: 20\n    continue-on-error: true"),
+            ("    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'", "    if: false"),
+            ("          /usr/bin/python3 -I -B tools/run_r2o_ci.py --check", "          true"),
+            ("          /usr/bin/python3 -I -B tools/run_r2o_ci.py --profile offline", "          true # /usr/bin/python3 -I -B tools/run_r2o_ci.py --profile offline"),
+            ("      - name: Validate workflow policy and execute all dependency-light regressions", "      - name: Validate workflow policy and execute all dependency-light regressions\n        if: false"),
+            ("        if: github.ref == 'refs/heads/main'", "        if: always()"),
+            ("actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9", "actions/upload-artifact@v7"),
+            ("/r2o-evidence-${{ github.run_id }}-${{ github.run_attempt }}", "/r2o-cpu-${{ github.run_id }}-${{ github.run_attempt }}"),
+            ("if-no-files-found: error", "if-no-files-found: ignore"),
+            ("include-hidden-files: false", "include-hidden-files: true"),
+            ("retention-days: 30", "retention-days: 90"),
+            ("contents: read", "contents: read\n  contents: write"),
+            ("  workflow_dispatch:\n", ""),
+            ("  push:\n    branches: [main]\n", ""),
+            ("          test \"$(id -u)\" != 0", "          echo ${{ secrets.API_KEY }}"),
+            ("    runs-on: ubuntu-24.04", "    runs-on: ubuntu-24.04\n    environment: production"),
         )
-        for value in mutations:
-            with self.subTest(value=value), self.assertRaises(ValueError):
-                path.write_text(value)
-                policy.validate_workflows(self.root)
-        path.write_text(WORKFLOW)
+        for original, replacement in mutations:
+            with self.subTest(original=original):
+                self.assertIn(original, WORKFLOW)
+                path.write_text(WORKFLOW.replace(original, replacement))
+                with self.assertRaises(ValueError):
+                    policy.validate_workflows(self.root)
+        path.write_text(WORKFLOW + "\n# Comment-only changes are harmless.\n")
+        self.assertEqual(policy.validate_workflows(self.root), ["r2o-cpu.yml"])
         path.rename(self.workflows / "upstream.yml")
         with self.assertRaisesRegex(ValueError, "unreviewed"):
             policy.validate_workflows(self.root)
+
+    def test_committed_workflow_contract(self):
+        self.assertEqual(policy.validate_workflows(ROOT), ["r2o-cpu.yml"])
 
     def test_legacy_native_experiment_not_required_for_serving(self):
         qr_selection = policy.PROFILES["gfx1030-qr"][0][2]

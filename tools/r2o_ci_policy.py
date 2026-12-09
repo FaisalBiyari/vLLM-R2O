@@ -140,8 +140,69 @@ def validate_junit(path, profile, suite):
     return {"passed": passed, "expected_skips": expected_skips, "selected": len(cases)}
 
 
+# This is an independent, reviewed workflow contract. Semantic changes,
+# including dependency pin updates, require explicit review of both files.
+CPU_WORKFLOW_CONTRACT = r'''name: R2O CPU regression
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  offline:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      # Install only Ubuntu archive packages on the ephemeral runner, before
+      # checking out contributed code. No pip/uv/bootstrap downloads.
+      - name: Install CPU test tools from signed Ubuntu repositories
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-pytest python3-yaml python3-packaging python3-pip python3-venv g++ cmake openssl git
+          dpkg-query -W python3 python3-pytest python3-yaml python3-packaging python3-pip python3-venv g++ cmake openssl git
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Validate workflow policy and execute all dependency-light regressions
+        run: |
+          test "$(id -u)" != 0
+          /usr/bin/python3 -I -B -c 'import sys, pytest, yaml, packaging, pip; assert sys.version_info[:2] == (3, 12)'
+          /usr/bin/python3 -I -B tools/run_r2o_ci.py --check
+          bash -n serve.sh
+          bash -n install-r2o.sh
+          bash -n verify-r2o.sh
+          for file in scripts/*.sh docker-r2o/*.sh; do bash -n "$file"; done
+          /usr/bin/python3 -I -B tools/run_r2o_ci.py --profile offline --revision "$GITHUB_SHA" --report "$RUNNER_TEMP/r2o-cpu-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+      - name: Export sanitized passing evidence
+        if: github.ref == 'refs/heads/main'
+        run: |
+          /usr/bin/python3 -I -B tools/r2o_ci_evidence.py --input "$RUNNER_TEMP/r2o-cpu-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --output "$RUNNER_TEMP/r2o-evidence-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --revision "$GITHUB_SHA" --tree "$(git rev-parse "$GITHUB_SHA^{tree}")"
+      - name: Upload sanitized passing evidence
+        if: github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: r2o-cpu-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/r2o-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 30
+          include-hidden-files: false
+          overwrite: false
+'''
+
+
 def validate_workflows(root):
-    """Check the fork's active workflow trust boundary, not archived YAML."""
+    """Fail closed on changes to the one supported hosted CI workflow."""
     import yaml
 
     class UniqueLoader(yaml.BaseLoader):
@@ -157,42 +218,12 @@ def validate_workflows(root):
 
     UniqueLoader.add_constructor("tag:yaml.org,2002:map", mapping)
     active = sorted((root / ".github/workflows").glob("*.y*ml"))
-    require(bool(active), "no active CI workflow")
-    for path in active:
-        require(path.name.startswith("r2o-"), f"unreviewed active workflow: {path.name}")
-        source = path.read_text()
-        data = yaml.load(source, Loader=UniqueLoader)
-        require(isinstance(data, dict), f"invalid workflow: {path.name}")
-        require(data.get("permissions") == {"contents": "read"}, "CI token must be read-only")
-        events = data.get("on")
-        require(isinstance(events, dict) and bool(events)
-                and set(events) <= {"push", "pull_request", "workflow_dispatch"},
-                "privileged/unreviewed CI event")
-        require("secrets." not in source and "pull_request_target" not in source,
-                "secret/privileged workflow reference")
-        for event in ("push", "pull_request"):
-            if event in events:
-                require(isinstance(events[event], dict)
-                        and events[event].get("branches") == ["main"], "CI must target main")
-        jobs = data.get("jobs")
-        require(isinstance(jobs, dict) and bool(jobs), "workflow contains no jobs")
-        for job in jobs.values():
-            require(job.get("runs-on") == "ubuntu-24.04", "CI must use ephemeral hosted runner")
-            require(not set(job) & {"permissions", "uses", "environment", "container", "services",
-                                    "continue-on-error"},
-                    "unreviewed job-level privilege or execution environment")
-            steps = job.get("steps", [])
-            require(isinstance(steps, list) and bool(steps), "workflow contains no steps")
-            checkouts = 0
-            for step in steps:
-                require("continue-on-error" not in step, "CI steps cannot ignore failures")
-                if "uses" in step:
-                    checkouts += 1
-                    require(re.fullmatch(r"actions/checkout@[0-9a-f]{40}", step["uses"]) is not None,
-                            "only SHA-pinned checkout is approved")
-                    require(step.get("with") == {"persist-credentials": "false"},
-                            "checkout must use the triggering revision without persisted credentials")
-                if "run" in step:
-                    require("$" + "{{" not in step["run"], "interpolated expression in shell")
-            require(checkouts == 1, "CI job must check out exactly one triggering revision")
+    require([p.name for p in active] == ["r2o-cpu.yml"],
+            "unreviewed or missing active CI workflow")
+    require(active[0].is_file() and not active[0].is_symlink(),
+            "active CI workflow must be a regular file")
+    data = yaml.load(active[0].read_text(), Loader=UniqueLoader)
+    expected = yaml.load(CPU_WORKFLOW_CONTRACT, Loader=UniqueLoader)
+    require(data == expected,
+            "active CI workflow deviates from the reviewed security and execution contract")
     return [p.name for p in active]
