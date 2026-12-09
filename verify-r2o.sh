@@ -3,13 +3,19 @@
 # Run INSIDE the activated venv (or pass PYTHON=/path/to/venv/bin/python):
 #   source /path/to/r2o-venv/bin/activate && bash verify-r2o.sh
 set -uo pipefail
+CORE_ONLY=0
+case "${1:-}" in
+  --core-only) CORE_ONLY=1; shift ;;
+  --help|-h) echo "Usage: verify-r2o.sh [--core-only]"; exit 0 ;;
+esac
+[[ $# == 0 ]] || { echo "ERROR: unexpected verification argument" >&2; exit 2; }
 PY="${PYTHON:-$(command -v python)}"
 pass=0; fail=0
 ok()  { echo "  PASS  $1"; pass=$((pass+1)); }
 bad() { echo "  FAIL  $1"; fail=$((fail+1)); }
 
 echo "== 1. stack versions =="
-"$PY" - <<'PY' || exit 1
+"$PY" -I - <<'PY' || exit 1
 import vllm, torch, triton
 print("  vllm  ", vllm.__version__)
 print("  torch ", torch.__version__)
@@ -17,23 +23,26 @@ print("  triton", triton.__version__)
 PY
 
 echo "== 2. R2O kernels in vllm._rocm_C =="
-NAMES=$("$PY" -c "import vllm._rocm_C as c; print(c.__file__)")
+NAMES=$("$PY" -I -c "import vllm._rocm_C as c; print(c.__file__)")
 NM=$(nm -D "$NAMES" 2>/dev/null)
 for sym in wvSplitK gptq_gemm_rdna2 rdna2_graph_output_abi gemma_rms_norm; do
   n=$(grep -c "$sym" <<<"$NM")
   [ "$n" -gt 0 ] && ok "$sym present ($n)" || bad "$sym MISSING"
 done
 
-"$PY" -c 'import torch, vllm._rocm_C; assert torch.ops._rocm_C.rdna2_graph_output_abi() == 2' \
+"$PY" -I -c 'import torch, vllm._rocm_C; assert torch.ops._rocm_C.rdna2_graph_output_abi() == 2' \
   && ok "RDNA2 independent-output ABI 2" || bad "RDNA2 independent-output ABI 2 missing"
 
 echo "== 3. in-tree R2O python modules =="
-"$PY" -c "import vllm.v1.attention.backends.alu_attn" 2>/dev/null && ok "alu_attn backend module" || bad "alu_attn backend module"
-"$PY" -c "import vllm.model_executor.kernels.linear.mixed_precision.rdna2_w4a16" 2>/dev/null && ok "rdna2_w416 W4A16 dispatch" || bad "rdna2_w4a16 dispatch"
-"$PY" -c "from vllm.triton_utils.force_first_config import r2o_autotune; assert callable(r2o_autotune)" 2>/dev/null && ok "scoped Triton configuration interface" || bad "scoped Triton configuration interface"
+"$PY" -I -c "import vllm.v1.attention.backends.alu_attn" 2>/dev/null && ok "alu_attn backend module" || bad "alu_attn backend module"
+"$PY" -I -c "import vllm.model_executor.kernels.linear.mixed_precision.rdna2_w4a16" 2>/dev/null && ok "rdna2_w416 W4A16 dispatch" || bad "rdna2_w4a16 dispatch"
+"$PY" -I -c "from vllm.triton_utils.force_first_config import r2o_autotune; assert callable(r2o_autotune)" 2>/dev/null && ok "scoped Triton configuration interface" || bad "scoped Triton configuration interface"
 
 echo "== 4. alu_attn package (full optimizations dependency) =="
-"$PY" - <<'PY'
+if [[ $CORE_ONLY == 1 ]]; then
+  echo "  INFO  explicit core-only verification; ALU not qualified"
+else
+"$PY" -I - <<'PY'
 from vllm.v1.attention.backends.alu_policy import disabled_reason, load_native
 import torch
 
@@ -60,9 +69,10 @@ case "$alu_rc" in
   3) echo "  INFO  ALU disabled by policy (not a native qualification)" ;;
   *) bad "ALU full-profile gate unavailable (automatic attention selection may fall back)" ;;
 esac
+fi
 
 echo "== 5. gfx1030 environment switches =="
-if "$PY" - <<'PY'
+if "$PY" -I - <<'PY'
 from vllm import envs
 
 required = {
@@ -110,15 +120,15 @@ else
 fi
 
 echo "== 6. GPU visibility =="
-GC=$("$PY" -c "import torch;print(torch.cuda.device_count())" 2>/dev/null || echo 0)
+GC=$("$PY" -I -c "import torch;print(torch.cuda.device_count())" 2>/dev/null || echo 0)
 if [ "${GC:-0}" -gt 0 ]; then
-  ok "$GC GPU(s) visible; archs: $("$PY" -c "import torch;print({torch.cuda.get_device_properties(i).gcnArchName for i in range(torch.cuda.device_count())})" 2>/dev/null)"
+  ok "$GC GPU(s) visible; archs: $("$PY" -I -c "import torch;print({torch.cuda.get_device_properties(i).gcnArchName for i in range(torch.cuda.device_count())})" 2>/dev/null)"
 else
   bad "no GPUs visible (build-only environment? serving requires gfx1030)"
 fi
 
 echo "== 7. requested QuickReduce native interface =="
-if "$PY" - <<'PY'
+if "$PY" -I - <<'PY'
 import torch
 from vllm import envs
 from vllm.distributed.device_communicators.quick_all_reduce import (
