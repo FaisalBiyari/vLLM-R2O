@@ -8,7 +8,7 @@ checks described below.
 
 | Hardware | Status |
 |---|---|
-| Radeon Pro V620 / W6800X / W6900X, RX 6800 / 6800 XT / 6900 XT / 6900 XTX (**gfx1030 / Navi 21**) | Target family; each corrected component and collective topology requires qualification |
+| Radeon Pro V620 / W6800X / W6900X, RX 6800 / 6800 XT / 6900 XT / 6900 XTX (**gfx1030 / Navi 21**) | Target family, not an approved compatibility list; each product, corrected component and collective topology requires qualification |
 | Other AMD RDNA2 (gfx1032/1034: RX 6600/6700) | ⚠️ kernels are gfx1030-tuned; expect partial/no engagement |
 | RDNA3/4, CDNA, NVIDIA, Intel, CPU | gfx1030-specific paths remain off; built-in ROCm QR also follows Correction 5 |
 
@@ -92,3 +92,8 @@ Backend selection and native dispatch use the selected/current or owning
 tensor device. A multi-target binary's operator registration alone does not
 establish device compatibility. See [hardware detection](R2O_HARDWARE_DETECTION.md)
 for visibility handling, override examples and the pending hardware matrix.
+
+
+Current candidate qualification and the explicitly scoped physical test matrix
+are defined in [the final execution plan](R2O_FINAL_QUALIFICATION.md). No
+historical benchmark or target-family listing constitutes current support.

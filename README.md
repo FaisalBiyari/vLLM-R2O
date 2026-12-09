@@ -8,7 +8,9 @@ parts; this fork fixes the workstation/pro RDNA2 path.
 
 **Release status:** qualification candidate, not an approved public release.
 See [release integrity](docs/R2O_RELEASE_INTEGRITY.md) and
-[final qualification](docs/R2O_FINAL_QUALIFICATION.md) for the outstanding gates.
+[final qualification](docs/R2O_FINAL_QUALIFICATION.md) for the ordered maintainer/lab execution plan, physical matrix and outstanding gates.
+The evidence checker is not a release authorization; no device or binary
+is qualified by source-level CI alone.
 
 ## Quick start (one command with an approved dependency bundle)
 
@@ -32,8 +34,8 @@ verified ALU wheel and its SHA-256 to enable the full profile.
 
 ⚠️ **Hardware scope:** the R2O compute-kernel additions target **gfx1030 /
 Navi 21** (RX 6800/6800 XT/6900 XT/6900 XTX, Radeon Pro
-V620/W6800X/W6900X). Their architecture-specific dispatch remains restricted
-to that family. Correction 5 also changes collective routing across ROCm,
+V620/W6800X/W6900X). These are target-family examples, not a qualified compatibility list.
+Their architecture-specific dispatch remains restricted to that family. Correction 5 also changes collective routing across ROCm,
 including CDNA: QuickReduce requires group qualification, legacy custom-AR/AITER
 IPC is withheld, and graph capture uses RCCL. See the
 [optimization and hardware matrix](docs/OPTIMIZATIONS.md).
@@ -260,7 +262,9 @@ scripts/                 # legacy names delegate to the canonical managed launch
 The [R2O CI and qualification policy](docs/R2O_CI.md) defines the hosted
 CPU gate, installed-runtime tests, real gfx1030/ALU/Triton/QR profiles,
 and architecture isolation. Run `python3 -I -B tools/run_r2o_ci.py --plan`
-to inspect the test matrix. CPU checks do not establish ROCm qualification.
+to inspect the test matrix. CPU checks do not establish ROCm qualification. Use
+`python3 -I -B tools/r2o_qualification.py plan` for the mandatory evidence
+matrix; optional scopes must be explicitly approved and separately tested.
 The inherited upstream Actions definitions are inactive references.
 
 - `bash verify-r2o.sh` after full-profile install (use `--core-only` for core R2O; symbols, modules, switches and requested

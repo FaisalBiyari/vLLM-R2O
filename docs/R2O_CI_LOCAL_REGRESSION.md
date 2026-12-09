@@ -51,8 +51,9 @@ regression files present, no named R2O regression files unclassified.
 
 The local execution environment could not resolve GitHub for a full
 checkout, and the repository connector did not expose workflow dispatch
-or administrative Actions settings. No actual hosted R2O CPU run or
-artifact had been observed. Main was reported unprotected; detailed
+or administrative Actions settings. At the time of this historical local observation, no actual hosted R2O CPU
+run or artifact had been observed. See R2O_CI_HOSTED_REGRESSION.md for the
+subsequently verified hosted run; later revisions require their own evidence. Main was reported unprotected; detailed
 branch protection and ruleset reads were denied.
 
 Do not interpret these results as passes for the remaining six offline

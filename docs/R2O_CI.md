@@ -128,7 +128,7 @@ python3 -I -B tools/r2o_ci_evidence.py \
 | gfx1030-alu | Companion attention routes, invalid inputs, shared KV, graph metadata and GDN prefill/decode numerical references | Qualified gfx1030 ALU companion and ROCm wheel |
 | gfx1030-triton | Actual selected GDN kernels, pinned AMD Triton, dense/packed numerics and graph replay | Qualified gfx1030 Triton build |
 | gfx1030-qr | External native QR vs RCCL and FP64, invalid native tensors, missing-module LLM fallback | Separately qualified TP2 and TP4 XGMI/peer-atomic groups, approved external module |
-| architecture-model | Real worker device/backend detection and stock-vs-auto generation | Matching ROCm build; separate gfx1030 and gfx90a runs, and other claimed architectures |
+| architecture-model | Real TP1/TP2 worker device/backend detection, stock-vs-auto generation and real RCCL fallback sum on each TP2 rank | Matching ROCm build; separate gfx1030 and gfx90a runs, and other claimed architectures |
 | cdna-qr | Built-in QR codec/policy, two-GPU numerical and RCCL graph replay, MP/Ray generation | Qualified gfx942 or gfx950 TP2; no gfx90a QR activation |
 | experimental-legacy-ar | Standalone legacy raw custom-AR numerical experiment | Separately qualified lab group only; **not** a supported serving route or release requirement |
 
@@ -214,7 +214,12 @@ ROCR_VISIBLE_DEVICES=0 "$PY" -I -B tools/run_r2o_ci.py \
   --model-dir "$MODEL_DIR" --revision "$REV" --report /tmp/r2o-model-gfx1030
 ```
 
-Repeat the architecture-model profile on gfx90a with an independently
+For the reviewed small fixture, use exactly one visible device with --tp 1
+(default) or exactly two with --tp 2. The TP2 test uses a real FP16
+communicator sum and checks RCCL fallback on every worker, then compares
+model outputs. It does not exercise TP4/8 or graph replay. Use a compatible
+reviewed larger model and the separate serving/numerical matrix for those.
+Repeat both TP1 and TP2 architecture-model profiles on gfx90a with an independently
 built compatible runtime and --arch gfx90a. MI250 is an architecture
 isolation/fallback target, not a built-in QR-eligible architecture.
 For built-in CDNA QR, use a reviewed gfx942 or gfx950 TP2 environment
@@ -260,4 +265,7 @@ retained evidence tied to its reviewed revision, plus the repository owner
 settings verification described above. Until those checks are recorded,
 Correction 11 is implemented but not fully qualified. The installed-runtime
 and physical GPU profiles remain separate release gates under Correction 15.
+Use [the final execution plan](R2O_FINAL_QUALIFICATION.md) and
+`tools/r2o_qualification.py` for the approved scope, complete raw profile
+reports, paired performance gates and owner-reviewed evidence inventory.
 Do not publish on the strength of the CI configuration alone.
