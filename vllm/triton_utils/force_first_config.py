@@ -81,8 +81,32 @@ def _supported_triton():
         r"3\.8\.0\+git669b31ac[0-9a-f]*\.rocm10\.[01]\.0", installed
     ) is not None
     if not supported:
-        logger.warning("R2O first-config: unrecognized Triton build %s; using stock autotuning", installed)
+        logger.warning(
+            "R2O first-config: unrecognized Triton build %s; using stock autotuning",
+            installed,
+        )
     return supported
+
+
+def _stock_runtime_required():
+    from triton import knobs
+    from triton.runtime._async_compile import active_mode
+
+    # Do not bypass tuning, compiler or kernel-load callbacks. Ordinary
+    # launch tracing still observes the single real launch.
+    return (
+        active_mode.get() is not None
+        or knobs.runtime.interpret
+        or knobs.runtime.jit_cache_hook is not None
+        or knobs.runtime.jit_post_compile_hook is not None
+        or knobs.runtime.add_stages_inspection_hook is not None
+        or bool(knobs.runtime.kernel_load_start_hook)
+        or bool(knobs.runtime.kernel_load_end_hook)
+        or knobs.compilation.listener is not None
+        or knobs.compilation.override
+        or knobs.compilation.always_compile
+        or knobs.autotuning.listener is not None
+    )
 
 
 def _launch_context(args, kwargs):
@@ -96,6 +120,7 @@ def _launch_context(args, kwargs):
 
     if get_gcn_arch(device) != "gfx1030":
         return None
+    from triton import knobs
     from triton.runtime.driver import driver
 
     target = driver.active.get_current_target()
@@ -133,7 +158,8 @@ def _launch_context(args, kwargs):
     except (ValueError, RuntimeError, TypeError):
         return None
     return (
-        (device, target.arch, target.warp_size, positional, named,
+        (device, target.arch, target.warp_size, knobs.runtime.debug,
+         knobs.compilation.instrumentation_mode, positional, named,
          None if callable(grid) else tuple(grid)),
         torch.cuda.is_current_stream_capturing(),
         target.warp_size,
@@ -150,7 +176,7 @@ def _preflight(fn, args, kwargs, config, warp_size):
         compiled = fn.run(*args, **{**kwargs, "warmup": True}, **config.all_kwargs())
         if not isinstance(compiled, CompiledKernel):
             # Async compile / interpret / changed contract: no valid proof.
-            return False
+            raise RuntimeError("R2O first-config: unexpected Triton warmup result")
         # In the pinned fork this property initializes handles and checks
         # resources. Do not invoke the returned launcher.
         _ = compiled.run
@@ -162,6 +188,31 @@ def _preflight(fn, args, kwargs, config, warp_size):
         )
     except (OutOfResources, CompileTimeAssertionFailure):
         return False
+
+
+def _ready_for_capture(fn, args, kwargs, config, device, warp_size):
+    """Prove the exact JIT specialization is already loaded, without compiling."""
+    from triton import knobs
+    from triton.compiler.compiler import CompiledKernel
+    from triton.runtime.jit import compute_cache_key
+
+    entry = fn.device_caches.get(device)
+    if entry is None:
+        return False
+    kernels, key_cache, target, _, binder = entry
+    if target.backend != "hip" or target.arch != "gfx1030":
+        return False
+    options = {k: v for k, v in kwargs.items() if k not in ("grid", "warmup")}
+    options.update(config.all_kwargs())
+    options["debug"] = options.get("debug", fn.debug) or knobs.runtime.debug
+    options["instrumentation_mode"] = knobs.compilation.instrumentation_mode
+    _, specialization, options = binder(*args, **options)
+    compiled = kernels.get(compute_cache_key(key_cache, specialization, options))
+    return (
+        isinstance(compiled, CompiledKernel)
+        and compiled.function is not None
+        and compiled.metadata.num_warps * warp_size <= compiled.n_max_threads
+    )
 
 
 class _Selector:
@@ -199,6 +250,7 @@ class _Selector:
             or tuner.perf_model is not None
             or tuner.fn.pre_run_hooks
             or len(tuner.configs) < 2
+            or _stock_runtime_required()
         ):
             return self.stock_run(*args, **kwargs)
         signatures = tuple(_config_signature(c) for c in tuner.configs)
@@ -230,16 +282,27 @@ class _Selector:
                 # No actual kernel was launched. Do not benchmark rejected
                 # candidates or hide unrelated compilation/runtime errors.
                 raise RuntimeError("R2O first-config: no valid compile/load configuration")
-            self.cache[key] = index
-            if len(self.cache) > _CACHE_LIMIT:
-                self.cache.popitem(last=False)
-            logger.debug("R2O first-config: %s selected %s", self.identity, tuner.configs[index])
-        else:
-            self.cache.move_to_end(key)
+            logger.debug(
+                "R2O first-config: %s selected %s",
+                self.identity, tuner.configs[index],
+            )
         config = tuner.configs[index]
+        if capturing and not _ready_for_capture(
+            tuner.fn, args, kwargs, config, launch_key[0], warp_size
+        ):
+            raise RuntimeError(
+                "R2O first-config: selected JIT specialization is not loaded "
+                "for graph capture; warm it eagerly"
+            )
         tuner.best_config = config
         # Exactly one real launch. Do not catch and retry launch errors.
-        return tuner.fn.run(*args, **kwargs, **config.all_kwargs())
+        # Cache only a selection whose launch returned successfully.
+        result = tuner.fn.run(*args, **kwargs, **config.all_kwargs())
+        self.cache[key] = index
+        self.cache.move_to_end(key)
+        if len(self.cache) > _CACHE_LIMIT:
+            self.cache.popitem(last=False)
+        return result
 
 
 def r2o_autotune(**options):
