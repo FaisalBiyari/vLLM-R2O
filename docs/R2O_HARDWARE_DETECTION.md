@@ -70,8 +70,9 @@ operate at different runtime layers; see AMD's
 
 The canonical `serve.sh` preset continues to use `GU` as its GPU list and
 passes it through `ROCR_VISIBLE_DEVICES`; it clears its older HIP/CUDA/ordinal
-masks. For example, `GU=2,3 TP=2` selects that pair for the preset. The Docker
-entrypoint and direct vLLM launches retain their supplied visibility settings.
+masks. For example, `GU=2,3 TP=2` selects that pair for the preset. Direct vLLM
+launches retain their supplied visibility settings. The historical Docker
+entrypoint is retired and cannot start a server.
 This correction does not change the preset's other optimization defaults.
 
 `RocmPlatform.get_device_capability(1)` now describes visible GPU 1, rather
