@@ -25,7 +25,9 @@ Export the candidate patch and manifest; independently reconstruct
 against the pinned base in a separate trusted upstream clone. Retain
 the expected target tree and patch SHA-256 outside the received bundle.
 Review the entire history, branches/tags, tracked-tree privacy and
-third-party notices, and record scanner versions and findings (redacted).
+third-party notices using [the public-release audit](R2O_PUBLIC_RELEASE_AUDIT.md).
+Record scanner versions and findings (redacted), owner disposition of old
+releases/refs, and exact source/binary SBOMs. This is a mandatory gate.
 Do not upload raw secret matches. Review historical draft assets too.
 Resolve genuine findings before public release.
 
