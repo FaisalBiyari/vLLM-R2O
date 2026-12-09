@@ -26,6 +26,7 @@
 #include <hip/hip_fp16.h>
 
 #include "qdq_4_rdna3.cuh"
+#include "arch_utils.h"
 
 #if defined(__HIPCC__) && defined(__gfx1100__)
   #define __HIP__RDNA3__
@@ -599,6 +600,8 @@ void moe_gptq_gemm_rdna3(torch::Tensor a, torch::Tensor c,
               "b_scales dtype must match a");
 
   const at::cuda::OptionalCUDAGuard device_guard(device_of(a));
+  TORCH_CHECK(vllm::rocm::current_arch_name() == "gfx1100",
+              "moe_gptq_gemm_rdna3 requires gfx1100");
   auto stream = at::cuda::getCurrentCUDAStream();
 
   int size_m = (int)a.size(0);

@@ -55,6 +55,7 @@
 #include <hip/hip_fp16.h>
 
 #include "qdq_4_rdna3.cuh"
+#include "arch_utils.h"
 
 #if defined(__HIPCC__) && defined(__gfx1100__)
   #define __HIP__RDNA3__
@@ -968,13 +969,16 @@ constexpr int64_t WMMA_MIN_M = 12;
 torch::Tensor gptq_gemm_rdna3(torch::Tensor a, torch::Tensor b_q_weight,
                               torch::Tensor b_qzeros, torch::Tensor b_scales,
                               bool use_v2_format) {
+  TORCH_CHECK(a.is_cuda(), "a must be a CUDA/HIP tensor");
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(a));
+  TORCH_CHECK(vllm::rocm::current_arch_name() == "gfx1100",
+              "gptq_gemm_rdna3 requires gfx1100");
   if (a.dim() == 2 && b_q_weight.dim() == 2 && a.size(1) % 16 == 0 &&
       b_q_weight.size(1) % 16 == 0 && a.size(0) >= WMMA_MIN_M) {
     return gptq_gemm_rdna3_wmma(a, b_q_weight, b_qzeros, b_scales,
                                 use_v2_format);
   }
 
-  TORCH_CHECK(a.is_cuda(), "a must be a CUDA/HIP tensor");
   TORCH_CHECK(b_q_weight.is_cuda(), "b_q_weight must be a CUDA/HIP tensor");
   TORCH_CHECK(b_qzeros.is_cuda(), "b_qzeros must be a CUDA/HIP tensor");
   TORCH_CHECK(b_scales.is_cuda(), "b_scales must be a CUDA/HIP tensor");
@@ -986,7 +990,6 @@ torch::Tensor gptq_gemm_rdna3(torch::Tensor a, torch::Tensor b_q_weight,
   TORCH_CHECK(a.scalar_type() == b_scales.scalar_type(),
               "b_scales dtype must match a");
 
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(a));
   auto stream = at::cuda::getCurrentCUDAStream();
 
   int size_m = (int)a.size(0);
