@@ -120,6 +120,21 @@ Rebuild and qualify the exact native module before enabling QR. See
 [QuickReduce eligibility, lifecycle and qualification](docs/R2O_QUICKREDUCE.md).
 Native GPU, model and performance qualification remain pending.
 
+### Hardware detection and explicit overrides (current main)
+
+Correction 6 selects architecture from the requested visible GPU and removes
+first-device architecture caches from the affected native dispatch paths.
+Attention validation uses the current worker device. Architecture discovery
+before HIP initialization resolves visibility without initializing the parent
+process, including when an explicit HSA override requires a runtime probe.
+
+`serve.sh` and the Docker image no longer inject
+`HSA_OVERRIDE_GFX_VERSION=10.3.0`. Explicit operator settings remain supported
+and are preserved verbatim. `PYTORCH_ROCM_ARCH` remains a build setting, not a
+runtime compatibility check. The Docker entrypoint uses automatic attention
+selection unless the user explicitly selects a backend. See
+[hardware detection and qualification](docs/R2O_HARDWARE_DETECTION.md).
+
 ## The optimization switches
 
 All are **environment variables** (see `serve.sh` for the full set). Key ones:

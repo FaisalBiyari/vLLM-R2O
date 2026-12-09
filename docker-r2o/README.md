@@ -15,3 +15,18 @@ RDNA2 GPUs, serve.
   (wheel symbol counts, ALU ABI, quick-reduce, publish-clean artifact scan).
 - `EXTRA_FORBID_PATTERNS` env (comma regexes): build-time-only extra
   publish-clean patterns (never committed).
+
+## Runtime architecture and attention selection
+
+The image's build target remains gfx1030. It does not set an HSA architecture
+override during build or serving, and it does not export the compilation
+target as a runtime architecture claim. If an intentional override is required
+for a qualified deployment, pass it explicitly, for example
+`-e HSA_OVERRIDE_GFX_VERSION=10.3.0`. An unset or explicitly empty value is
+preserved.
+
+The entrypoint now lets vLLM select a compatible attention backend automatically.
+Explicit trailing `--attention-backend` arguments still request that backend
+and must pass validation. These changes do not add code objects for GPU
+architectures absent from the build. See the
+[hardware detection contract](../docs/R2O_HARDWARE_DETECTION.md).

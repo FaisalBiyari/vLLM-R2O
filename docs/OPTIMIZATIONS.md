@@ -84,3 +84,11 @@ Other architectures are not admitted to QuickReduce by a substring match or
 by examining a different GPU's properties.
 Cross-compilation with `PYTORCH_ROCM_ARCH=gfx1030` does not establish runtime
 compatibility; serving still checks each selected device and native component.
+
+Correction 6 also removes the serving/image default HSA override and the
+affected process-wide first-device architecture caches. An explicitly supplied
+`HSA_OVERRIDE_GFX_VERSION` remains effective through ROCm's runtime report.
+Backend selection and native dispatch use the selected/current or owning
+tensor device. A multi-target binary's operator registration alone does not
+establish device compatibility. See [hardware detection](R2O_HARDWARE_DETECTION.md)
+for visibility handling, override examples and the pending hardware matrix.
