@@ -27,6 +27,7 @@
   #include <hip/hip_fp16.h>
 
   #include "octave_format.cuh"
+  #include "rocm/arch_utils.h"
 
   #if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1100__)
     #define OCTAVE_WMMA_STUB
@@ -606,22 +607,14 @@ int octave_decode_wmma(torch::Tensor query, torch::Tensor cache,
                        const int* qpos, const int* wtags, int wmask,
                        const int* stags, int smask, int64_t query_group) {
   using namespace octave_wmma;
-  // 0: gfx1100 (this file), 1: gfx942 (octave_decode_mfma_cdna.cu, dense
-  // only).
-  static const int arch = [] {
-    const std::string name =
-        at::cuda::getCurrentDeviceProperties()->gcnArchName;
-    if (name.rfind("gfx1100", 0) == 0) return 0;
-    if (name.rfind("gfx942", 0) == 0) return 1;
-    return -1;
-  }();
-  if (arch == 1)
+  const auto arch = vllm::rocm::device_arch_name(query.get_device());
+  if (arch == "gfx942")
     return indices.has_value()
                ? 0
                : octave_decode_mfma(query, cache, block_table, q_to_req,
                                     q_to_klen, mid_o, k_signs, sm_scale,
                                     num_kv_splits, fmt, query_group);
-  const bool arch_ok = arch == 0;
+  const bool arch_ok = arch == "gfx1100";
   const int num_q = query.size(0);
   const int num_q_heads = query.size(1);
   const int num_kv_heads = cache.size(1);

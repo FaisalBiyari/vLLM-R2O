@@ -32,6 +32,7 @@
 
   #include "octave_arch.cuh"
   #include "octave_format.cuh"
+  #include "rocm/arch_utils.h"
 
 namespace octave {
 
@@ -963,9 +964,7 @@ bool octave_reduce_mfma(torch::Tensor out, torch::Tensor mid_o,
 static void launch_reduce(torch::Tensor out, torch::Tensor mid_o,
                           torch::Tensor v_signs, int num_splits,
                           cudaStream_t stream) {
-  static const bool cdna3 =
-      std::string(at::cuda::getCurrentDeviceProperties()->gcnArchName)
-          .rfind("gfx942", 0) == 0;
+  const bool cdna3 = vllm::rocm::device_arch_name(out.get_device()) == "gfx942";
   if (cdna3 && octave_reduce_mfma(out, mid_o, v_signs, num_splits, stream))
     return;
   dim3 grid(out.size(0), out.size(1));

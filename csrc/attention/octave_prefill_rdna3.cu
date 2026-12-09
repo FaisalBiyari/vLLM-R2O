@@ -35,6 +35,7 @@
   #include <hip/hip_fp16.h>
 
   #include "octave_format.cuh"
+  #include "rocm/arch_utils.h"
 
   #if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1100__)
     #define OCTAVE_PREFILL_STUB
@@ -740,18 +741,13 @@ void octave_prefill(torch::Tensor out, torch::Tensor q, torch::Tensor k,
   TORCH_CHECK(cache.stride(2) % align == 0 && cache.stride(1) % align == 0 &&
                   cache.stride(0) % align == 0,
               "octave_prefill: misaligned slots");
-  // 0: gfx1100 (WMMA), 1: gfx942 (MFMA, octave_prefill_cdna.cu).
-  static const int arch = [] {
-    const std::string name =
-        at::cuda::getCurrentDeviceProperties()->gcnArchName;
-    if (name.rfind("gfx1100", 0) == 0) return 0;
-    if (name.rfind("gfx942", 0) == 0) return 1;
-    return -1;
-  }();
-  TORCH_CHECK(arch >= 0, "octave_prefill: gfx1100 or gfx942 only");
+  TORCH_CHECK(q.is_cuda(), "octave_prefill: q must be on the GPU");
+  const at::cuda::OptionalCUDAGuard guard(device_of(q));
+  const auto arch = vllm::rocm::current_arch_name();
+  TORCH_CHECK(arch == "gfx1100" || arch == "gfx942",
+              "octave_prefill: gfx1100 or gfx942 only");
   const int num_seqs = seq_lens.size(0);
   if (num_seqs == 0 || q.size(0) == 0) return;
-  const at::cuda::OptionalCUDAGuard guard(device_of(q));
   auto stream = at::cuda::getCurrentCUDAStream().stream();
   const int hq = q.size(1), hkv = cache.size(1);
   TORCH_CHECK(hq % hkv == 0);
@@ -769,7 +765,7 @@ void octave_prefill(torch::Tensor out, torch::Tensor q, torch::Tensor k,
       std::min(16, std::max(1, (1024 + base_blocks - 1) / base_blocks));
   float* ws = workspace((int64_t)num_splits * total_q * hq * (D + 2),
                         q.options().dtype(at::kFloat));
-  if (arch == 1) {
+  if (arch == "gfx942") {
     octave_prefill_cdna(out, q, k, v, cache, block_table, cu_seqlens_q,
                         seq_lens, max_query_len, sm_scale, fmt, ws, num_splits);
     return;
