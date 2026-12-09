@@ -8,6 +8,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -62,6 +63,38 @@ class PortTests(unittest.TestCase):
         self.assertEqual((self.repo / ".git/index").read_bytes(), index)
         with self.assertRaises(FileExistsError):
             port.export_patch(self.repo, self.base, self.revision, self.output)
+
+    def test_export_verifies_without_target_objects_or_alternates(self):
+        original = port.verify_patch
+        calls = []
+
+        def inspect(scratch, base, tree, patch, digest):
+            calls.append(scratch)
+            self.assertNotEqual(scratch.resolve(), self.repo.resolve())
+            self.assertFalse((scratch / "objects/info/alternates").exists())
+            self.assertEqual(port.commit_tree(scratch, base),
+                             port.commit_tree(self.repo, base))
+            target_blob = self.git("rev-parse", self.revision + ":binary")
+            for oid in (self.revision, self.tree, target_blob):
+                result = port.git(scratch, "cat-file", "--batch-check",
+                                  data=(oid + "\n").encode()).decode().strip()
+                self.assertEqual(result, oid + " missing")
+            return original(scratch, base, tree, patch, digest)
+
+        with mock.patch.object(port, "verify_patch", side_effect=inspect):
+            manifest = port.export_patch(self.repo, self.base, self.revision,
+                                         self.output)
+        self.assertEqual(manifest["tree"], self.tree)
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(calls[0].exists())
+
+    def test_export_rejects_shallow_source(self):
+        shallow = self.root / "shallow"
+        subprocess.run(["git", "clone", "-q", "--depth=1", self.repo.as_uri(),
+                        str(shallow)], check=True)
+        with self.assertRaisesRegex(ValueError, "non-shallow"):
+            port.export_patch(shallow, self.base, self.revision, self.output)
+        self.assertFalse(self.output.exists())
 
     def test_wrong_hash_and_wrong_tree_fail(self):
         manifest = port.export_patch(self.repo, self.base, self.revision, self.output)
