@@ -1,0 +1,197 @@
+# R2O automated regression and qualification policy — Correction 11
+
+The fork's CI is distinct from the inherited upstream vLLM infrastructure.
+A passing CPU check is not native ROCm, ABI, numerical, or serving
+qualification. Run every applicable profile on the same reviewed source
+revision and independently approved build inputs before claiming support.
+
+## Active hosted CI and trust boundary
+
+[.github/workflows/r2o-cpu.yml](../.github/workflows/r2o-cpu.yml) runs on
+pushes and pull requests targeting main and on explicit manual dispatch
+from main. It uses an ephemeral Ubuntu 24.04 GitHub-hosted runner, CPython
+3.12, a full-SHA-pinned checkout with no persisted credential, and read-only
+repository permissions. No repository secrets, privileged PR/comment
+events, self-hosted runner, deployment or publishing jobs are used.
+CPU tools are installed from the runner's signed Ubuntu repositories before
+contributed code is checked out; versions are printed. Distro security
+updates may change these versions. This is not a fully content-addressed OS
+image or the approved ROCm dependency lock.
+
+The 16 upstream GitHub Actions definitions were moved byte-for-byte to
+.github/upstream-workflows/ (inactive), including upstream-only bot,
+label, comment/Buildkite, recipe, Rust publication, pre-commit, and other
+jobs. The earlier narrow R2O installer and serving workflows are preserved
+under .github/retired-r2o-workflows/ and covered by the consolidated gate.
+The inherited .buildkite tree and workflow helper scripts are retained for
+upstream portability, not enrolled as R2O release automation. Do not give
+them upstream tokens or register shared hardware runners. Dependabot may
+propose action pin updates, which require review; the ROCm wheel manifest
+remains under separate approved-release control.
+
+The static policy checks active workflow YAML for duplicate keys, read-only
+permissions, permitted triggers, hosted runners, SHA-pinned checkout,
+no persisted credentials, no shell interpolation of event expressions, and
+no ignored step errors. This is a defense in depth, not an authorization
+boundary against a contributor changing both the workflow and validator.
+Before public release, configure repository Actions settings to use
+read-only default tokens, require approval of external fork workflows,
+disallow Actions from creating/approving PRs, and require the reviewed
+CPU check on protected main. Review changes to CI code and dependencies.
+These GitHub account settings must be verified separately.
+
+## Run the dependency-light CPU gate
+
+Use a clean checkout on the exact reviewed commit, an unprivileged Linux
+account, Python 3.12+ and approved local pytest, PyYAML, packaging, pip,
+venv/ensurepip, C++ compiler, CMake, OpenSSL and Git. No GPU, model
+downloads, ROCm wheel installation, or actual native build is needed.
+
+```bash
+REV=$(git rev-parse HEAD)
+python3 -I -B tools/run_r2o_ci.py --check
+python3 -I -B tools/run_r2o_ci.py --plan
+python3 -I -B tools/run_r2o_ci.py --profile offline \
+  --revision "$REV" --report "/tmp/r2o-cpu-${REV:0:12}"
+```
+
+The report path must be new, outside the checkout, with an existing trusted
+parent. Run without sudo. The offline profile uses the actual committed
+Python registry and policy modules, mocked external services, real host C++
+and CMake Boolean parsers, real Python subprocesses, synthetic wheels, TLS
+fixtures, and Linux pidfd/subreaper lifecycle tests. The offline registry
+test loads the production source without initializing Torch. No fake
+implementation replaces the policy under test.
+
+## Profile coverage
+
+| Profile | Required coverage | Environment |
+| --- | --- | --- |
+| offline | CI gate, installer, serving, launcher, env policy, Triton policy, QR agreement | CPU-only |
+| runtime-policy | Architecture mock tests, ALU selection/ABI policy, actual CLI/ASGI auth integration, managed graph policy, QR startup/Gloo, RCCL dispatch, AITER fallback | Matching installed ROCm wheel and test tools; no native kernel qualification |
+| gfx1030-core | Raw native validation, independent FP64/FP32 numerical references, graph ownership and replay, GEMM/RMSNorm, SplitKV/WideUA, Triton GDN | At least two visible gfx1030 devices |
+| gfx1030-alu | Companion attention routes, invalid inputs, shared KV, graph metadata and GDN prefill/decode numerical references | Qualified gfx1030 ALU companion and ROCm wheel |
+| gfx1030-triton | Actual selected GDN kernels, pinned AMD Triton, dense/packed numerics and graph replay | Qualified gfx1030 Triton build |
+| gfx1030-qr | External native QR vs RCCL and FP64, invalid native tensors, missing-module LLM fallback | Separately qualified TP2 and TP4 XGMI/peer-atomic groups, approved external module |
+| architecture-model | Real worker device/backend detection and stock-vs-auto generation | Matching ROCm build; separate gfx1030 and gfx90a runs, and other claimed architectures |
+| cdna-qr | Built-in QR codec/policy, two-GPU numerical and RCCL graph replay, MP/Ray generation | Qualified gfx942 or gfx950 TP2; no gfx90a QR activation |
+| experimental-legacy-ar | Standalone legacy raw custom-AR numerical experiment | Separately qualified lab group only; **not** a supported serving route or release requirement |
+
+The manifest is explicit and inventory validation rejects newly added
+test_r2o_*.py files that are not classified. It includes the earlier
+test_force_first_config.py, AITER fallback and built-in ROCm QR tests.
+The broader upstream test suite is not covered by this targeted inventory;
+run appropriate upstream non-regression suites separately for each claimed
+architecture and port. Additional CDNA group sizes require their own
+qualification; the current real built-in QR matrix exercises TP2.
+
+## Run installed-runtime and GPU tests
+
+Only an operator should run these profiles on an isolated, dedicated lab
+machine/VM with exclusively reserved GPUs and trusted source. Do not attach
+a persistent personal or production GPU machine to public pull-request CI.
+Use a fresh checkout, independently reviewed test dependencies, and the
+matching approved installed vLLM/ROCm wheel, not an editable installation.
+Activate the qualified ROCm environment/library paths first. The runner
+checks the full Git SHA, clean checkout, recorded install revision and
+selected installed Python source hashes. For a reviewed equivalent manual
+build, an explicit --runtime-record may point to its independently verified
+record directory containing source-commit.txt and INSTALL_COMPLETE;
+do not manufacture these records to bypass the gate. This is a consistency
+check, not cryptographic proof that every native object came from that source.
+Retain wheel hashes, lock, build logs and independent ABI evidence.
+
+The runner archives committed tests and pyproject.toml into a temporary
+directory without the source vllm package; imports should resolve to the
+installed wheel, including spawned workers. Every suite runs in its own
+pytest interpreter with plugin auto-loading disabled. It clears inherited
+R2O/ALU/NCCL tuning and selected credential variables, uses local internal
+addresses and an isolated RPC directory, and sets Hugging Face/Transformers
+offline and telemetry opt-outs. This is not an OS-level network sandbox or
+a complete credential scrub; use a disposable account/VM and enforce egress
+restrictions externally. Preserve the intended GPU visibility masks and
+approved library paths. A baseline GPU run refuses HSA architecture spoof
+variables; explicitly overridden deployments require independent qualification
+and documentation, not relaxed gates. The normal serving override remains
+supported. Verify physical GPU identity independently (including AMD SMI,
+PCI identity, peer access and peer atomics); runtime-reported architecture
+alone is not sufficient.
+
+Examples after the approved runtime is installed:
+
+```bash
+REV=$(git rev-parse HEAD)
+PY=/absolute/path/to/qualified-venv/bin/python
+# Use a separate new report directory for each run.
+"$PY" -I -B tools/run_r2o_ci.py --profile runtime-policy \
+  --revision "$REV" --report /tmp/r2o-runtime-policy
+
+for profile in gfx1030-core gfx1030-alu gfx1030-triton; do
+  ROCR_VISIBLE_DEVICES=0,1 "$PY" -I -B tools/run_r2o_ci.py \
+    --profile "$profile" --arch gfx1030 --devices 2 \
+    --revision "$REV" --report "/tmp/r2o-$profile" || exit 1
+done
+```
+
+For model and collective profiles, obtain a reviewed local snapshot of
+Qwen/Qwen2.5-0.5B-Instruct, pinned to an independently reviewed revision
+with verified config, tokenizer and safetensors hashes. Keep the snapshot
+read-only. The runner requires config and safetensors and records the
+config hash; independently retain the full model manifest. No model
+download is performed by the runner. Direct historical pytest commands
+may still use their original model ID, unlike the qualification entrypoint.
+
+```bash
+# Only after independent physical peer/atomic and XGMI qualification:
+MODEL_DIR=/trusted/models/Qwen2.5-0.5B-Instruct-reviewed
+QR_MODULE=/trusted/native/qualified-r2o-qr.so
+QR_SHA256=<approved-sha256-from-build-record>
+
+ROCR_VISIBLE_DEVICES=0,1 "$PY" -I -B tools/run_r2o_ci.py \
+  --profile gfx1030-qr --arch gfx1030 --devices 2 --tp 2 --peer-qualified \
+  --model-dir "$MODEL_DIR" --qr-module "$QR_MODULE" --qr-sha256 "$QR_SHA256" \
+  --revision "$REV" --report /tmp/r2o-qr-tp2
+
+# Repeat with 4 qualified visible devices, --devices 4 --tp 4 and a new
+# report directory. The missing-module model subtest itself uses TP2.
+ROCR_VISIBLE_DEVICES=0 "$PY" -I -B tools/run_r2o_ci.py \
+  --profile architecture-model --arch gfx1030 --devices 1 \
+  --model-dir "$MODEL_DIR" --revision "$REV" --report /tmp/r2o-model-gfx1030
+```
+
+Repeat the architecture-model profile on gfx90a with an independently
+built compatible runtime and --arch gfx90a. MI250 is an architecture
+isolation/fallback target, not a built-in QR-eligible architecture.
+For built-in CDNA QR, use a reviewed gfx942 or gfx950 TP2 environment
+with --profile cdna-qr --arch <matching-arch> --devices 2 --tp 2
+--peer-qualified --model-dir "$MODEL_DIR". CDNA wheel/ABI qualification
+is separate from the gfx1030-specific installer lock.
+
+Use external job supervision/containment for long GPU tests, preferably a
+disposable dedicated VM or correctly configured cgroup service. The
+per-suite timeout stops the pytest command and fails the gate; it does not
+guarantee that arbitrary crashed GPU descendants are reaped. Inspect and
+confirm cleanup before reusing devices; never invoke a global GPU sweep.
+
+## Verdicts and evidence
+
+The runner requires a new private report directory, rejects dirty or changed
+checkouts, uses one JUnit file per suite, and writes summary.json with profile,
+source/tree SHA, Python, installed runtime information, selected suites,
+counts, timing and PASS/FAIL. Missing test files, pytest collection errors,
+empty/invalid/inconsistent reports, failed tests, XPASS, unexpected skips
+and xfails fail the gate. One explicitly documented ALU SPP/FP32 unsupported
+parameter is permitted as an expected skip only in the ALU attention suite.
+Intentional core/companion and legacy-route selections are recorded, not
+silently counted as passed tests. A passing profile is not a release verdict.
+
+Archive all applicable reports, the approved dependency and model manifests,
+GPU identity and topology evidence, build/ABI records and benchmark logs for
+one reviewed release candidate. Run actual TLS/authenticated serving and
+graceful shutdown, deterministic text generation and prefill/decode
+throughput tests on each supported hardware family. Report untested
+architectures, TP groups, and optional companions as unqualified.
+
+At Correction 11 implementation time, the hosted workflow run and actual
+installed-runtime/GPU profiles have not yet been verified. Do not publish
+on the strength of the CI configuration alone.
