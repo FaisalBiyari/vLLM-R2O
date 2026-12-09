@@ -254,12 +254,15 @@ run "$VP" -I "$WORKTREE/tools/r2o_release.py" audit \
 
 # Pin the exact newly built artifact, not an older dist/ wheel.
 wheel_requirement() {
-  run "$VP" -I -c 'import sys, hashlib
+  run "$VP" -I -c 'import sys, hashlib, json
 from pathlib import Path
 p = Path(sys.argv[1]).resolve()
+audit = json.loads(Path(sys.argv[2]).read_text())
 with p.open("rb") as f:
     digest = hashlib.file_digest(f, "sha256").hexdigest()
-print(f"{p.as_uri()} --hash=sha256:{digest}")' "$1" > "$2"
+if audit["wheel"] != p.name or audit["wheel_sha256"] != digest:
+    raise SystemExit("candidate wheel changed after audit")
+print(f"{p.as_uri()} --hash=sha256:{digest}")' "$1" "$REPORT/wheel-audit.json" > "$2"
 }
 wheel_requirement "$WHL" "$STAGE/built.lock"
 pip_install -r "$STAGE/built.lock"
@@ -269,10 +272,13 @@ ROCM_SO="$SITE/vllm/_rocm_C.abi3.so"
 [[ -f "$ROCM_SO" ]] || die "ROCm extension missing"
 nm -D "$ROCM_SO" > "$REPORT/rocm-symbols.txt"
 grep -q wvSplitK "$REPORT/rocm-symbols.txt" || die "wvSplitK symbols missing"
-run "$VP" -I - <<'PY'
+run "$VP" -I - "$BUILD_VERSION" <<'PY'
+import sys
+from importlib.metadata import version
 import torch, triton, vllm, vllm._rocm_C
 from vllm.triton_utils.force_first_config import _supported_triton
 
+assert vllm.__version__ == version("vllm") == sys.argv[1], "installed candidate identity mismatch"
 assert torch.version.hip, "ROCm PyTorch required"
 assert _supported_triton(), "unrecognized AMD Triton distribution"
 assert torch.ops._rocm_C.rdna2_graph_output_abi() == 2

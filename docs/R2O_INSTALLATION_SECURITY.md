@@ -260,3 +260,13 @@ ALU wheel, run source and wheel installation tests and record the actual
 installed versions and native ABI results. The clean-room build and hardware
 tests remain mandatory. Build provenance/attestations and release asset
 replacement will be completed in Corrections 14–15.
+
+## Candidate wheel identity and integrity (Correction 14)
+
+The verified build stamps a commit-specific version, not an inherited SCM
+tag or the historical 0.12.0 wheel version. See [release integrity](R2O_RELEASE_INTEGRITY.md).
+The wheel audit binds the new artifact to the source revision/tree and approved
+lock SHA-256, checks its metadata, distribution notices and complete RECORD
+inventory, and requires the audited hash for pip installation. The subsequent
+native import gate verifies the installed package version and ABI. A successful
+artifact preflight alone remains insufficient for any release claim.
