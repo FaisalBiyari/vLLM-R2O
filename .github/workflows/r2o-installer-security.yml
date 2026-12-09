@@ -29,5 +29,5 @@ jobs:
           persist-credentials: false
       - name: Offline installer contract (synthetic wheel files only)
         run: |
-          /usr/bin/python3 -c 'import sys, packaging; assert sys.version_info[:2] == (3, 12)'
+          /usr/bin/python3 -I -c 'import sys, packaging, pip; assert sys.implementation.name == "cpython" and sys.version_info[:2] == (3, 12)'
           /usr/bin/python3 -I tests/standalone_tests/test_r2o_install_security.py -v
