@@ -59,7 +59,10 @@ Review scanner help for the approved version; use the equivalent of the
 following modern CLI. Do not use repository-controlled exclusions or
 baselines that can hide findings. Keep the private reports and logs outside
 the checkout; run from the private audit directory with explicit trusted
-config and an empty independently controlled ignore file.
+config and an empty independently controlled ignore file. Ignore inline
+repository allow comments; review all exclusions in the trusted ruleset.
+The default scanner limits may skip oversized or nested archive data;
+record applicable scan limits and separately inspect those objects.
 
 ```bash
 : "${TRUSTED_GITLEAKS_CONFIG:?Set a reviewed scanner configuration}"
@@ -71,11 +74,13 @@ sha256sum "$TRUSTED_GITLEAKS_CONFIG" >"$AUDIT/gitleaks-config.sha256"
 set +e
 gitleaks git "$MIRROR" --log-opts='--all --full-history -m' \
   --config "$TRUSTED_GITLEAKS_CONFIG" --gitleaks-ignore-path "$AUDIT/empty.ignore" \
+  --ignore-gitleaks-allow \
   --redact=100 --exit-code=10 --report-format=json \
   --report-path "$AUDIT/history-secrets.json" >"$AUDIT/history-scan.log" 2>&1
 HISTORY_RC=$?
 gitleaks dir "$AUDIT/source" \
   --config "$TRUSTED_GITLEAKS_CONFIG" --gitleaks-ignore-path "$AUDIT/empty.ignore" \
+  --ignore-gitleaks-allow \
   --redact=100 --exit-code=10 --report-format=json \
   --report-path "$AUDIT/tree-secrets.json" >"$AUDIT/tree-scan.log" 2>&1
 TREE_RC=$?
@@ -177,6 +182,14 @@ associated commits, not only main. At the source-level review, v0.12.0
 is an unpublished draft with a historical ALU wheel, vLLM wheel and
 SHA256SUMS.txt; v0.6.3 is a published release within the private repository
 without attached assets. Neither qualifies the corrected candidate.
+
+The historical tag inventory included legacy-v0.30-generation, r2o-v0.12.0,
+v0.12.0 and v0.6.3. The two annotated 0.12.0 tags peel to different commits:
+r2o-v0.12.0 to 6563ecee1a2644009a1a5e5324010bae92dae694, and v0.12.0 to
+43a0dfc7858255116dc0988d7a2e531b0aab18ea. GitHub did not report either
+annotated tag signature as verified. Record both historical identities and
+review their separate trees; do not treat them as interchangeable release
+sources or silently move either tag.
 
 The historical draft describes obsolete default optimization and install
 behavior. Keep it unpublished and unchanged; do not advertise its wheels.
