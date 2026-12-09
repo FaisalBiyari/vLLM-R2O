@@ -202,6 +202,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          fetch-depth: ${{ github.ref == 'refs/heads/main' && '0' || '1' }}
       - name: Validate workflow policy and execute all dependency-light regressions
         run: |
           test "$(id -u)" != 0
@@ -212,6 +213,10 @@ jobs:
           bash -n verify-r2o.sh
           for file in scripts/*.sh docker-r2o/*.sh; do bash -n "$file"; done
           /usr/bin/python3 -I -B tools/run_r2o_ci.py --profile offline --revision "$GITHUB_SHA" --report "$RUNNER_TEMP/r2o-cpu-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+      - name: Reproduce exact committed source tree from pinned upstream base
+        if: github.ref == 'refs/heads/main'
+        run: |
+          /usr/bin/python3 -I -B tools/r2o_port.py --repo "$GITHUB_WORKSPACE" export --revision "$GITHUB_SHA" --output "$RUNNER_TEMP/r2o-port-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
       - name: Export sanitized passing evidence
         if: github.ref == 'refs/heads/main'
         run: |

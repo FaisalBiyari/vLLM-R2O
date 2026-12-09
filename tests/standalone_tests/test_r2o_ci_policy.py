@@ -114,6 +114,8 @@ class PolicyTests(unittest.TestCase):
             ("pull_request:", "pull_request_target:"),
             ("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", "actions/checkout@v7"),
             ("persist-credentials: false", "persist-credentials: true"),
+            ("fetch-depth: ${{ github.ref == 'refs/heads/main' && '0' || '1' }}", "fetch-depth: 1"),
+            ("      - name: Reproduce exact committed source tree from pinned upstream base", "      - name: Reproduce exact committed source tree from pinned upstream base\n        continue-on-error: true"),
             ("branches: [main]", "branches: [other]"),
             ("    timeout-minutes: 20", "    timeout-minutes: 20\n    continue-on-error: true"),
             ("    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'", "    if: false"),

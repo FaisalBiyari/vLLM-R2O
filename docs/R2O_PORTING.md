@@ -64,3 +64,8 @@ release candidate and retain the patch/manifest privately. Synthetic
 fixtures and GitHub tree inventory checks do not substitute for that
 full-checkout round trip. Source reproduction is separate from build
 reproducibility and physical GPU qualification.
+
+The hosted main-only gate also exports and reconstructs the exact committed
+source tree using a full checkout. The manifest is printed in the job log;
+patch bytes stay in the ephemeral runner. The independently archived release
+candidate port still requires a separate verification in a trusted base clone.

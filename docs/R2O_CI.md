@@ -11,7 +11,7 @@ revision and independently approved build inputs before claiming support.
 pushes and pull requests targeting main and on explicit manual dispatch
 from main. It uses an ephemeral Ubuntu 24.04 GitHub-hosted runner, CPython
 3.12, full-SHA-pinned checkout and artifact-upload actions, no persisted
-checkout credential, and read-only repository permissions. No repository secrets, privileged PR/comment
+checkout credential, and read-only repository permissions. Only trusted main runs fetch full Git history for the exact upstream-to-R2O tree reproduction gate; external PR runs retain shallow checkout. The generated patch is private runner-local data, never uploaded. No repository secrets, privileged PR/comment
 events, self-hosted runner, deployment or publishing jobs are used.
 CPU tools are installed from the runner's signed Ubuntu repositories before
 contributed code is checked out; versions are printed. Distro security
@@ -88,7 +88,7 @@ gh run list --repo FaisalBiyari/vLLM-R2O --workflow r2o-cpu.yml --branch main --
 
 A workflow marked active or a successful Dependabot job is not evidence of
 a CPU regression run. Confirm the run's head SHA matches the reviewed commit,
-the offline job and its regression/export/upload steps actually executed
+the offline job and its regression/full-tree reproduction/export/upload steps actually executed
 and succeeded, and its artifact is present. Archive the run ID, attempt,
 head SHA, tree SHA, artifact digest and sanitized summary for the candidate.
 Review failures from the actual job logs; do not mark a missing or skipped
