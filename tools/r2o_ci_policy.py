@@ -23,6 +23,7 @@ PROFILES = {
         ("architecture", ("tests/rocm/test_r2o_architecture.py",), ""),
         ("alu-policy", ("tests/rocm/test_r2o_alu_policy.py",
                         "tests/rocm/test_r2o_alu_selection.py"), ""),
+        ("auth-integration", ("tests/entrypoints/serve/middleware/test_r2o_auth_integration.py",), ""),
         ("graph-policy", ("tests/rocm/test_r2o_graph_ownership.py",),
          "managed_graph_policy"),
         ("collective-policy", ("tests/distributed/test_r2o_quickreduce_startup.py",
