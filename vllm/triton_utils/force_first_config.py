@@ -100,8 +100,8 @@ def _stock_runtime_required():
         or knobs.runtime.jit_cache_hook is not None
         or knobs.runtime.jit_post_compile_hook is not None
         or knobs.runtime.add_stages_inspection_hook is not None
-        or bool(knobs.runtime.kernel_load_start_hook)
-        or bool(knobs.runtime.kernel_load_end_hook)
+        or bool(knobs.runtime.kernel_load_start_hook.calls)
+        or bool(knobs.runtime.kernel_load_end_hook.calls)
         or knobs.compilation.listener is not None
         or knobs.compilation.override
         or knobs.compilation.always_compile
