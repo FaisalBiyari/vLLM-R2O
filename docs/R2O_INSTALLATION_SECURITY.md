@@ -250,9 +250,8 @@ against their Git blob hashes. Tests included real check-only subprocesses
 with committed and external synthetic manifests, dirty/untracked manifest
 rejection, dangling venv symlinks, cleanup, and a real pip --target install
 of a synthetic wheel followed by rejection of altered bytes. No actual
-ROCm, vLLM or ALU wheel was installed or compiled. The dedicated GitHub
-Actions workflow has not been observed to execute; CI and real profile
-qualification remain open.
+ROCm, vLLM or ALU wheel was installed or compiled. Correction 11 consolidates installer regressions into the [R2O CPU gate](R2O_CI.md).
+Hosted CI execution and real installation/profile qualification remain open.
 
 Before publishing, create and review the real complete wheel lock, run the
 installer from a clean checkout in a network-restricted Linux environment,
