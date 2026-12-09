@@ -230,7 +230,9 @@ The exact upstream ancestor is vLLM commit
 `62d4bc3c7e33b1b6c906e233e6af2d3506c482ca`.
 Use [the revision-verified port tool](docs/R2O_PORTING.md) to export the
 complete committed delta (including binaries, new/deleted files and mode
-changes), and reproduce the expected Git tree in an isolated index.
+changes), and reproduce the expected Git tree in a fresh base-only object
+store and isolated index. Verify a release candidate in an independently
+obtained upstream clone before publication.
 The old numbered `patches/` files are historical 0.11.0 material only;
 they do not reproduce current main. No old port-kit scripts are required.
 
@@ -242,7 +244,7 @@ csrc/rocm/               # + 6 new RDNA2 kernel files, 3 modified
 vllm/v1/attention/backends/alu_attn.py   # the ALU_ATTN backend
 vllm/model_executor/kernels/linear/mixed_precision/rdna2_w4a16.py  # W4A16 dispatch
 vllm/third_party/triton_kernels/         # vendored Triton kernels
-serve.sh                 # canonical 0.12.0 serve script (fp16, xgmi, MTP knob)
+serve.sh                 # canonical managed serve script (fp16, xgmi, MTP knob)
 install-r2o.sh           # one-command installer (venv + SDK + torch + fork-triton + build + gates)
 verify-r2o.sh            # kernel symbols + switches + GPU visibility + requested QR ABI
 docs/OPTIMIZATIONS.md    # complete optimization catalog + hardware matrix + engagement proofs
