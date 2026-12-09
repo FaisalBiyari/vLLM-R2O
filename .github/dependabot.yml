@@ -1,30 +1,10 @@
 version: 2
 updates:
-  # Maintain dependencies for GitHub Actions
+  # Review proposed action SHA updates manually; never auto-merge them.
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
-  - package-ecosystem: "pip"
-    directory: "/"
-    schedule:
-      interval: "weekly"
-    labels: ["dependencies"]
-    open-pull-requests-limit: 5
-    reviewers: ["khluu", "simon-mo"]
-    allow:
-      - dependency-type: "all"
-    ignore:
-      - dependency-name: "*"
-        update-types: ["version-update:semver-patch"]
-      - dependency-name: "torch"
-      - dependency-name: "torchvision"
-      - dependency-name: "xformers"
-      - dependency-name: "lm-format-enforcer"
-      - dependency-name: "compressed-tensors"
-      - dependency-name: "ray[cgraph]" # Ray Compiled Graph
-      - dependency-name: "lm-eval"
-    groups:
-      minor-update:
-        applies-to: version-updates
-        update-types: ["minor"]
+    open-pull-requests-limit: 2
+# The qualified R2O wheel lock is managed by the release qualification
+# workflow, not by independent automatic PyTorch/ROCm dependency updates.
