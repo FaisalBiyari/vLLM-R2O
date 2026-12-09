@@ -50,7 +50,15 @@ _GFX1030_GDN_STATIC_WINNERS: dict[str, dict[str, object]] = {
 
 
 def _gfx1030_gdn_static_winners_enabled() -> bool:
-    return envs.VLLM_ROCM_GFX1030_GDN_STATIC_WINNERS
+    if not envs.VLLM_ROCM_GFX1030_GDN_STATIC_WINNERS:
+        return False
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx1030
+
+    return on_gfx1030()
 
 
 def _gfx1030_gdn_static_winner_indices(kernel_name: str, configs) -> list[int]:

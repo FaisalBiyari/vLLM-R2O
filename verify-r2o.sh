@@ -33,10 +33,14 @@ echo "== 3. in-tree R2O python modules =="
 "$PY" -c "import vllm.triton_utils.force_first_config" 2>/dev/null && ok "force-first Triton config" || bad "force-first config"
 
 echo "== 4. alu_attn package (full optimizations dependency) =="
-if "$PY" - <<'PY'
-from vllm.v1.attention.backends.alu_policy import load_native
+"$PY" - <<'PY'
+from vllm.v1.attention.backends.alu_policy import disabled_reason, load_native
 import torch
 
+reason = disabled_reason()
+if reason:
+    print(f"  INFO  {reason}; native ALU attention not requested")
+    raise SystemExit(3)
 native, reason = load_native()
 if native is None:
     raise SystemExit(f"ALU attention unavailable: {reason}")
@@ -50,19 +54,37 @@ for i in range(torch.cuda.device_count()):
 import alu_attn
 print(f"  alu_attn {alu_attn.__version__}: decode ABI 3, integration ABI 1")
 PY
-then
-  ok "ALU native attention ABI and visible GPU architecture"
-else
-  bad "ALU full-profile gate unavailable (automatic attention selection may fall back)"
-fi
+alu_rc=$?
+case "$alu_rc" in
+  0) ok "ALU native attention ABI and visible GPU architecture" ;;
+  3) echo "  INFO  ALU disabled by policy (not a native qualification)" ;;
+  *) bad "ALU full-profile gate unavailable (automatic attention selection may fall back)" ;;
+esac
 
 echo "== 5. gfx1030 environment switches =="
-for v in VLLM_ROCM_GFX1030_WVSPLITK VLLM_ROCM_GFX1030_WIDE_UA VLLM_ROCM_GFX1030_SPLITKV \
-         VLLM_ROCM_GFX1030_CUSTOM_AR VLLM_ROCM_GFX1030_QUICK_REDUCE VLLM_ROCM_USE_SKINNY_GEMM \
-         VLLM_TRITON_FORCE_FIRST_CONFIG VLLM_ROCM_GFX1030_GDN_STATIC_WINNERS \
-         VLLM_ROCM_GFX1030_GPTQ_GRAPH; do
-  "$PY" -c "import vllm.envs as e; getattr(e, '$v')" 2>/dev/null && ok "$v" || bad "$v unknown to vllm.envs"
-done
+if "$PY" - <<'PY'
+from vllm import envs
+
+names = sorted(
+    name for name in envs.environment_variables
+    if name.startswith(("VLLM_ROCM_GFX1030_", "VLLM_ROCM_QUICK_REDUCE_"))
+    or name in (
+        "VLLM_ROCM_USE_SKINNY_GEMM", "VLLM_TRITON_FORCE_FIRST_CONFIG",
+        "VLLM_RDNA2_PREFILL_DEBUG", "ALU_DISABLE", "ALU_PLATFORM_COMPAT_ONLY",
+        "ALU_DISABLE_BACKEND", "ALU_DISABLE_QUICK_REDUCE",
+        "ALU_DISABLE_GDN_DECODE", "ALU_DISABLE_GDN_PREFILL",
+        "ALU_DISPATCH_DEBUG", "ALU_GEMM_DEBUG",
+    )
+)
+for name in names:
+    value = getattr(envs, name)
+    print(f"  {name}={value!r} ({'explicit' if envs.is_set(name) else 'default'})")
+PY
+then
+  ok "R2O startup settings parsed"
+else
+  bad "invalid R2O startup setting"
+fi
 
 echo "== 6. GPU visibility =="
 GC=$("$PY" -c "import torch;print(torch.cuda.device_count())" 2>/dev/null || echo 0)
@@ -73,30 +95,50 @@ else
 fi
 
 echo "== 7. requested QuickReduce native interface =="
-if [ "${VLLM_ROCM_GFX1030_QUICK_REDUCE:-0}" = 1 ] || \
-   [ "${VLLM_ROCM_QUICK_REDUCE_QUANTIZATION:-NONE}" != NONE ]; then
-  if "$PY" - <<'PY'
-import os
+if "$PY" - <<'PY'
+import torch
+from vllm import envs
 from vllm.distributed.device_communicators.quick_all_reduce import (
     _check_native_api, _load_gfx1030_external_qr,
 )
 from vllm.distributed.device_communicators.quick_reduce_policy import ROCM_PROFILE
 
-if os.getenv("VLLM_ROCM_GFX1030_QUICK_REDUCE", "0") == "1":
-    native = _load_gfx1030_external_qr()
-else:
-    from vllm import _custom_ops as native
-    _check_native_api(native, ROCM_PROFILE)
-print(f"  QR ABI {native.qr_abi_version()}: {native.qr_profile()}")
-print(f"  native byte capacity: {native.qr_max_size()}")
+def report(native):
+    print(f"  QR ABI {native.qr_abi_version()}: {native.qr_profile()}")
+    print(f"  native byte capacity: {native.qr_max_size()}")
+
+arches = {
+    torch.cuda.get_device_properties(i).gcnArchName.split(":", 1)[0]
+    for i in range(torch.cuda.device_count())
+}
+regime = envs.VLLM_ROCM_QUICK_REDUCE_QUANTIZATION
+checked = False
+if envs.VLLM_ROCM_GFX1030_QUICK_REDUCE:
+    reason = envs.r2o_alu_disabled_reason("QUICK_REDUCE")
+    if reason:
+        print(f"  INFO  gfx1030 QuickReduce disabled by {reason}")
+    elif "gfx1030" not in arches:
+        print("  INFO  gfx1030 QuickReduce requested but no gfx1030 device visible")
+    elif regime != "FP":
+        raise SystemExit("gfx1030 QuickReduce requires VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=FP")
+    else:
+        report(_load_gfx1030_external_qr())
+        checked = True
+if regime != "NONE" and arches.intersection(("gfx942", "gfx950")):
+    if envs.VLLM_BATCH_INVARIANT:
+        print("  INFO  CDNA QuickReduce disabled by batch-invariant mode")
+    else:
+        from vllm import _custom_ops as native
+        _check_native_api(native, ROCM_PROFILE)
+        report(native)
+        checked = True
+if not checked:
+    print("  INFO  no eligible requested QuickReduce profile; RCCL fallback")
 PY
-  then
-    ok "requested QuickReduce ABI 1 import (group and GPU qualification still required)"
-  else
-    bad "requested QuickReduce binary is incompatible; serving will use RCCL"
-  fi
+then
+  ok "QuickReduce policy and requested applicable ABI checks (not group qualification)"
 else
-  echo "  INFO  QuickReduce not requested; ROCm serving uses RCCL"
+  bad "requested QuickReduce configuration or binary is incompatible; serving will use RCCL"
 fi
 
 echo

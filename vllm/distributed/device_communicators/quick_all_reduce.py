@@ -189,10 +189,14 @@ class QuickAllReduce:
                     raise RuntimeError(f"{reason} disables QuickReduce")
                 if not envs.VLLM_ROCM_GFX1030_QUICK_REDUCE:
                     raise RuntimeError("gfx1030 QuickReduce was not explicitly enabled")
+                if envs.VLLM_ROCM_QUICK_REDUCE_QUANTIZATION != "FP":
+                    raise RuntimeError("gfx1030 QuickReduce requires uncompressed FP16 (FP)")
                 self._qr_ops = _load_gfx1030_external_qr()
                 profile = GFX1030_PROFILE
                 binary = self._qr_ops.__file__
             elif self.arch in ("gfx942", "gfx950"):
+                if envs.VLLM_ROCM_QUICK_REDUCE_QUANTIZATION == "NONE":
+                    raise RuntimeError("QuickReduce disabled by quantization setting NONE")
                 self._qr_ops = importlib.import_module("vllm._custom_ops")
                 profile = ROCM_PROFILE
                 _check_native_api(self._qr_ops, profile)

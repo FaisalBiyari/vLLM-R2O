@@ -173,6 +173,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_GFX1030_GDN_STATIC_WINNERS: bool = False
     VLLM_ROCM_GFX1030_GDN_ALU: int = 0
     VLLM_ROCM_GFX1030_GDN_PREFILL_ALU: bool = False
+    VLLM_RDNA2_PREFILL_DEBUG: bool = False
     ALU_DISABLE: bool = False
     ALU_PLATFORM_COMPAT_ONLY: bool = False
     ALU_DISABLE_BACKEND: bool = False
@@ -694,6 +695,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ALU_DISABLE_GDN_PREFILL": lambda: read_alu_bool("ALU_DISABLE_GDN_PREFILL"),
     "ALU_DISPATCH_DEBUG": lambda: read_alu_bool("ALU_DISPATCH_DEBUG"),
     "ALU_GEMM_DEBUG": lambda: read_alu_bool("ALU_GEMM_DEBUG"),
+    "VLLM_RDNA2_PREFILL_DEBUG": lambda: read_bool("VLLM_RDNA2_PREFILL_DEBUG"),
     "VLLM_ROCM_GFX1030_GDN_ALU": read_gdn_decode_mode,
     "VLLM_ROCM_GFX1030_GDN_PREFILL_ALU": lambda: read_bool(
         "VLLM_ROCM_GFX1030_GDN_PREFILL_ALU"
