@@ -82,6 +82,22 @@ release candidate still requires an independently obtained upstream clone
 and separately archived patch and manifest.
 
 
+## Verified hosted Correction 12 record
+
+Run 48403495879 (all steps passed, 245 tests, zero failures or skips)
+reconstructed the base-only target tree for source revision
+28ce43cde7c2174c0ec29fab8a9906baf8ac70c0:
+
+- Tree: 72618cc4a88102c78575306f667ef75d281546b9
+- Patch SHA-256: ac8cbab0506d21e40217d77b95d9e0f426902ff7cde910822e26997d822940fd
+- Sanitized CPU artifact: 16333397429; GitHub-reported SHA-256:
+  23aca02dd3d88b46c53968abbc1932d70e73e1d68c6666b9ac36dbb3c7d87da1
+
+The job logs and artifact metadata were checked; the artifact bytes were
+not independently downloaded. This closes the hosted source-level gate
+for that revision, not the separate independent release-candidate clone
+or physical/binary qualification. Repeat for the final reviewed candidate.
+
 ## Maintainer handoff — independent full-clone verification
 
 Perform this once against the reviewed candidate on an authorized Linux host
