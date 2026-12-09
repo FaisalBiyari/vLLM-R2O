@@ -10,6 +10,7 @@ import json
 import os
 import re
 import select
+import shutil
 import signal
 import socket
 import ssl
@@ -17,6 +18,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -208,9 +210,12 @@ def serving_policy(port):
         except OSError:
             raise ValueError(f"cannot bind requested R2O address/port: {address}:{port}") from None
     # These options are security policy, not tunable compute settings.
-    os.environ.update(VLLM_USE_RUST_FRONTEND="0", VLLM_SERVER_DEV_MODE="0",
-                      VLLM_ALLOW_RUNTIME_LORA_UPDATING="0",
-                      VLLM_DEBUG_LOG_API_SERVER_RESPONSE="False")
+    os.environ.update(VLLM_USE_RUST_FRONTEND="0", VLLM_USE_RUST_BENCH="0",
+                      VLLM_SERVER_DEV_MODE="0", VLLM_ALLOW_RUNTIME_LORA_UPDATING="0",
+                      VLLM_DEBUG_LOG_API_SERVER_RESPONSE="False",
+                      VLLM_HOST_IP="127.0.0.1", VLLM_DP_MASTER_IP="127.0.0.1",
+                      VLLM_NIXL_SIDE_CHANNEL_HOST="127.0.0.1")
+    os.environ.pop("VLLM_RUST_FRONTEND_PATH", None)
     os.environ.pop("R2O_API_KEY_FILE", None)
     return options
 
@@ -332,6 +337,7 @@ def supervise(directory, lockfd, ready, grace, command):
     require(data is not None and data["state"] == "starting", "invalid launch state")
     listener = None
     child = None
+    rpc_dir = None
     deadline = None
     term_sent, kill_sent = set(), set()
     root_code = None
@@ -361,6 +367,9 @@ def supervise(directory, lockfd, ready, grace, command):
         os.chmod(socket_path(directory), 0o600)
         listener.listen(8)
         listener.settimeout(POLL)
+        rpc_dir = Path(tempfile.mkdtemp(prefix="r2o-rpc-", dir="/tmp"))
+        os.environ["VLLM_RPC_BASE_PATH"] = str(rpc_dir)
+        data["rpc_dir"] = str(rpc_dir)
         child = subprocess.Popen(command, stdin=subprocess.DEVNULL, close_fds=True)
         data.update(state="running", supervisor_pid=os.getpid(), child_pid=child.pid)
         write_state(directory, data)
@@ -457,6 +466,10 @@ def supervise(directory, lockfd, ready, grace, command):
         if listener is not None:
             listener.close()
             socket_path(directory).unlink(missing_ok=True)
+        # Only clean the run-owned private directory after confirming that
+        # the entire workload is gone. Preserve evidence on uncertain failure.
+        if rpc_dir is not None and data["state"] not in ACTIVE:
+            shutil.rmtree(rpc_dir)
         os.close(lockfd)
 
 
