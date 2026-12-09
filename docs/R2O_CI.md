@@ -145,7 +145,7 @@ may still use their original model ID, unlike the qualification entrypoint.
 # Only after independent physical peer/atomic and XGMI qualification:
 MODEL_DIR=/trusted/models/Qwen2.5-0.5B-Instruct-reviewed
 QR_MODULE=/trusted/native/qualified-r2o-qr.so
-QR_SHA256=<approved-sha256-from-build-record>
+QR_SHA256='REPLACE_WITH_APPROVED_64_HEX_DIGIT_SHA256'
 
 ROCR_VISIBLE_DEVICES=0,1 "$PY" -I -B tools/run_r2o_ci.py \
   --profile gfx1030-qr --arch gfx1030 --devices 2 --tp 2 --peer-qualified \
