@@ -42,6 +42,7 @@
 
 #include <torch/all.h>
 #include <ATen/cuda/CUDAContext.h>
+#include "arch_utils.h"
 #include <c10/cuda/CUDAGuard.h>
 
 #include <hip/hip_runtime.h>
@@ -592,6 +593,7 @@ void rdna35_gdn_chunked(torch::Tensor& q, torch::Tensor& k, torch::Tensor& v,
   TORCH_CHECK(H % Hg == 0, "value heads must be a multiple of key heads");
   const int n_seqs = cu_seqlens.size(0) - 1;
 
+  TORCH_CHECK(q.is_cuda(), "rdna35_gdn_chunked: q must be on the GPU");
   const at::cuda::OptionalCUDAGuard device_guard(device_of(q));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   const auto* props = at::cuda::getCurrentDeviceProperties();
@@ -600,10 +602,10 @@ void rdna35_gdn_chunked(torch::Tensor& q, torch::Tensor& k, torch::Tensor& v,
   // column pair maps to 16 lanes, and the inversion gives one column to each
   // wave. Other architectures get the empty stubs, so without this check
   // another device would launch them and return an untouched output.
-  const std::string arch(props->gcnArchName);  // e.g. "gfx1151:xnack-"
+  const auto arch = vllm::rocm::canonical_arch_name(props->gcnArchName);
   TORCH_CHECK(
-      arch.rfind("gfx1150", 0) == 0 || arch.rfind("gfx1151", 0) == 0 ||
-          arch.rfind("gfx1152", 0) == 0 || arch.rfind("gfx1153", 0) == 0,
+      arch == "gfx1150" || arch == "gfx1151" || arch == "gfx1152" ||
+          arch == "gfx1153",
       "rdna35_gdn_chunked is RDNA3.5-only (wave32 + DPP); device is ", arch);
   TORCH_CHECK(props->warpSize == GDN_WAVE,
               "rdna35_gdn_chunked requires wave32; device reports warpSize ",

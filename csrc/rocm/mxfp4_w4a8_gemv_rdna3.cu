@@ -23,6 +23,7 @@
 #include <string>
 
 #include "core/cuda_compat.h"
+#include "arch_utils.h"
 
 #if defined(__GFX11__)
   #define __HIP__MXFP4_W4A8_GFX11__
@@ -159,12 +160,7 @@ __global__ void mxfp4_w4a8_gemv_rdna3_kernel(const int*, const float*,
 #endif  // __HIP__MXFP4_W4A8_GFX11__ || !__HIP_DEVICE_COMPILE__
 
 bool mxfp4_w4a8_on_gfx11() {
-  static const bool result = [] {
-    const auto* dprops = at::cuda::getCurrentDeviceProperties();
-    const std::string arch = dprops->gcnArchName;
-    return arch.rfind("gfx11", 0) == 0;
-  }();
-  return result;
+  return vllm::rocm::is_rdna_family(vllm::rocm::current_arch_name(), "gfx11");
 }
 
 template <typename T>
@@ -215,6 +211,7 @@ torch::Tensor mxfp4_w4a8_gemv_rdna3(const at::Tensor& a, const at::Tensor& b_q,
                                     const at::Tensor& b_scale) {
   TORCH_CHECK(a.is_cuda() && b_q.is_cuda() && b_scale.is_cuda(),
               "mxfp4_w4a8_gemv_rdna3: all inputs must be on the GPU");
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(a));
   TORCH_CHECK(mxfp4_w4a8_on_gfx11(),
               "mxfp4_w4a8_gemv_rdna3 requires an RDNA3/RDNA3.5 (gfx11) GPU");
   TORCH_CHECK(a.scalar_type() == at::kHalf || a.scalar_type() == at::kBFloat16,
@@ -241,7 +238,6 @@ torch::Tensor mxfp4_w4a8_gemv_rdna3(const at::Tensor& a, const at::Tensor& b_q,
   TORCH_CHECK(b_scale.size(0) == N && b_scale.size(1) == K / kGroup,
               "mxfp4_w4a8_gemv_rdna3: b_scale must be [N, K/32]");
 
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(a));
   auto out = torch::empty({M, N}, a.options());
 
   if (a.scalar_type() == at::kHalf) {

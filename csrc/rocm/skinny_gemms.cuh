@@ -23,6 +23,7 @@
 
 #include "core/cuda_compat.h"
 #include "core/utils.hpp"
+#include "arch_utils.h"
 
 // TODO(rasmith): The kernels in this file are susceptible to integer overflow
 // issues, do not take strides, and are unable to handle PyTorch tensors that
@@ -75,67 +76,35 @@
 // launchers has something to call.
 #define UNREACHABLE_CODE __builtin_trap()
 
-// The helpers below keep function-local statics (device properties); because
-// they are inline, the C++ rules make that one object for the whole program
-// instead of one per translation unit, which is what the callers want.
 inline int get_lds_size() {
-  static const int result = [] {
-    const auto* dprops = at::cuda::getCurrentDeviceProperties();
-    const std::string device_arch = dprops->gcnArchName;
-    return device_arch.find("gfx95") == std::string::npos ? 64 * 1024
-                                                          : 160 * 1024;
-  }();
-  return result;
+  const auto* props = at::cuda::getCurrentDeviceProperties();
+  const auto arch = vllm::rocm::canonical_arch_name(props->gcnArchName);
+  const size_t compiled_size = arch == "gfx950" ? 160 * 1024 : 64 * 1024;
+  return static_cast<int>(std::min(compiled_size, props->sharedMemPerBlock));
 }
 
 inline bool on_gfx1x() {
-  static const bool result = [] {
-    const auto* dprops = at::cuda::getCurrentDeviceProperties();
-    const std::string device_arch = dprops->gcnArchName;
-    // Gate on the raw -D flag (host+device visible), NOT on __gfx1030__ /
-    // __HIP__GFX1030_WV__ (device-pass only). on_gfx1x() runs in the HOST
-    // preprocessed TU, where __gfx1030__ is undefined.
-    bool is_gfx1030 =
+  const auto arch = vllm::rocm::current_arch_name();
+  // The build opt-in is host-visible; __gfx1030__ is device-pass only.
 #if defined(VLLM_ROCM_GFX1030_WVSPLITK)
-        device_arch.find("gfx1030") != std::string::npos;
-#else
-        false;
+  if (arch == "gfx1030") return true;
 #endif
-    return is_gfx1030 ||
-           device_arch.find("gfx11") != std::string::npos ||
-           device_arch.find("gfx12") != std::string::npos;
-  }();
-  return result;
+  return vllm::rocm::is_rdna_family(arch, "gfx11") ||
+         vllm::rocm::is_rdna_family(arch, "gfx12");
 }
 
 inline bool on_gfx12() {
-  static const bool result = [] {
-    const auto* dprops = at::cuda::getCurrentDeviceProperties();
-    const std::string device_arch = dprops->gcnArchName;
-    return device_arch.find("gfx12") != std::string::npos;
-  }();
-  return result;
+  return vllm::rocm::is_rdna_family(vllm::rocm::current_arch_name(), "gfx12");
 }
 
 inline bool on_gfx1151() {
-  static const bool result = [] {
-    const auto* dprops = at::cuda::getCurrentDeviceProperties();
-    const std::string device_arch = dprops->gcnArchName;
-    return device_arch.find("gfx1151") != std::string::npos;
-  }();
-  return result;
+  return vllm::rocm::current_arch_name() == "gfx1151";
 }
 
 // gfx1150, gfx1152 and gfx1153: 1024 VGPRs a lane and a 128-bit memory bus.
 inline bool on_gfx1150_class() {
-  static const bool result = [] {
-    const auto* dprops = at::cuda::getCurrentDeviceProperties();
-    const std::string device_arch = dprops->gcnArchName;
-    return device_arch.find("gfx1150") != std::string::npos ||
-           device_arch.find("gfx1152") != std::string::npos ||
-           device_arch.find("gfx1153") != std::string::npos;
-  }();
-  return result;
+  const auto arch = vllm::rocm::current_arch_name();
+  return arch == "gfx1150" || arch == "gfx1152" || arch == "gfx1153";
 }
 template <typename T>
 struct scalar {};

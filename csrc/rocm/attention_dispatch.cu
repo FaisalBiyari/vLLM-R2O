@@ -24,7 +24,9 @@
 // dispatch below are all emitted from the variant list in
 // csrc/rocm/generate_paged_attn.py.
 #include <torch/all.h>
+#include <c10/cuda/CUDAGuard.h>
 
+#include "arch_utils.h"
 #include "attention_kernels.cuh"
 #include "ops.h"
 
@@ -35,21 +37,9 @@
 // predicate in sync with the arch filter in CMakeLists.txt, which defines
 // VLLM_ROCM_ATTN_NO_NAVI when no Navi arch is targeted.
 bool is_navi_gpu() {
-  static bool is_cached = false;
-  static bool result;
-
-  if (!is_cached) {
-    int device_id;
-    hipDeviceProp_t deviceProp;
-    hipGetDevice(&device_id);
-    hipGetDeviceProperties(&deviceProp, device_id);
-
-    std::string arch = deviceProp.gcnArchName;
-    result = arch.find("gfx11") == 0 || arch.find("gfx12") == 0;
-    is_cached = true;
-  }
-
-  return result;
+  const auto arch = vllm::rocm::current_arch_name();
+  return vllm::rocm::is_rdna_family(arch, "gfx11") ||
+         vllm::rocm::is_rdna_family(arch, "gfx12");
 }
 
 // clang-format off
@@ -74,6 +64,11 @@ void paged_attention(
     const std::string& mfma_type,
     bool use_interleaved_v_cache) {
   // clang-format on
+  TORCH_CHECK(query.is_cuda(), "paged_attention: query must be on the GPU");
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(query));
+  TORCH_CHECK(vllm::rocm::current_arch_name() != "gfx1250",
+              "paged_attention: gfx1250 is not supported by the custom ROCm "
+              "attention kernels");
   bool is_navi = is_navi_gpu();
   const int head_size = query.size(2);
   // clang-format off

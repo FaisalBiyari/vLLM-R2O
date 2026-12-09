@@ -13,6 +13,7 @@
 #include <utility>  // std::in_range
 
 #include "core/cuda_compat.h"
+#include "arch_utils.h"
 #include "skinny_gemms_int4.h"
 
 // Combined RDNA macro (gfx11 + gfx12) - both use 32-wide wavefronts
@@ -36,24 +37,15 @@ static constexpr int get_lds_size_int4() { return 64 * 1024; }
 static constexpr int kInt4KAlign = 16;
 
 // Host-side twin of __HIP__GFX115X__, for the tuple choices the dispatch makes.
-// inline, not static: the five N_in units then share one cached answer, as they
-// did when this was a single translation unit.
 inline bool on_gfx115x_int4() {
-  static const bool result = [] {
-    const auto* dprops = at::cuda::getCurrentDeviceProperties();
-    return std::string(dprops->gcnArchName).find("gfx115") != std::string::npos;
-  }();
-  return result;
+  const auto arch = vllm::rocm::current_arch_name();
+  return arch == "gfx1150" || arch == "gfx1151" || arch == "gfx1152" ||
+         arch == "gfx1153";
 }
 
 // Callers check it before on_gfx115x_int4(), which matches gfx1151 too.
 inline bool on_gfx1151_int4() {
-  static const bool result = [] {
-    const auto* dprops = at::cuda::getCurrentDeviceProperties();
-    return std::string(dprops->gcnArchName).find("gfx1151") !=
-           std::string::npos;
-  }();
-  return result;
+  return vllm::rocm::current_arch_name() == "gfx1151";
 }
 
 #if defined(NDEBUG)

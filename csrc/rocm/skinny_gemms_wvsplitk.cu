@@ -40,9 +40,7 @@ torch::Tensor wvSplitK(const at::Tensor& in_a, const at::Tensor& in_b,
 
   // Keep upstream layout behavior on other architectures; the R2O wave32
   // path uses vectorized eight-element loads, including row padding.
-  const auto* dprops = at::cuda::getCurrentDeviceProperties();
-  const std::string guard_arch = dprops->gcnArchName;
-  const bool is_gfx1030 = guard_arch.find("gfx1030") != std::string::npos;
+  const bool is_gfx1030 = vllm::rocm::current_arch_name() == "gfx1030";
   if (is_gfx1030) {
     constexpr int64_t limit = std::numeric_limits<int>::max();
     TORCH_CHECK(M_in > 0 && K_in > 0 && N_in >= 1 && N_in <= 25,
