@@ -18,7 +18,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from r2o_ci_policy import (  # noqa: E402
     ARCHES, MODEL_PROFILES, PEER_PROFILES, PROFILES,
-    inventory, require, validate_junit, validate_workflows,
+    inventory, require, validate_junit, validate_subtest_audit, validate_workflows,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -140,10 +140,13 @@ def stage_tests(stage, revision):
 def run_suite(profile, suite, cwd, report, env):
     name, files, expression = suite
     xml = report / (name + ".xml")
-    cmd = [sys.executable, "-I", "-B", "-c",
-           "import sys; sys.path.insert(0, sys.argv[1]); import pytest; "
-           "raise SystemExit(pytest.main(sys.argv[2:]))",
-           str(cwd), "-c", str(cwd / "pyproject.toml"), "-q", "-ra",
+    audit_path = report / (name + ".subtests.json")
+    require(not xml.exists() and not xml.is_symlink()
+            and not audit_path.exists() and not audit_path.is_symlink(),
+            "suite report paths must be new")
+    driver = Path(__file__).resolve().with_name("r2o_ci_pytest_driver.py")
+    cmd = [sys.executable, "-I", "-B", str(driver),
+           str(cwd), str(audit_path), "-c", str(cwd / "pyproject.toml"), "-q", "-ra",
            "-o", "addopts=", "-o", "junit_family=xunit2", "-o", "xfail_strict=true",
            "-p", "no:cacheprovider",
            "--junitxml", str(xml)]
@@ -157,9 +160,11 @@ def run_suite(profile, suite, cwd, report, env):
     started = time.monotonic()
     rc = subprocess.run(cmd, cwd=cwd, env=env, timeout=1800).returncode
     require(rc == 0, f"{profile}/{name}: pytest exit status {rc}")
+    audit = validate_subtest_audit(audit_path)
     return {"suite": name, "files": files, "selection": expression,
             "seconds": round(time.monotonic() - started, 2),
-            **validate_junit(xml, profile, name)}
+            "passed_subtests": audit["passed_subtests"],
+            **validate_junit(xml, profile, name, audit)}
 
 
 def main():

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Explicit R2O test inventory and fail-closed report/workflow policy."""
 
+import json
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -96,7 +97,21 @@ def inventory(root):
     return sorted(declared)
 
 
-def validate_junit(path, profile, suite):
+def validate_subtest_audit(path):
+    """Require independent pytest hook evidence, not an inferred XML delta."""
+    require(path.is_file() and not path.is_symlink() and path.stat().st_size <= 1024,
+            "missing or invalid pytest report audit")
+    audit = json.loads(path.read_text())
+    require(isinstance(audit, dict)
+            and set(audit) == {"primary_cases", "passed_subtests", "nonpassing_subtests"}
+            and all(type(value) is int and 0 <= value <= 10_000_000
+                    for value in audit.values()), "invalid pytest report audit")
+    require(audit["primary_cases"] > 0 and audit["nonpassing_subtests"] == 0,
+            "missing primary cases or nonpassing pytest subtests")
+    return audit
+
+
+def validate_junit(path, profile, suite, audit=None):
     """Require real executed tests; skips/xfails are not qualification passes."""
     require(path.is_file() and path.stat().st_size <= 32 * 1024 * 1024,
             "missing or oversized JUnit report")
@@ -134,7 +149,17 @@ def validate_junit(path, profile, suite):
     summary = summaries[0]
     require(int(summary.get("failures", "0")) == 0
             and int(summary.get("errors", "0")) == 0, "JUnit summary reports failures")
-    require(int(summary.get("tests", str(len(cases)))) == len(cases)
+    reported_tests = int(summary.get("tests", str(len(cases))))
+    allowed_counts = {len(cases)}
+    if audit is not None:
+        require(audit["primary_cases"] == len(cases)
+                and audit["nonpassing_subtests"] == 0,
+                "pytest hook and JUnit primary cases disagree")
+        # Pytest 9 may count passing subtests in tests= without emitting
+        # a distinct testcase for them. Admit only independently observed
+        # successful subtests; never infer their count from the XML itself.
+        allowed_counts.add(len(cases) + audit["passed_subtests"])
+    require(reported_tests in allowed_counts
             and int(summary.get("skipped", str(expected_skips))) == expected_skips,
             "JUnit counts disagree with reported cases")
     return {"passed": passed, "expected_skips": expected_skips, "selected": len(cases)}

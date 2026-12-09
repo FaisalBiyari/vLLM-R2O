@@ -11,7 +11,9 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from r2o_ci_policy import OFFLINE, require, validate_junit  # noqa: E402
+from r2o_ci_policy import (  # noqa: E402
+    OFFLINE, require, validate_junit, validate_subtest_audit,
+)
 
 
 def regular_report(path, limit):
@@ -44,12 +46,17 @@ def export_evidence(source, destination, revision, tree):
                 and recorded.get("selection") == selection,
                 "CPU suite identity or selection mismatch")
         xml = regular_report(source / (name + ".xml"), 32 * 1024 * 1024)
-        counts = validate_junit(xml, "offline", name)
+        audit = validate_subtest_audit(source / (name + ".subtests.json"))
+        counts = validate_junit(xml, "offline", name, audit)
         require(counts["expected_skips"] == 0 and counts["passed"] == counts["selected"],
                 "CPU evidence contains non-passing cases")
         require(all(type(recorded.get(key)) is int and recorded[key] == value
                     for key, value in counts.items()), "CPU summary counts mismatch")
-        clean.append({"suite": name, **counts})
+        require(type(recorded.get("passed_subtests")) is int
+                and recorded["passed_subtests"] == audit["passed_subtests"],
+                "CPU summary subtest count mismatch")
+        clean.append({"suite": name, **counts,
+                      "passed_subtests": audit["passed_subtests"]})
 
     # Never copy raw XML, test identifiers/parameters, captured output,
     # traceback text, arbitrary metadata, host paths or environment values.
@@ -66,7 +73,8 @@ def export_evidence(source, destination, revision, tree):
                                     encoding="utf-8", xml_declaration=True)
     summary = {"schema": 1, "profile": "offline", "revision": revision,
                "tree": tree, "status": "PASS", "suites": clean,
-               "total_passed": sum(record["passed"] for record in clean)}
+               "total_passed": sum(record["passed"] for record in clean),
+               "total_passed_subtests": sum(record["passed_subtests"] for record in clean)}
     (destination / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     return summary
 

@@ -3,6 +3,7 @@
 """Regression tests for the release-gate policy, with synthetic reports."""
 
 import importlib.util
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -43,6 +44,27 @@ class PolicyTests(unittest.TestCase):
                 self.report(cases)
         with self.assertRaises(ValueError):
             self.report('<testcase classname="a" name="x"/>', summary='failures="1"')
+
+    def test_junit_subtest_counts_require_independent_audit(self):
+        self.xml.write_text('<testsuite tests="3" failures="0" errors="0" skipped="0">'
+                            '<testcase classname="a" name="one"/></testsuite>')
+        with self.assertRaisesRegex(ValueError, "counts disagree"):
+            policy.validate_junit(self.xml, "offline", "installer")
+        path = self.root / "audit.json"
+        audit = {"primary_cases": 1, "passed_subtests": 2, "nonpassing_subtests": 0}
+        path.write_text(json.dumps(audit))
+        self.assertEqual(policy.validate_junit(self.xml, "offline", "installer",
+                                               policy.validate_subtest_audit(path)),
+                         {"passed": 1, "expected_skips": 0, "selected": 1})
+        for change in ({"primary_cases": 2}, {"passed_subtests": 1}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                policy.validate_junit(self.xml, "offline", "installer", {**audit, **change})
+        for change in ({"primary_cases": 0}, {"nonpassing_subtests": 1},
+                       {"passed_subtests": True}, {"passed_subtests": -1},
+                       {"unexpected": 0}):
+            path.write_text(json.dumps({**audit, **change}))
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                policy.validate_subtest_audit(path)
 
     def test_only_known_unsupported_spp_case_may_skip(self):
         allowed = ('<testcase classname="tests.rocm.test_r2o_attention_numerics" '

@@ -43,9 +43,12 @@ class EvidenceTests(unittest.TestCase):
                                      name=f"{PRIVATE}-{index}")
                 ET.SubElement(case, "system-out").text = PRIVATE
             ET.ElementTree(suite).write(self.source / (name + ".xml"))
+            (self.source / (name + ".subtests.json")).write_text(json.dumps(
+                {"primary_cases": 2, "passed_subtests": 0, "nonpassing_subtests": 0}))
             self.summary["suites"].append({"suite": name, "files": list(files),
                                            "selection": selection, "passed": 2,
                                            "selected": 2, "expected_skips": 0,
+                                           "passed_subtests": 0,
                                            "arbitrary": PRIVATE})
         self.write_summary()
 
@@ -86,6 +89,26 @@ class EvidenceTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn(PRIVATE, result.stdout + result.stderr)
         self.assertFalse((self.root / "rejected").exists())
+
+    def test_subtest_audit_retains_separate_counts_and_rejects_tampering(self):
+        name = evidence.OFFLINE[0][0]
+        path = self.source / (name + ".xml")
+        xml = ET.parse(path)
+        xml.getroot().set("tests", "5")
+        xml.write(path)
+        audit_path = self.source / (name + ".subtests.json")
+        audit = {"primary_cases": 2, "passed_subtests": 3, "nonpassing_subtests": 0}
+        audit_path.write_text(json.dumps(audit))
+        self.summary["suites"][0]["passed_subtests"] = 2
+        self.write_summary()
+        with self.assertRaises(ValueError):
+            self.export()
+        self.assertFalse(self.output.exists())
+        self.summary["suites"][0]["passed_subtests"] = 3
+        self.write_summary()
+        result = self.export()
+        self.assertEqual(result["total_passed_subtests"], 3)
+        self.assertEqual(result["total_passed"], 2 * len(evidence.OFFLINE))
 
     def test_rejects_unmatched_or_failed_summary(self):
         for key, value in (("revision", "c" * 40), ("tree", "c" * 40),

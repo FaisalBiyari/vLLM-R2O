@@ -29,8 +29,9 @@ class RunnerTests(unittest.TestCase):
 
     def run_probe(self, source, expression=""):
         self.probe.write_text(source)
+        report = Path(tempfile.mkdtemp(prefix="suite-", dir=self.report))
         return runner.run_suite("offline", ("probe", ("test_probe.py",), expression),
-                                self.root, self.report, runner.clean_env())
+                                self.root, report, runner.clean_env())
 
     def test_real_pytest_report_and_explicit_selection(self):
         source = """import pytest
@@ -42,6 +43,23 @@ def test_collectives_against_rccl_and_fp64(backend):
         self.assertEqual(result["passed"], 1)
         self.assertEqual(result["selected"], 1)
         self.assertEqual(result["expected_skips"], 0)
+
+    def test_real_unittest_subtests_are_audited_without_count_inference(self):
+        source = """import unittest
+class Probe(unittest.TestCase):
+    def test_values(self):
+        for value in (1, 2, 3):
+            with self.subTest(value=value):
+                self.assertGreater(value, 0)
+"""
+        result = self.run_probe(source)
+        self.assertEqual(result["passed"], 1)
+        self.assertEqual(result["selected"], 1)
+        # Pytest 7/8 aggregate subtests; pytest 9 reports them separately.
+        self.assertIn(result["passed_subtests"], (0, 3))
+        with self.assertRaises(ValueError):
+            self.run_probe(source.replace("self.assertGreater(value, 0)",
+                                          "self.assertGreater(value, 1)"))
 
     def test_skips_and_xfails_are_not_success(self):
         for statement in ("pytest.skip('hardware missing')", "pytest.xfail('known failure')"):
