@@ -253,7 +253,7 @@ vllm/grpc/vllm_engine_pb2.pyi
 csrc/cpu/cpu_attn_dispatch_generated.h
 
 # R2O: the hipified quickreduce kernel source is a REQUIRED tracked file
-# (the in-image quickreduce build compiles it); the upstream *.hip rule above
+# (the native source workflow may use it); the upstream *.hip rule above
 # would otherwise keep it out of a public clone. Negate it.
 !experimental/gfx1030/quickreduce/src/custom_quickreduce.hip
 !experimental/gfx1030/quickreduce/src/quickreduce/quick_reduce_hip.h
@@ -266,3 +266,19 @@ csrc/cpu/cpu_attn_dispatch_generated.h
 # R2O: the vendored triton_kernels copy IS the shipped source (wheel-identical);
 # negate upstream's exclusion so future adds work normally.
 !vllm/third_party/triton_kernels/*
+
+# R2O: keep local qualification evidence, package locks under preparation,
+# credentials and model artifacts out of accidental broad staging. The reviewed
+# requirements/r2o-install-lock.json remains intentionally trackable.
+/.r2o-private/
+/r2o-qualification-private/
+/r2o-venv/
+/.env
+/.env.*
+!/.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.whl
+*.safetensors
