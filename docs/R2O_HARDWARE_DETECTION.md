@@ -3,15 +3,16 @@
 Architecture selection follows the visible GPU that will execute the operation.
 R2O no longer treats the first physical AMD SMI device, the first device used
 by a native helper, or a compilation target as the architecture of every GPU.
-The serving script and historical image entrypoint stop supplying an implicit
-HSA override. Correction 9 retires the historical Docker build recipe.
+The serving script does not supply an implicit HSA override. Correction 9
+retires the historical Docker build recipe; Correction 10 retires its
+entrypoint as well.
 
 ## Explicit overrides remain supported
 
 `HSA_OVERRIDE_GFX_VERSION` remains an operator-controlled ROCm setting. R2O
 preserves an inherited value verbatim, including an explicitly empty value.
-An unset override stays unset. Neither `serve.sh` nor the retained historical
-entrypoint injects `10.3.0`. The retired Dockerfile cannot build an image.
+An unset override stays unset. The canonical `serve.sh` does not inject
+`10.3.0`. The retired Dockerfile and entrypoint cannot build or serve an image.
 
 For an environment that intentionally requires the existing override, set it
 before starting the process:
@@ -105,9 +106,10 @@ ROCm paged-attention kernel, whose compiled implementations do not support
 it. Python selects the Triton alternative; a direct native call is rejected
 before entering the unsupported device body.
 
-The Docker entrypoint allows automatic attention selection rather than
-forcing `ALU_ATTN`. An explicit user backend argument still requests that
-backend and must pass its validation. A non-gfx1030 device does not acquire
+The canonical managed launcher allows automatic attention selection rather
+than forcing `ALU_ATTN`. A direct vLLM user may request an explicit backend
+subject to validation, but does not inherit the managed launcher policy.
+A non-gfx1030 device does not acquire
 gfx1030 eligibility from the build target, another GPU's report, or a stale
 process-wide architecture flag.
 
