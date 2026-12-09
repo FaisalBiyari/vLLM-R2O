@@ -18,6 +18,13 @@ Flash Linear Attention:
 Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
 MIT license: vllm/third_party/flash_linear_attention/LICENSE.
 
+RDNA kernel adaptations:
+Source: https://github.com/opengfx1030/vllm-rdna
+Reviewed lineage: c6d99ca30580f0ce6a97a168fa53bf9c6ee6b2af.
+R2O modifies the RDNA2 GPTQ dispatch/kernels and Gemma RMSNorm adaptation.
+The referenced source is Apache-2.0; retain its original notices and credit
+its contributors. See docs/R2O_THIRD_PARTY.md for exact review scope.
+
 The inherited NVML bindings (vllm/third_party/pynvml.py) retain NVIDIA's
 copyright, redistribution conditions and disclaimer in that source file.
 Other inherited third-party code retains its source-level notices.
