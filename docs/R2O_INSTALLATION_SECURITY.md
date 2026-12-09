@@ -62,6 +62,29 @@ and retain those records with the release qualification. No sdist,
 editable install, arbitrary requirement directive or unpinned package is
 permitted in the installation phase.
 
+TheRock's [Python packaging design](https://github.com/ROCm/TheRock/blob/main/docs/packaging/python_packaging.md)
+describes the rocm selector as a source distribution whose target-dependent
+metadata is generated during wheel creation. If the 10.1.0 selector is
+published only as an sdist, this is a maintainer-side preparation step, not
+an exception to the installer's wheel-only rule. Obtain the precise vendor
+sdist, verify its independently approved digest and review its build code.
+In a disposable network-restricted CPython 3.12 preparation environment
+with already approved build dependencies, build the selector wheel:
+
+```bash
+ROCM_SDK_TARGET_FAMILY=gfx1030 PIP_CONFIG_FILE=/dev/null \
+  python -I -m pip --isolated wheel --no-index --no-deps --no-build-isolation \
+  --wheel-dir /trusted/wheels /trusted/sources/rocm-10.1.0.tar.gz
+```
+
+Use the actual verified source filename. Record the source digest, build
+toolchain, target, generated wheel digest and its metadata. Verify that
+the resulting wheel advertises the required libraries/devel/device extras
+and resolves to the intended ROCm core, libraries, devel and gfx1030
+device wheels. Do not assume the current TheRock main branch proves the
+contents of a particular 10.1.0 sdist. A release may host the reviewed
+selector wheel as a hash-pinned asset; it must not build the sdist live.
+
 The fixed historical stack to qualify is:
 
 | Distribution | Version |
@@ -96,6 +119,23 @@ contains canonical name, exact version, wheel basename and lowercase
 basename. One version and wheel per distribution. A URL may not contain
 credentials, a query or a fragment. Local wheel availability takes precedence;
 a corrupt local file is rejected, not replaced silently with a remote file.
+
+For a downloadable release bundle, supply a reviewed JSON mapping from
+wheel basenames to exact HTTPS wheel URLs using the optional --urls flag:
+
+```bash
+python3.12 -I tools/r2o_install_lock.py create /trusted/wheels \
+  /trusted/r2o-install-lock.json --urls /trusted/wheel-urls.json
+```
+
+The URL map cannot introduce new packages, alter hashes, or name a different
+wheel; it is checked against the reviewed local bytes and does not trigger
+downloads. Before enabling the bare one-command release path, ensure every
+wheel has an independently approved downloadable URL (including any
+maintainer-built selector) or is distributed in the approved local bundle.
+Review and commit the final manifest; verify all remote bytes with the
+artifact-only preflight from an empty wheelhouse. A locally generated hash
+or URL map alone is not publication approval.
 
 The old installer edited torch's METADATA and RECORD to suppress the vendor's
 Triton requirement. This is prohibited. If that exact vendor requirement is
@@ -132,7 +172,9 @@ profile and conflicts with companion options.
 
 Use the same installation command with --check-only to stage and validate
 the exact manifest and all wheel bytes without installing or building.
-Artifact preflight does not verify installed dependency closure or native ABI.
+Artifact preflight accepts trusted CPython 3.12 or newer; actual installation
+still requires CPython 3.12. Artifact preflight does not verify installed
+dependency closure, wheel tag compatibility or native ABI.
 A private temporary directory with restrictive permissions is created under
 the venv parent. Files are copied before verification; download redirects
 remain HTTPS and curl ignores user curl configuration. The installer does
@@ -198,8 +240,19 @@ python3.12 -I tests/standalone_tests/test_r2o_install_security.py -v
 Tests use synthetic nonexecuted wheels for hash failures, manifest validation,
 HTTPS restrictions, metadata mismatch, dependency closure/extras, narrowly
 approved exceptions, CLI failures, actual check-only staging and retired Docker
-behavior. Python 3.12 is needed for the check-only integration test; the
-other CPU tests can run on a newer host with packaging installed.
+behavior. CPython 3.12 or newer with packaging and pip is sufficient for this offline
+suite; the actual ROCm installer remains pinned to CPython 3.12.
+
+The 24-test suite at commit 96e3a90814fbfbeb97ebb895fc824f279d57af6b
+passed locally on CPython 3.13.5 / pip 25.1.1. All production helpers,
+scripts and test inputs were copied from the committed source and checked
+against their Git blob hashes. Tests included real check-only subprocesses
+with committed and external synthetic manifests, dirty/untracked manifest
+rejection, dangling venv symlinks, cleanup, and a real pip --target install
+of a synthetic wheel followed by rejection of altered bytes. No actual
+ROCm, vLLM or ALU wheel was installed or compiled. The dedicated GitHub
+Actions workflow has not been observed to execute; CI and real profile
+qualification remain open.
 
 Before publishing, create and review the real complete wheel lock, run the
 installer from a clean checkout in a network-restricted Linux environment,
