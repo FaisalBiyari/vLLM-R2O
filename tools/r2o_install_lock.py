@@ -70,6 +70,8 @@ def filename(value):
 
 
 def https_wheel(value):
+    require(isinstance(value, str) and all(32 < ord(c) < 127 for c in value)
+            and "\\" not in value, "wheel URL contains whitespace or invalid characters")
     parts = urlsplit(value)
     require(parts.scheme == "https" and parts.hostname and not parts.username
             and not parts.password and not parts.fragment and not parts.query,
@@ -155,7 +157,7 @@ def fetch(url, dest):
     require(https_wheel(url) == dest.name, "download filename mismatch")
     # -q must be first: do not read ~/.curlrc. No credentials are forwarded.
     subprocess.run([
-        "curl", "-q", "--proto", "=https", "--proto-redir", "=https",
+        "curl", "-q", "--globoff", "--proto", "=https", "--proto-redir", "=https",
         "--tlsv1.2", "--fail", "--silent", "--show-error", "--location",
         "--max-redirs", "5", "--connect-timeout", "30", "--retry", "2",
         "--output", str(dest), "--", url,
@@ -207,15 +209,20 @@ def stage_alu(source, expected, destination):
     print(dest.resolve())
 
 
-def create_lock(wheelhouse, output):
+def create_lock(wheelhouse, output, urls=None):
     """Inventory independently trusted wheels; this does not establish trust."""
+    urls = {} if urls is None else dict(urls)
     rows = []
     for path in sorted(wheelhouse.glob("*.whl")):
         regular(path)
         filename(path.name)
         name, ver = wheel_metadata(path)
-        rows.append({"name": name, "version": ver, "file": path.name,
-                     "sha256": sha256(path)})
+        row = {"name": name, "version": ver, "file": path.name,
+               "sha256": sha256(path)}
+        if path.name in urls:
+            row["url"] = urls.pop(path.name)
+        rows.append(row)
+    require(not urls, "URL map contains files absent from the reviewed wheelhouse")
     lock = validate_lock({"schema": 1, "profile": PROFILE, "wheels": rows})
     with output.open("x") as stream:
         stream.write(json.dumps(lock, indent=2) + "\n")
@@ -228,6 +235,7 @@ def main():
     make = sub.add_parser("create")
     make.add_argument("wheelhouse", type=Path)
     make.add_argument("output", type=Path)
+    make.add_argument("--urls", type=Path, help="reviewed JSON mapping from wheel basename to exact HTTPS URL")
     prepare = sub.add_parser("stage")
     prepare.add_argument("lock", type=Path)
     prepare.add_argument("sha256")
@@ -240,7 +248,13 @@ def main():
     args = parser.parse_args()
     try:
         if args.command == "create":
-            create_lock(args.wheelhouse, args.output)
+            urls = None
+            if args.urls is not None:
+                regular(args.urls)
+                require(args.urls.stat().st_size <= 2 * 1024 * 1024, "URL map too large")
+                urls = json.loads(args.urls.read_text(), object_pairs_hook=unique_object)
+                require(isinstance(urls, dict), "URL map must be a JSON object")
+            create_lock(args.wheelhouse, args.output, urls)
         elif args.command == "stage":
             stage(read_lock(args.lock, args.sha256), args.wheelhouse, args.destination)
         else:

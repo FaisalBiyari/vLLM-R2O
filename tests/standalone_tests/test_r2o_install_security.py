@@ -109,6 +109,7 @@ class InstallerTests(unittest.TestCase):
                 lock.filename(name)
         for url in ("http://example.com/a.whl", "https://user@example.com/a.whl",
                     "https://example.com/a.whl?token=x", "https://example.com/a.whl#x",
+                    "https://example.com/ a.whl", "https://example.com/a.whl\n",
                     "https://example.com/%2e%2e%2fa.whl"):
             with self.subTest(url=url), self.assertRaises(ValueError):
                 lock.https_wheel(url)
@@ -141,6 +142,7 @@ class InstallerTests(unittest.TestCase):
         for flag in ("--proto", "--proto-redir"):
             self.assertEqual(argv[argv.index(flag) + 1], "=https")
         self.assertNotIn("--insecure", argv)
+        self.assertIn("--globoff", argv)
 
     def test_remote_wheel_bytes_are_verified_after_download(self):
         row = self.policy["wheels"][0]
@@ -189,6 +191,22 @@ class InstallerTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             lock.create_lock(self.wheelhouse, path)
 
+    def test_lock_generator_records_reviewed_urls_without_fetching(self):
+        row = self.policy["wheels"][0]
+        url = "https://example.com/" + row["file"]
+        output = self.root / "published.json"
+        with patch.object(lock, "fetch") as fetch:
+            lock.create_lock(self.wheelhouse, output, {row["file"]: url})
+            fetch.assert_not_called()
+        actual = lock.read_lock(output, lock.sha256(output))
+        self.assertEqual(actual["wheels"][0]["url"], url)
+        self.assertEqual(actual["wheels"][0]["sha256"], row["sha256"])
+        for urls in ({"absent.whl": url}, {row["file"]: "http://example.com/" + row["file"]},
+                     {row["file"]: "https://example.com/wrong.whl"}):
+            with self.subTest(urls=urls), self.assertRaises(ValueError):
+                lock.create_lock(self.wheelhouse, self.root / "bad.json", urls)
+        self.assertFalse((self.root / "bad.json").exists())
+
     def test_cli_rejects_missing_values_and_untrusted_companion(self):
         for args, message in [
             (["--venv"], "requires a value"),
@@ -216,8 +234,8 @@ class InstallerTests(unittest.TestCase):
                       (ROOT / "docker-r2o/Dockerfile").read_text())
 
     def test_actual_installer_check_only_and_failure(self):
-        if sys.version_info[:2] != (3, 12):
-            self.skipTest("installer integration requires Python 3.12")
+        if sys.implementation.name != "cpython" or sys.version_info[:2] < (3, 12):
+            self.skipTest("artifact preflight requires CPython 3.12 or newer")
         checkout = self.root / "checkout"
         checkout.mkdir()
         (checkout / "tools").mkdir()
