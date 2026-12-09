@@ -60,8 +60,12 @@ two historical collective requests now default off.
 | VLLM_RDNA2_PREFILL_DEBUG | 0 | 0 |
 | ALU_DISPATCH_DEBUG / ALU_GEMM_DEBUG | 0 | 0 |
 
-Static GDN winner selection requires the first-config mechanism and a
-gfx1030 device. The GDN decode selector is a mode, not an unrestricted
+Static GDN winner selection requires the first-config mechanism, a
+gfx1030 launch device and the recognized AMD Triton build. Correction 8
+limits the mechanism to six explicitly annotated kernels; all other kernels
+retain stock autotuning. Batch-invariant mode vetoes the selector. See
+[Triton selection](R2O_TRITON_SELECTION.md) for cache, fallback and capture
+requirements. The GDN decode selector is a mode, not an unrestricted
 integer or a Boolean: 0 disables it, 1 requests the existing v2 route, and
 2 requests v4. Textual Boolean aliases select modes 0 or 1. The GDN
 prefill request does not permit unsupported packed layouts. The native
