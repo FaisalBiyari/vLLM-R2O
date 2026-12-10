@@ -206,3 +206,31 @@ def test_native_build_and_python_boolean_agree(monkeypatch, native_bool_probe, v
         assert results[0].returncode == results[1].returncode == 0
         assert results[0].stdout == str(int(expected))
         assert f"RESULT={'ON' if expected else 'OFF'}" in results[1].stdout
+
+
+def test_rdna2_decode_never_dumps_tensor_data_or_pointers(monkeypatch):
+    """Exercise the real dispatcher without importing Torch or vLLM."""
+    import ast
+    from types import SimpleNamespace
+    from unittest.mock import Mock, call as unittest_call
+
+    source = ROOT / "vllm/model_executor/kernels/linear/mixed_precision/rdna2_w4a16.py"
+    tree = ast.parse(source.read_text())
+    functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                 and node.name in ("_rdna2_w4a16_select_kernel", "_rdna2_w4a16_gemm")]
+    assert len(functions) == 2
+    kernel = Mock(return_value=object())
+    ns = {"torch": SimpleNamespace(Tensor=object),
+          "ops": SimpleNamespace(gptq_gemm_rdna2=kernel), "os": os,
+          "open": Mock(side_effect=AssertionError("unsafe tensor dump"))}
+    exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"), ns)
+    x = Mock()
+    x.size.side_effect = lambda dim: (1, 4096)[dim]
+    weights = [object() for _ in range(4)]
+    for value in ("1", "0", "true", "off"):
+        monkeypatch.setenv("VLLM_W4A16_PTR_DEBUG", value)
+        assert ns["_rdna2_w4a16_gemm"](x, *weights, 4096, 128) is kernel.return_value
+        kernel.assert_called_with(x, *weights, False)
+    ns["open"].assert_not_called()
+    assert x.method_calls == [call for _ in range(4)
+                              for call in (unittest_call.size(0), unittest_call.size(1))]

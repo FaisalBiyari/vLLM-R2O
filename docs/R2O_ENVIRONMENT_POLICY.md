@@ -159,3 +159,7 @@ python -m pytest -q tests/rocm/test_r2o_environment_policy.py \
 These cover parsing, default versus explicit empty, component precedence,
 typed limits, CMake/host-C++ agreement, launch environment forwarding and
 early QR rejection. Full native builds and GPU execution remain required.
+
+### Removed legacy tensor dump
+
+`VLLM_W4A16_PTR_DEBUG` is intentionally no longer recognized. The former GPTQ decode debug branch wrote activation/output values and GPU pointer addresses to predictable files in `/tmp`, followed symlinks and forced device-to-host synchronization. Do not reintroduce data or address dumps in the serving path. The supported metadata-only tuning controls remain unchanged.

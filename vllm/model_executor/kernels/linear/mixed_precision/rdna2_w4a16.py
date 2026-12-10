@@ -27,8 +27,6 @@ Registered AHEAD of RDNAHybrid/TritonW4A16 for gfx1030 auto-select. Force
 another kernel with ``--linear-backend`` or ``VLLM_DISABLED_KERNELS``.
 """
 
-import os
-
 import torch
 
 import vllm.envs as envs
@@ -120,25 +118,9 @@ def _rdna2_w4a16_gemm(
             x_2d, w_q, w_zp, w_s, True, use_v2_format, 4
         )
     elif kernel_name == "rdna2_decode" and hasattr(ops, "gptq_gemm_rdna2"):
-        if os.environ.get("VLLM_W4A16_PTR_DEBUG") and not torch.cuda.is_current_stream_capturing():
-            dev = torch.cuda.current_device()
-            with open(f"/tmp/w4a16_ptrs_{dev}.log", "a") as f:
-                xv = x_2d[0, :4].tolist()
-                f.write(
-                    f"decode m={m} k={k} n={n} "
-                    f"capt={torch.cuda.is_current_stream_capturing()} "
-                    f"x={x_2d.data_ptr():#x} xv={xv} shape={tuple(x_2d.shape)} "
-                    f"stride={tuple(x_2d.stride())} wq={w_q.data_ptr():#x} "
-                    f"wg={w_g_idx.data_ptr():#x} "
-                    f"sz={w_g_idx.numel() if w_g_idx.numel() else 0}\n"
-                )
         output = ops.gptq_gemm_rdna2(
             x_2d, w_q, w_zp, w_s, w_g_idx, use_v2_format
         )
-        if os.environ.get("VLLM_W4A16_PTR_DEBUG") and not torch.cuda.is_current_stream_capturing():
-            with open("/tmp/w4a16_ptrs.log", "a") as f:
-                vals = output[0, :4].tolist()
-                f.write(f"decode out={output.data_ptr():#x} vals={vals}\n")
     else:
         raise RuntimeError(
             f"RDNA2 W4A16 dispatcher: kernel_name={kernel_name!r} but the "
