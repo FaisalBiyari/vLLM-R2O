@@ -602,6 +602,121 @@ def native_compile_trial(manifest, recipe_report, selector, work):
         shutil.rmtree(inputs)
 
 
+# Bounded inert ELF audit of the exact, already validated native build
+# wheelhouse. This inventories host dependencies, not a vulnerability verdict.
+MAX_ELF_FILES = 384
+MAX_ELF_BYTES = 3 * 1024**3
+MAX_ELF_FILE = 768 * 1024**2
+
+
+def parse_dynamic_section(raw):
+    require(len(raw) <= 1024**2, "ELF dynamic output budget")
+    needed, sonames, search = set(), set(), []
+    for line in raw.decode("ascii", errors="replace").splitlines():
+        if "(NEEDED)" in line or "(SONAME)" in line:
+            match = re.search(r"\[([^\]]+)\]", line)
+            require(match is not None and stage1.SONAME.fullmatch(match[1]),
+                    "invalid ELF dynamic library name")
+            (needed if "(NEEDED)" in line else sonames).add(match[1])
+        elif "(RPATH)" in line or "(RUNPATH)" in line:
+            match = re.search(r"\[([^\]]*)\]", line)
+            require(match is not None and len(match[1]) <= 8192,
+                    "invalid ELF search path")
+            # Paths themselves are not returned, only safety observations.
+            search.extend(match[1].split(":"))
+    require(len(sonames) <= 1, "ambiguous ELF SONAME")
+    return {"needed": sorted(needed), "sonames": sorted(sonames),
+            "search_path_entries": len(search),
+            "absolute_or_empty_search_path": any(not x or x.startswith("/") for x in search),
+            "cwd_relative_search_path": any(x and not x.startswith(("/", "$ORIGIN", "${ORIGIN}"))
+                                            for x in search)}
+
+
+def inventory_native_inputs(rows, wheels, work):
+    import struct
+    import time
+
+    report = {"status": "NATIVE_ELF_INVENTORY_RESEARCH_ONLY", "packages": [],
+              "host_elf_count": 0, "host_elf_inspected": 0,
+              "gpu_elf_count": 0, "other_elf_count": 0,
+              "nested_archive_count": 0, "inspected_bytes": 0}
+    providers, needs = set(), set()
+    deadline = time.monotonic() + 120
+    temp = work / "native-elf-audit-object"
+    for row in rows:
+        package = {"name": row["name"], "version": row["version"],
+                   "wheel_sha256": row["artifact_sha256"], "host_objects": [],
+                   "host_elf_count": 0, "gpu_elf_count": 0,
+                   "other_elf_count": 0, "nested_archives": 0, "uninspected": 0}
+        with zipfile.ZipFile(wheels / row["file"]) as z:
+            _, members = closure.lock.archive_inventory(z)
+            require(len(members) <= archives.MAX_MEMBERS, "ELF member budget")
+            for name, member in sorted(members.items()):
+                if name.endswith((".tar", ".tar.gz", ".tar.xz", ".tar.zst", ".tgz", ".zip")):
+                    package["nested_archives"] += 1
+                with z.open(member) as stream:
+                    header = stream.read(64)
+                    if header[:4] != b"\x7fELF":
+                        continue
+                    if len(header) < 64 or header[4:7] != b"\x02\x01\x01":
+                        package["other_elf_count"] += 1
+                        continue
+                    kind, machine = struct.unpack_from("<HH", header, 16)
+                    if machine == 224:
+                        package["gpu_elf_count"] += 1
+                        continue
+                    if machine != 62 or kind not in (2, 3):
+                        package["other_elf_count"] += 1
+                        continue
+                    package["host_elf_count"] += 1
+                    report["host_elf_count"] += 1
+                    if (report["host_elf_inspected"] >= MAX_ELF_FILES
+                            or member.file_size > MAX_ELF_FILE
+                            or report["inspected_bytes"] + member.file_size > MAX_ELF_BYTES
+                            or time.monotonic() >= deadline):
+                        package["uninspected"] += 1
+                        continue
+                    try:
+                        with temp.open("xb") as dest:
+                            dest.write(header)
+                            shutil.copyfileobj(stream, dest, length=1024**2)
+                        require(temp.stat().st_size == member.file_size, "ELF copy size mismatch")
+                        proc = subprocess.run(
+                            ["/usr/bin/readelf", "-d", "--wide", str(temp)],
+                            stdin=subprocess.DEVNULL, capture_output=True, timeout=10,
+                            check=False, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+                        require(proc.returncode == 0, "ELF dynamic inspection failed")
+                        record = parse_dynamic_section(proc.stdout)
+                        # All names are relative members of exact public wheels.
+                        record["member"] = name
+                        record["sha256"] = archives.sha(temp)
+                        providers.update(record["sonames"])
+                        base = Path(name).name
+                        if stage1.SONAME.fullmatch(base):
+                            providers.add(base)
+                        needs.update(record["needed"])
+                        package["host_objects"].append(record)
+                        report["host_elf_inspected"] += 1
+                        report["inspected_bytes"] += member.file_size
+                    except ERRORS:
+                        package["uninspected"] += 1
+                    finally:
+                        temp.unlink(missing_ok=True)
+        report["gpu_elf_count"] += package["gpu_elf_count"]
+        report["other_elf_count"] += package["other_elf_count"]
+        report["nested_archive_count"] += package["nested_archives"]
+        if any(package[k] for k in ("host_elf_count", "gpu_elf_count",
+                                     "other_elf_count", "nested_archives")):
+            report["packages"].append(package)
+    report["external_needed_not_observed_in_wheels"] = sorted(needs - providers)
+    report["direct_cuda_needed"] = sorted(n for n in needs if stage1.CUDA.match(n))
+    report["host_elf_inventory_complete"] = (
+        report["host_elf_count"] == report["host_elf_inspected"])
+    report["nested_archive_contents_inspected"] = False
+    report["native_vulnerability_coverage_complete"] = False
+    return report
+
+
 def _native_compile_trial(manifest, recipe_report, selector, work, inputs, writable):
     for name in ("tmp", "home"):
         (writable / name).mkdir()
@@ -634,16 +749,23 @@ def _native_compile_trial(manifest, recipe_report, selector, work, inputs, writa
         lines.append(row["name"] + extras + "==" + row["version"] +
                      " --hash=sha256:" + row["artifact_sha256"])
     require(expanded <= MAX_EXPANDED, "native build expansion budget")
+    try:
+        elf_inventory = inventory_native_inputs(rows, wheels, work)
+    except ERRORS as exc:
+        elf_inventory = {"status": "NATIVE_ELF_INVENTORY_BLOCKED",
+                         "error_kind": type(exc).__name__}
     if shutil.disk_usage(work).free < expanded * 2 + 1024**3:
         return {"status": "NATIVE_BUILD_DISK_BUDGET_BLOCKED", "verified_input_count": len(rows),
-                "expanded_bytes": expanded, "approval": "NOT_APPROVED"}, None
+                "expanded_bytes": expanded, "approval": "NOT_APPROVED",
+                "elf_inventory": elf_inventory}, None
     (inputs / "native-manifest.json").write_text(json.dumps(manifest, sort_keys=True) + "\n")
     (inputs / "native-requirements.txt").write_text("\n".join(lines) + "\n")
     (inputs / "launch.py").write_text(NATIVE_LAUNCH)
     run, evidence = cpu.isolated_runner(inputs, writable, profile="native")
     report = {**evidence, "approval": "NOT_APPROVED", "verified_input_count": len(rows),
               "manifest_sha256": archives.sha(inputs / "native-manifest.json"),
-              "native_abi_qualified": False, "expanded_bytes": expanded}
+              "native_abi_qualified": False, "expanded_bytes": expanded,
+              "elf_inventory": elf_inventory}
     if run is None:
         return report, None
     try:

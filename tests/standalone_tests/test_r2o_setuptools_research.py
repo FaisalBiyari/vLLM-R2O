@@ -420,3 +420,29 @@ def test_stage1_os_screen_uses_distro_version_and_handles_failures():
     with pytest.raises(ValueError, match="unsupported advisory"):
         screen({("foo", "1:2.0-3"): []}, request, ecosystem="private")
     compile(stage1_followup.OS_INVENTORY, "os-inventory.py", "exec")
+
+
+def test_stage1_native_dynamic_inventory_separates_needed_and_soname():
+    raw = (b" 0x0000000000000001 (NEEDED) Shared library: [libc.so.6]\n"
+           b" 0x000000000000000e (SONAME) Library soname: [libfoo.so.1]\n"
+           b" 0x000000000000001d (RUNPATH) Library runpath: [$ORIGIN:/bad:]\n")
+    result = stage1_followup.parse_dynamic_section(raw)
+    assert result["needed"] == ["libc.so.6"]
+    assert result["sonames"] == ["libfoo.so.1"]
+    assert result["absolute_or_empty_search_path"]
+    assert not result["cwd_relative_search_path"]
+    with pytest.raises(ValueError, match="invalid ELF dynamic"):
+        stage1_followup.parse_dynamic_section(b"(NEEDED) Shared library: [/secret/path]\n")
+
+
+def test_stage1_native_elf_inventory_reports_nested_archives(tmp_path):
+    path = tmp_path / "fixture.whl"
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("package/data.tar.xz", b"not expanded")
+        z.writestr("package/__init__.py", b"")
+    row = {"name": "fixture", "version": "1.0", "file": path.name,
+           "artifact_sha256": "a" * 64}
+    result = stage1_followup.inventory_native_inputs([row], tmp_path, tmp_path)
+    assert result["nested_archive_count"] == 1
+    assert not result["nested_archive_contents_inspected"]
+    assert not result["native_vulnerability_coverage_complete"]
