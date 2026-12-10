@@ -365,3 +365,27 @@ def test_stage1_import_diagnostic_rejects_uncontrolled_strings(tmp_path):
     assert stage1_followup.read_import_diagnostic(tmp_path) == {
         "kind": "ImportError", "module": "torch._C",
         "libraries": ["libnuma.so.1"], "missing_shared_object": True}
+
+
+def test_stage1_native_launch_is_exact_offline_and_uses_real_venv():
+    launch = stage1_followup.NATIVE_LAUNCH
+    compile(launch, "native-launch.py", "exec")
+    assert "--without-pip" in launch and "--require-hashes" in launch
+    assert "get_devel_root" in launch
+    assert "--no-deps" not in launch
+    assert "build_rocm.py" in launch
+
+
+def test_stage1_native_trial_stops_without_manifest(tmp_path):
+    report, row = stage1_followup.native_compile_trial({}, {}, None, tmp_path)
+    assert row is None and report["status"] == "NATIVE_INPUT_MANIFEST_REQUIRED"
+
+
+def test_stage1_native_diagnostics_reject_paths_and_unknown_keys(tmp_path):
+    import json
+    (tmp_path / "native-diagnostic.json").write_text(json.dumps({
+        "exit": 1, "missing_shared_object": True, "libraries": ["libnuma.so.1"],
+        "missing_headers": ["/private/path"], "private": "secret"}))
+    result = stage1_followup.native_diagnostic(tmp_path)
+    assert result == {"diagnostic": {"exit": 1, "missing_shared_object": True,
+                                     "libraries": ["libnuma.so.1"]}}

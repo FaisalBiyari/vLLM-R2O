@@ -441,8 +441,235 @@ def safe_build_error(exc):
         "strict wheel or sidecar validation failed", "wheel metadata differs from graph",
         "ambiguous metadata output", "invalid metadata output directory",
         "invalid build metadata", "unexpected actual metadata identity",
+        "native recipe plan changed", "native build input budget",
+        "native build archive identity changed", "native build archive expansion limit",
+        "native build expansion budget", "native output directory invalid",
+        "native output inventory invalid", "native source identity absent",
     }
     return str(exc) if str(exc) in allowed else "OTHER_BUILD_REVIEW_ERROR"
+
+
+# The genuine ROCm native source build uses a private venv with normal site
+# processing. The input directory is read-only and contains no repository,
+# credentials, host libraries or other wheelhouse content.
+NATIVE_LAUNCH = r'''
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+
+def sha(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def phase(value):
+    Path("/work/native-phase.json").write_text(json.dumps({"phase": value}))
+
+
+def diagnostic(text, code):
+    libs = sorted(set(re.findall(r"\b(lib[A-Za-z0-9_.+-]{1,120}\.so(?:\.[0-9]+)*)(?=[:\s,\x27\x22]|$)", text)))[:16]
+    headers = sorted(set(re.findall(r"fatal error: ([A-Za-z0-9_./+-]{1,160}): No such file", text)))[:16]
+    headers = [h for h in headers if not h.startswith("/") and ".." not in h.split("/")]
+    return {"exit": code, "libraries": libs, "missing_headers": headers,
+            "missing_shared_object": "cannot open shared object file" in text,
+            "undefined_symbol": "undefined symbol" in text or "undefined reference" in text,
+            "compiler_error": "error:" in text,
+            "oom_indicator": "Killed" in text or "out of memory" in text.lower()}
+
+
+def run(args, phase_name, timeout):
+    phase(phase_name)
+    p = subprocess.run(args, capture_output=True, timeout=timeout)
+    if p.returncode:
+        # Do not export raw package/compilation logs or repository paths.
+        text = (p.stdout[-262144:] + p.stderr[-262144:]).decode("utf-8", errors="replace")
+        Path("/work/native-diagnostic.json").write_text(json.dumps(diagnostic(text, p.returncode)))
+        raise SystemExit(1)
+
+
+def main():
+    assert os.getuid() != 0 and os.readlink("/proc/self/ns/net") != sys.argv[1]
+    assert not any(Path(p).exists() for p in ("/dev/kfd", "/dev/dri", "/var/run/docker.sock"))
+    os.environ.update(ROCM_SDK_TARGET_FAMILY="gfx1030", TVM_FFI_DISABLE_TORCH_C_DLPACK="1")
+    venv = Path("/work/venv/bin/python")
+    run([sys.executable, "-I", "-m", "venv", "--without-pip", "/work/venv"],
+        "CREATE_VENV", 60)
+    run([sys.executable, "-I", "-m", "pip", "--python", str(venv), "--isolated",
+         "install", "--no-index", "--only-binary=:all:", "--require-hashes",
+         "--no-compile", "--no-cache-dir", "--find-links=/inputs/wheels",
+         "-r", "/inputs/native-requirements.txt"], "INSTALL_EXACT_INPUTS", 360)
+    recipe = Path("/work/recipe")
+    shutil.copytree("/inputs/recipe", recipe)
+    manifest = Path("/inputs/native-manifest.json")
+    plan = recipe / "r2o-source-plan.json"
+    compiler = Path("/usr/bin/c++").resolve(strict=True)
+    assert compiler.is_file() and os.access(compiler, os.X_OK)
+    tool_version = subprocess.check_output([str(compiler), "-dumpfullversion"],
+                                          text=True, timeout=10).strip()
+    assert re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,3}", tool_version)
+    phase("RESOLVE_SDK")
+    # Use the exact vendor API, not a guessed path or fake ROCm installation.
+    run([str(venv), "-I", "-c",
+         "import json, pathlib; import torch; "
+         "assert torch.__version__=='2.13.0+rocm10.1.0' and torch.version.hip is not None; "
+         "from rocm_sdk._devel import get_devel_root; "
+         "root=pathlib.Path(get_devel_root()).resolve(strict=True); "
+         "assert root.is_relative_to(pathlib.Path('/work/venv')); "
+         "pathlib.Path('/work/sdk-root.json').write_text(json.dumps(str(root)))"],
+        "IMPORT_TORCH_AND_RESOLVE_SDK", 180)
+    rocm = Path(json.loads(Path("/work/sdk-root.json").read_text()))
+    assert rocm.is_dir() and rocm.resolve().is_relative_to(Path("/work/venv"))
+    identity = {"compiler_sha256": sha(compiler), "compiler_version": tool_version,
+                "manifest_sha256": sha(manifest), "source_plan_sha256": sha(plan)}
+    Path("/work/toolchain.json").write_text(json.dumps(identity))
+    run([str(venv), "-I", str(recipe / "build_rocm.py"),
+         "--compiler", str(compiler), "--compiler-sha256", identity["compiler_sha256"],
+         "--rocm-home", str(rocm), "--build-input-manifest", str(manifest),
+         "--build-input-manifest-sha256", identity["manifest_sha256"],
+         "--source-plan-sha256", identity["source_plan_sha256"],
+         "--wheelhouse", "/inputs/wheels", "--output", "/work/native-out"],
+        "COMPILE_NATIVE_WHEEL", 600)
+    phase("NATIVE_WHEEL_WRITTEN")
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+def native_diagnostic(writable):
+    result = {}
+    for filename, key, limit in (("native-phase.json", "phase", 1024),
+                                ("native-diagnostic.json", "diagnostic", 4096),
+                                ("toolchain.json", "toolchain", 4096)):
+        p = writable / filename
+        if not p.is_file() or p.is_symlink() or p.stat().st_size > limit:
+            continue
+        try:
+            d = json.loads(p.read_text(), object_pairs_hook=closure.lock.unique_object)
+            if key == "phase":
+                if d.get("phase") in ("CREATE_VENV", "INSTALL_EXACT_INPUTS", "RESOLVE_SDK",
+                                     "IMPORT_TORCH_AND_RESOLVE_SDK", "COMPILE_NATIVE_WHEEL",
+                                     "NATIVE_WHEEL_WRITTEN"):
+                    result[key] = d["phase"]
+            elif key == "toolchain":
+                if all(isinstance(d.get(x), str) and re.fullmatch(r"[0-9a-f]{64}", d[x]) for x in
+                       ("compiler_sha256", "manifest_sha256", "source_plan_sha256")) and isinstance(
+                           d.get("compiler_version"), str) and re.fullmatch(
+                        r"[0-9]+(?:\.[0-9]+){0,3}", d["compiler_version"]):
+                    result[key] = {x: d[x] for x in ("compiler_sha256", "manifest_sha256",
+                                                   "source_plan_sha256", "compiler_version")}
+            else:
+                safe = {}
+                if type(d.get("exit")) is int and -255 <= d["exit"] <= 255:
+                    safe["exit"] = d["exit"]
+                for flag in ("missing_shared_object", "undefined_symbol", "compiler_error",
+                             "oom_indicator"):
+                    if type(d.get(flag)) is bool:
+                        safe[flag] = d[flag]
+                for field, pattern in (("libraries", r"lib[A-Za-z0-9_.+-]{1,120}\.so(?:\.[0-9]+)*"),
+                                       ("missing_headers", r"[A-Za-z0-9_][A-Za-z0-9_./+-]{0,159}")):
+                    values = d.get(field)
+                    if isinstance(values, list) and len(values) <= 16 and all(
+                            isinstance(v, str) and re.fullmatch(pattern, v)
+                            and ".." not in v.split("/") for v in values):
+                        safe[field] = values
+                result[key] = safe
+        except (ValueError, KeyError, TypeError, OSError, AttributeError):
+            continue
+    return result
+
+
+def native_compile_trial(manifest, recipe_report, selector, work):
+    if selector is None or manifest.get("status") != "NATIVE_BUILD_INPUT_IDENTITIES_RESEARCH_ONLY":
+        return {"status": "NATIVE_INPUT_MANIFEST_REQUIRED", "approval": "NOT_APPROVED"}, None
+    if recipe_report.get("status") != "PREPARED_SOURCE_NOT_BUILT":
+        return {"status": "NATIVE_SOURCE_RECIPE_REQUIRED", "approval": "NOT_APPROVED"}, None
+    inputs = work / "native-compile-inputs"
+    writable = work / "native-compile-work"
+    inputs.mkdir(mode=0o700)
+    writable.mkdir(mode=0o700)
+    try:
+        return _native_compile_trial(manifest, recipe_report, selector, work, inputs, writable)
+    finally:
+        shutil.rmtree(writable)
+        shutil.rmtree(inputs)
+
+
+def _native_compile_trial(manifest, recipe_report, selector, work, inputs, writable):
+    for name in ("tmp", "home"):
+        (writable / name).mkdir()
+    wheels = inputs / "wheels"
+    wheels.mkdir()
+    shutil.copytree(work / "dlpack-source-recipe", inputs / "recipe")
+    plan = inputs / "recipe" / "r2o-source-plan.json"
+    require(archives.sha(plan) == recipe_report["source_plan_sha256"], "native recipe plan changed")
+    rows = manifest["artifacts"]
+    require(0 < len(rows) <= 100 and sum(r["size"] for r in rows) <= MAX_INPUT_BYTES,
+            "native build input budget")
+    expanded = 0
+    lines = []
+    for row in rows:
+        path = wheels / row["file"]
+        if row["name"] == "rocm":
+            shutil.copyfile(selector, path)
+        else:
+            setuptools_research.get_archive(row, wheels)
+        require(path.stat().st_size == row["size"] and archives.sha(path) ==
+                row["artifact_sha256"], "native build archive identity changed")
+        with zipfile.ZipFile(path) as z:
+            members = z.infolist()
+            size = sum(m.file_size for m in members)
+            require(len(members) <= archives.MAX_MEMBERS and size <= archives.MAX_UNPACKED,
+                    "native build archive expansion limit")
+            expanded += size
+        cpu.verify_wheel(row, path)
+        extras = "[" + ",".join(row["selected_extras"]) + "]" if row["selected_extras"] else ""
+        lines.append(row["name"] + extras + "==" + row["version"] +
+                     " --hash=sha256:" + row["artifact_sha256"])
+    require(expanded <= MAX_EXPANDED, "native build expansion budget")
+    if shutil.disk_usage(work).free < expanded * 2 + 1024**3:
+        return {"status": "NATIVE_BUILD_DISK_BUDGET_BLOCKED", "verified_input_count": len(rows),
+                "expanded_bytes": expanded, "approval": "NOT_APPROVED"}, None
+    (inputs / "native-manifest.json").write_text(json.dumps(manifest, sort_keys=True) + "\n")
+    (inputs / "native-requirements.txt").write_text("\n".join(lines) + "\n")
+    (inputs / "launch.py").write_text(NATIVE_LAUNCH)
+    run, evidence = cpu.isolated_runner(inputs, writable, profile="native")
+    report = {**evidence, "approval": "NOT_APPROVED", "verified_input_count": len(rows),
+              "manifest_sha256": archives.sha(inputs / "native-manifest.json"),
+              "native_abi_qualified": False, "expanded_bytes": expanded}
+    if run is None:
+        return report, None
+    try:
+        rc = run(["-I", "-S", "/inputs/launch.py", os.readlink("/proc/self/ns/net")], 1200)
+        report.update(native_diagnostic(writable))
+        if rc:
+            return {**report, "status": "NATIVE_COMPILE_TRIAL_FAILED", "exit": rc}, None
+        out = writable / "native-out"
+        require(out.is_dir() and not out.is_symlink(), "native output directory invalid")
+        entries = list(out.iterdir())
+        require(len(entries) == 1 and entries[0].is_file() and not entries[0].is_symlink(),
+                "native output inventory invalid")
+        result = native.verify_candidate(entries[0], work, json.loads(plan.read_text()),
+                                         recipe_report["source_plan_sha256"])
+        require(result["source_plan_matched"], "native source identity absent")
+        # Only actual strict-verified native metadata may replace the rejected
+        # publisher artifact; no local version is sent to a public advisory API.
+        row = {**result["metadata"], "name": stage1.EXT, "version": result["version"],
+               "file": result["file"], "size": result["size"],
+               "artifact_sha256": result["artifact_sha256"], "selected_extras": [],
+               "metadata_basis": "source_derived_native_research"}
+        return {**report, "status": "NATIVE_RESEARCH_WHEEL_BUILT_NOT_APPROVED",
+                "candidate": result, "reproducible": False}, row
+    except ERRORS as exc:
+        return {**report, **native_diagnostic(writable), "status": "NATIVE_BUILD_REVIEW_BLOCKED",
+                "error_kind": type(exc).__name__, "reason": safe_build_error(exc)}, None
 
 
 def run_followup(graphs, source, revision, catalog, env, work, selector_path=None):
@@ -468,6 +695,17 @@ def run_followup(graphs, source, revision, catalog, env, work, selector_path=Non
             "status": "NATIVE_BUILD_INPUT_REVIEW_BLOCKED",
             "approval": "NOT_APPROVED", "error_kind": type(exc).__name__,
             "reason": safe_build_error(exc)}
+    try:
+        result["native_compile"], derivative = native_compile_trial(
+            result["native_build_inputs"], result["native_source_recipe"], selector_path, work)
+        if derivative is not None:
+            selected, reports = research_graphs(graphs, source, env,
+                {"setuptools": patched, stage1.FFI: ffi}, built, derivative)
+            result["closures"] = reports
+    except ERRORS as exc:
+        result["native_compile"] = {"status": "NATIVE_BUILD_REVIEW_BLOCKED",
+                                    "approval": "NOT_APPROVED", "error_kind": type(exc).__name__,
+                                    "reason": safe_build_error(exc)}
     result["graph_comparison"] = screen.compare_graphs(
         selected["torch_matched"], selected["historical_simulated_exception"])
     result["graph_comparison"]["both_metadata_comparators_present"] = True
@@ -476,7 +714,10 @@ def run_followup(graphs, source, revision, catalog, env, work, selector_path=Non
     result["graph_comparison"]["both_artifact_graphs_complete"] = result["graph_comparison"]["both_graphs_resolved"]
     # Only public upstream identities are sent. The rejected original DLPack
     # version is a comparator, not a selected or approved binary artifact.
-    queries = screen.query_inventory({"packages": []}, {"packages": []}, selected)
+    # Screen the public upstream comparator, not a private local version.
+    public_selected = {scope: {**graph, stage1.EXT: graphs[scope][stage1.EXT]}
+                       for scope, graph in selected.items()}
+    queries = screen.query_inventory({"packages": []}, {"packages": []}, public_selected)
     result["advisories"] = screen.screen(queries)
     result["advisory_summary"] = {
         "queries": len(result["advisories"]),
