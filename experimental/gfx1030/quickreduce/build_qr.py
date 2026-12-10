@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# R2O build wrapper for the canonical upstream-derived QuickReduce implementation.
+# See docs/R2O_THIRD_PARTY.md for provenance and pending distribution review.
 """Build qr_gfx1030_vllm031.so from source.
 
 Uses torch.utils.cpp_extension (CUDAExtension), which on ROCm hipifies the

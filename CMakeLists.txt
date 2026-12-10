@@ -1,3 +1,6 @@
+# Modified by the R2O fork from the pinned upstream vLLM source.
+# Preserve upstream notices; see docs/R2O_THIRD_PARTY.md.
+
 cmake_minimum_required(VERSION 3.26)
 
 # When building directly using CMake, make sure you run the install step

@@ -1,3 +1,6 @@
+// R2O wrapper for the canonical upstream-derived QuickReduce implementation.
+// See docs/R2O_THIRD_PARTY.md for provenance and pending distribution review.
+
 #include <torch/extension.h>
 
 #include <cstdint>

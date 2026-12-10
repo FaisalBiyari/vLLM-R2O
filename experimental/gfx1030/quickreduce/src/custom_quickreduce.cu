@@ -1,3 +1,6 @@
+// R2O wrapper for the canonical upstream-derived QuickReduce implementation.
+// See docs/R2O_THIRD_PARTY.md for provenance and pending distribution review.
+
 #include <ATen/cuda/Exceptions.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>

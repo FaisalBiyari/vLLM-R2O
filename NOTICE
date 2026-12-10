@@ -29,3 +29,9 @@ The inherited NVML bindings (vllm/third_party/pynvml.py) retain NVIDIA's
 copyright, redistribution conditions and disclaimer in that source file.
 Other inherited third-party code retains its source-level notices.
 See docs/R2O_THIRD_PARTY.md for provenance and remaining release checks.
+
+Modified upstream native sources and build configuration carry explicit R2O
+modified-file notices. The MXFP4 W4A8 RDNA3 source retains its reference
+to the ggml/llama.cpp MIT-licensed design. The historical workflow and
+funding archives preserve upstream source identities; historical patches
+are not a current port or evidence of binary license compliance.

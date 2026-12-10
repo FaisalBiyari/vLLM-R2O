@@ -102,3 +102,52 @@ catalog's reviewed-vendor reconciliation. This preserves the original
 third-party bytes rather than adding unsupported SPDX headers. An
 intentional vendor update requires independent review of the new source,
 license and inventory and corresponding regression updates.
+
+
+## December 10, 2026 attribution triage
+
+The private source-review artifact for commit
+5463ae8b5449cf699cc0ab64e4d7670de657b339 (tree
+ed6f33e61ac1383f05b67c854870f0f256aff3ab) contained 174 changed or added
+paths without observed SPDX markers. Forty-eight are the verified exact
+Triton source/license inventory; the remaining 126 paths have been
+partitioned and reviewed by origin/type:
+
+| Group | Count | Disposition |
+| --- | ---: | --- |
+| Modified upstream native files under csrc/rocm | 10 | Original upstream path confirmed; preserve notices; explicit R2O modified-file notices added |
+| Other modified upstream paths | 26 | Build/CI configuration and fork documentation; review actual modifications and original notices |
+| Archived upstream workflows and funding | 17 | Preserve exact upstream copies and identify original paths; not active workflow policy |
+| Historical patches and inventory | 24 | Legacy v0.31.0 reference; inspect patch origins separately; not a current port |
+| Experimental QuickReduce directory | 6 | Canonical upstream implementation plus R2O wrappers/build; explicit source relationship; independent ancestry/binary audit still required |
+| Fork documentation and NOTICE | 25 | Fork-related documentation/inventories; source references reviewed, not blanket license attribution |
+| Fork build, shell and CI configuration | 18 | Active/retired configuration and launcher scripts; preserve original history and review any imported fragments |
+| Total | 126 | Triage, not a legal clearance |
+
+Direct comparisons of the ten native files with the pinned upstream
+base found that observed existing notice/reference lines were retained.
+The attention dispatch file retains its full upstream Apache header.
+The MXFP4 W4A8 RDNA3 file retains the original reference to the ggml
+MMVQ/q8_1 design and its MIT license. Its precise copied-versus-inspired
+lineage still requires independent review. The QuickReduce headers and
+other native sources without original per-file markers are not
+automatically assigned new copyright ownership or a third-party license.
+The added comments identify modifications only. Experimental QR wrappers
+refer to the same canonical implementation under csrc/rocm/quickreduce;
+separate the wrapper contribution from that underlying source ancestry.
+
+The 16 archived upstream workflow blobs match the original upstream
+workflow paths exactly at the pinned base. Do not edit the archive merely
+to insert license markers. The archived funding file is an upstream
+reference, not an active funding solicitation. Preserve the exact source
+copies and their Git history. The 22 legacy patch files plus two inventory
+documents identify the historical vLLM 0.31.0 source-distribution base;
+they are not a substitute for the reviewed current source tree. Trace
+the embedded code and older third-party origins independently.
+
+No licensing approval follows from these groups, SPDX marker absence,
+or repository-wide license text alone. Actual external source lineage,
+redistribution rights for bundled/generated native code, historical
+patches, binary artifacts, and all other inherited components must
+be independently verified before publication. Repeat the review on
+the immutable final candidate.
