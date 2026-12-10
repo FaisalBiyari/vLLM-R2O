@@ -17,7 +17,8 @@ WORKFLOW = (ROOT / ".github/workflows/r2o-cpu.yml").read_text()
 AUDIT_WORKFLOW = (ROOT / ".github/workflows/r2o-source-audit.yml").read_text()
 DEPENDENCY_WORKFLOW = (ROOT / ".github/workflows/r2o-dependency-inventory.yml").read_text()
 SOURCE_CATALOG_WORKFLOW = (ROOT / ".github/workflows/r2o-source-catalog.yml").read_text()
-WORKFLOW_NAMES = ["r2o-cpu.yml", "r2o-dependency-inventory.yml", "r2o-source-audit.yml",
+HISTORICAL_ASSETS_WORKFLOW = (ROOT / ".github/workflows/r2o-historical-assets.yml").read_text()
+WORKFLOW_NAMES = ["r2o-cpu.yml", "r2o-dependency-inventory.yml", "r2o-historical-assets.yml", "r2o-source-audit.yml",
                   "r2o-source-catalog.yml"]
 
 
@@ -32,6 +33,7 @@ class PolicyTests(unittest.TestCase):
         (self.workflows / "r2o-source-audit.yml").write_text(AUDIT_WORKFLOW)
         (self.workflows / "r2o-dependency-inventory.yml").write_text(DEPENDENCY_WORKFLOW)
         (self.workflows / "r2o-source-catalog.yml").write_text(SOURCE_CATALOG_WORKFLOW)
+        (self.workflows / "r2o-historical-assets.yml").write_text(HISTORICAL_ASSETS_WORKFLOW)
 
     def report(self, cases, profile="offline", suite="installer", summary=""):
         self.xml.write_text(f"<testsuites><testsuite {summary}>{cases}</testsuite></testsuites>")
@@ -231,6 +233,22 @@ class PolicyTests(unittest.TestCase):
             with self.subTest(old=old):
                 self.assertIn(old, SOURCE_CATALOG_WORKFLOW)
                 path.write_text(SOURCE_CATALOG_WORKFLOW.replace(old, new))
+                with self.assertRaises(ValueError):
+                    policy.validate_workflows(self.root)
+
+    def test_historical_assets_private_readonly_boundary(self):
+        path = self.workflows / "r2o-historical-assets.yml"
+        for old, new in (
+            ("contents: read", "contents: write"),
+            ("github.ref == 'refs/heads/main' && github.event.repository.private == true",
+             "github.ref == 'refs/heads/main'"),
+            ("persist-credentials: false", "persist-credentials: true"),
+            ("sha256sum --check --status", "true"),
+            ("retention-days: 7", "retention-days: 90"),
+        ):
+            with self.subTest(old=old):
+                self.assertIn(old, HISTORICAL_ASSETS_WORKFLOW)
+                path.write_text(HISTORICAL_ASSETS_WORKFLOW.replace(old, new))
                 with self.assertRaises(ValueError):
                     policy.validate_workflows(self.root)
 

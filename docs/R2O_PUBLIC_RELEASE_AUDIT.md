@@ -332,3 +332,24 @@ modified and added paths without markers. Do not add or change vendor
 headers simply to reduce the count. Review the remaining sources,
 configuration, documentation and patch archives by provenance and
 applicable license obligations. No category is an automatic legal pass.
+
+
+### Private historical asset and binary screening
+
+The private-main-only historical artifact review workflow obtains only the
+three observed v0.12.0 draft assets by fixed asset ID, with a read-only
+GitHub token scoped to the download step. It verifies their exact API
+digests and the historical SHA256SUMS manifest before inert inspection.
+It does not install or execute any wheel, publish a release, or copy wheel
+bytes into an Actions artifact. If draft asset access is denied, do not
+grant a write token to bypass it: use the authorized owner download plan.
+
+For current tracked binaries, inspect NUL-prefix and common binary/archive
+extensions and large blobs, compare their Git identity to pinned upstream,
+and record magic and supplemental raw printable-string indicator counts.
+Historical wheels receive a current wheel-policy check and safe archive
+inspection, notice inventory, ELF identity and readelf NEEDED/RPATH counts.
+No raw strings or ELF dynamic table contents are printed; path/member
+review data are retained privately for seven days. This is not complete
+format-specific metadata, recursive archive, native dependency, license,
+ABI or privacy qualification. Never publish the private review artifact.
