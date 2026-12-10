@@ -17,7 +17,10 @@ The main-only R2O preliminary source audit in GitHub Actions can run
 without local GPUs or the operator's workstation. It checks the pinned
 scanner archive digest, local Git integrity, reachable-history matches
 and exact candidate-tree blob matches. The counts-only report is tied
-to a specific commit/tree and local ref-inventory digest. It is deliberately
+to a specific commit/tree and local ref-inventory digest. Origin counts
+compare candidate path/blob/mode to the pinned upstream base and historical
+commit reachability to that base. They are triage priorities, not a waiver
+or a credential-validity verdict. It is deliberately
 not the final full-history gate or an SBOM. It does not establish coverage
 of hidden/deleted/server-side refs, historical release assets, LFS payloads,
 archives, binary data, scanner-rule exclusions or all infrastructure

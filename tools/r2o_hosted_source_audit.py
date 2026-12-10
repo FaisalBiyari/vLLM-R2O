@@ -12,6 +12,7 @@ import tempfile
 from pathlib import Path
 
 VERSION = "8.30.1"
+BASE = "62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
 MAX_BLOB = 128 * 1024 * 1024
 
 
@@ -83,7 +84,7 @@ def source_inventory(repo, revision, env, destination):
     return manifest
 
 
-def findings_count(path, code):
+def findings_records(path, code):
     require(code in (0, 10), "scanner execution failed")
     require(path.is_file() and not path.is_symlink()
             and path.stat().st_size <= 128 * 1024 * 1024, "missing/oversized scanner report")
@@ -93,7 +94,65 @@ def findings_count(path, code):
     require(isinstance(findings, list) and all(isinstance(row, dict) for row in findings),
             "malformed scanner report")
     require((code == 0) == (not findings), "scanner status/report disagreement")
-    return len(findings)
+    return findings
+
+
+def findings_count(path, code):
+    return len(findings_records(path, code))
+
+
+def tree_identity(repo, env, revision):
+    identities = {}
+    for row in git(repo, env, "ls-tree", "-r", "-z", revision).split(b"\0"):
+        if row:
+            meta, name = row.split(b"\t", 1)
+            mode, kind, oid = meta.decode("ascii").split()
+            if kind == "blob":
+                identities[name.decode("utf-8")] = (mode, oid)
+    return identities
+
+
+def history_origins(findings, base_commits, reachable_commits):
+    result = {"reachable_from_upstream_base": 0,
+              "outside_upstream_base_history": 0, "unclassified": 0}
+    for row in findings:
+        commit = row.get("Commit")
+        if isinstance(commit, str) and commit in base_commits:
+            result["reachable_from_upstream_base"] += 1
+        elif isinstance(commit, str) and commit in reachable_commits:
+            result["outside_upstream_base_history"] += 1
+        else:
+            result["unclassified"] += 1
+    return result
+
+
+def source_origins(findings, base, candidate, source):
+    result = {"unchanged_at_upstream_base": 0,
+              "different_or_new_path": 0, "unclassified": 0}
+    for row in findings:
+        value = row.get("File")
+        if not isinstance(value, str) or not value or "\x00" in value:
+            result["unclassified"] += 1
+            continue
+        path = Path(value)
+        candidates = set()
+        if not path.is_absolute() and ".." not in path.parts:
+            candidates.add(path.as_posix())
+            # Gitleaks may return a path relative to its working directory.
+            if path.parts and path.parts[0] == source.name:
+                candidates.add(Path(*path.parts[1:]).as_posix())
+        elif path.is_absolute() and ".." not in path.parts and path.is_relative_to(source):
+            candidates.add(path.relative_to(source).as_posix())
+        matched = candidates.intersection(candidate)
+        if len(matched) != 1:
+            result["unclassified"] += 1
+            continue
+        name = matched.pop()
+        if candidate[name] == base.get(name):
+            result["unchanged_at_upstream_base"] += 1
+        else:
+            result["different_or_new_path"] += 1
+    return result
 
 
 def scan(scanner, env, work, mode, source):
@@ -107,7 +166,7 @@ def scan(scanner, env, work, mode, source):
     with (work / (mode + ".log")).open("xb") as log:
         result = subprocess.run(command, cwd=work, env=env, stdout=log,
                                 stderr=subprocess.STDOUT, timeout=900, check=False)
-    return findings_count(report, result.returncode)
+    return findings_records(report, result.returncode)
 
 
 def run(repo, revision, scanner, output, work):
@@ -128,8 +187,10 @@ def run(repo, revision, scanner, output, work):
     refs = git(repo, env, "for-each-ref", "--format=%(refname) %(objectname)")
     require(bool(refs), "missing local refs")
     git(repo, env, "fsck", "--full", "--no-reflogs")
-    commits = int(git(repo, env, "rev-list", "--count", "--all", revision))
-    require(commits > 0, "empty history")
+    reachable = set(git(repo, env, "rev-list", "--all", revision).decode().splitlines())
+    upstream = set(git(repo, env, "rev-list", BASE).decode().splitlines())
+    require(bool(upstream) and upstream <= reachable, "missing upstream base history")
+    commits = len(reachable)
     version = subprocess.check_output([str(scanner), "version"], cwd=work, env=env,
                                       stderr=subprocess.DEVNULL).decode().strip()
     require(version in (VERSION, "v" + VERSION), "unexpected scanner version")
@@ -138,10 +199,15 @@ def run(repo, revision, scanner, output, work):
     manifest = source_inventory(repo, revision, env, work / "source")
     history = scan(scanner, env, work, "git", repo)
     source = scan(scanner, env, work, "dir", work / "source")
+    upstream_files = tree_identity(repo, env, BASE)
+    candidate_files = {row["path"]: (row["mode"], row["git_blob"]) for row in manifest}
+    history_counts = history_origins(history, upstream, reachable)
+    source_counts = source_origins(source, upstream_files, candidate_files, work / "source")
     require(refs == git(repo, env, "for-each-ref", "--format=%(refname) %(objectname)"),
             "refs changed during audit")
     payload = {
-        "schema": 1, "scope": "hosted_checkout_reachable_history_and_candidate_tree",
+        "schema": 2, "upstream_base": BASE,
+        "scope": "hosted_checkout_reachable_history_and_candidate_tree",
         "revision": revision, "tree": tree, "scanner": "gitleaks",
         "scanner_version": VERSION,
         "scanner_binary_sha256": hashlib.sha256(scanner.read_bytes()).hexdigest(),
@@ -154,7 +220,8 @@ def run(repo, revision, scanner, output, work):
         "spdx_header_observed_count": sum(row["spdx_header_observed"] for row in manifest),
         "source_inventory_sha256": hashlib.sha256(json.dumps(
             manifest, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
-        "history_findings": history, "source_findings": source,
+        "history_findings": len(history), "source_findings": len(source),
+        "history_origin_counts": history_counts, "source_origin_counts": source_counts,
         "scan_status": "TRIAGE_REQUIRED" if history or source else "NO_MATCHES_OBSERVED",
         "release_qualification": "NOT_ESTABLISHED",
     }

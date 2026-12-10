@@ -66,7 +66,11 @@ local checkout refs and materializes the exact candidate Git blobs into
 a private directory for a second scan. Symlink objects are treated as
 inert text; unsupported tree entries block the run. Its artifact contains
 counts and digests only, including the source-inventory digest and
-observed SPDX-header count. Raw matches, filenames, refs, scanner logs
+observed SPDX-header count. The report also classifies findings by exact
+upstream-base blob identity (current tree) or commit reachability (history).
+Changed/new paths and commits outside the base history require private review;
+these categories do not establish who introduced a finding, whether it is
+real or whether it is safe. Raw matches, filenames, refs, scanner logs
 and file inventory are not uploaded. A successful workflow can report
 TRIAGE_REQUIRED; NO_MATCHES_OBSERVED is not proof of no secrets.
 The report explicitly sets release_qualification to NOT_ESTABLISHED.

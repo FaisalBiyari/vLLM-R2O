@@ -71,3 +71,22 @@ def test_scan_missing_or_symlinked_report_rejected(tmp_path):
     path.symlink_to(target)
     with pytest.raises(ValueError):
         audit.findings_count(path, 0)
+
+
+def test_origin_classification_counts_only(tmp_path):
+    source = tmp_path / "source"
+    current = {"unchanged.py": ("100644", "a"), "changed.py": ("100644", "b"),
+               "new.py": ("100644", "c"), "source/unchanged.py": ("100644", "a")}
+    base = {"unchanged.py": ("100644", "a"), "changed.py": ("100644", "a")}
+    rows = [{"File": str(source / "unchanged.py"), "Secret": "fixture"},
+            {"File": "source/changed.py"}, {"File": "new.py"},
+            {"File": "source/unchanged.py"}, {"File": "../outside.py"},
+            {"File": "/outside.py"}, {"File": None}]
+    assert audit.source_origins(rows, base, current, source) == {
+        "unchanged_at_upstream_base": 1, "different_or_new_path": 2,
+        "unclassified": 4}
+    commits = [{"Commit": "a"}, {"Commit": "b"}, {"Commit": "b"},
+               {"Commit": "unknown"}, {"Commit": None}]
+    assert audit.history_origins(commits, {"a"}, {"a", "b"}) == {
+        "reachable_from_upstream_base": 1, "outside_upstream_base_history": 2,
+        "unclassified": 2}
