@@ -142,3 +142,32 @@ def test_pypi_catalog_retains_explicitly_requestable_beta_wheels():
     candidates = module.parse_pypi("fixture", {"name": "fixture", "files": [row]},
                                    [Tag("py3", "none", "any")], "3.12.0")
     assert [r["version"] for r in candidates] == ["0.66b1"]
+
+
+def test_bad_index_diagnostic_is_package_specific_and_redacted(tmp_path, monkeypatch):
+    catalog = module.Catalog(tmp_path, default_environment(), [])
+    monkeypatch.setattr(catalog, "request", lambda *a: b"not JSON secret-text")
+    with pytest.raises(module.ResearchBlocked) as exc:
+        catalog.candidates("fixture")
+    assert exc.value.report() == {
+        "status": "RESEARCH_BLOCKED", "reason": "PYPI_INDEX_REJECTED",
+        "package": "fixture", "error_kind": "JSONDecodeError"}
+    assert "secret-text" not in str(exc.value)
+
+
+def test_bad_dependency_diagnostic_preserves_only_safe_identity():
+    records = {"fixture": [item("fixture", "1", [req("other", "==invalid secret-text")])]}
+    with pytest.raises(module.ResearchBlocked) as exc:
+        module.resolve(FakeCatalog(records), {}, [Requirement("fixture")], False)
+    assert exc.value.report() == {
+        "status": "RESEARCH_BLOCKED", "reason": "DEPENDENCY_DECLARATION_REJECTED",
+        "package": "fixture", "version": "1", "error_kind": "InvalidRequirement"}
+    assert "secret-text" not in str(exc.value)
+
+
+def test_diagnostic_keeps_existing_fail_closed_reason():
+    with pytest.raises(module.ResearchBlocked) as exc:
+        with module.diagnose("GENERIC", "fixture", "1"):
+            module.require(False, "DIRECT_URL_DEPENDENCY", "other")
+    assert exc.value.report()["reason"] == "DIRECT_URL_DEPENDENCY"
+    assert exc.value.report()["package"] == "other"

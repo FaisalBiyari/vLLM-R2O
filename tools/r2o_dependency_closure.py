@@ -20,8 +20,10 @@ import re
 import sys
 import tempfile
 import time
+import zipfile
 from email.message import Message
 from email.parser import BytesParser
+from email.errors import MessageError
 from pathlib import Path
 from types import SimpleNamespace
 from typing import NamedTuple
@@ -29,12 +31,12 @@ from urllib.error import HTTPError
 from urllib.parse import unquote
 from urllib.request import ProxyHandler, Request, build_opener
 
-from packaging.markers import default_environment
-from packaging.requirements import Requirement
-from packaging.specifiers import SpecifierSet
+from packaging.markers import InvalidMarker, UndefinedEnvironmentName, default_environment
+from packaging.requirements import InvalidRequirement, Requirement
+from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.tags import sys_tags
 from packaging.utils import canonicalize_name, parse_wheel_filename
-from packaging.version import Version
+from packaging.version import InvalidVersion, Version
 from pip._vendor.resolvelib import AbstractProvider, BaseReporter, Resolver
 from pip._vendor.resolvelib import ResolutionImpossible, ResolutionTooDeep
 
@@ -61,9 +63,47 @@ OBSERVED_EDGE = "triton==" + MATCHED
 
 
 class ResearchBlocked(ValueError):
-    def __init__(self, code, name=None):
+    def __init__(self, code, name=None, error_kind=None, version=None):
         self.code, self.name = code, name
+        self.error_kind, self.version = error_kind, version
         super().__init__(code)
+
+    def report(self):
+        result = {"status": "RESEARCH_BLOCKED", "reason": self.code,
+                  "package": self.name}
+        if self.error_kind is not None:
+            result["error_kind"] = self.error_kind
+        if self.version is not None:
+            result["version"] = self.version
+        return result
+
+
+# Diagnostics contain only controlled labels and validated public package
+# identities. Never echo exception messages, raw publisher data or paths.
+EXPECTED_ERRORS = (OSError, ValueError, TypeError, KeyError, RuntimeError,
+                   zipfile.BadZipFile, MessageError)
+ERROR_KINDS = (InvalidRequirement, InvalidSpecifier, InvalidVersion, InvalidMarker,
+               UndefinedEnvironmentName, json.JSONDecodeError, zipfile.BadZipFile,
+               MessageError, OSError, ValueError, TypeError, KeyError, RuntimeError)
+
+
+@contextlib.contextmanager
+def diagnose(code, name=None, version=None):
+    try:
+        yield
+    except ResearchBlocked:
+        raise
+    except EXPECTED_ERRORS as exc:
+        kind = next((cls.__name__ for cls in ERROR_KINDS if isinstance(exc, cls)),
+                    "OTHER_EXPECTED_ERROR")
+        safe_name = name if isinstance(name, str) and NAME.fullmatch(name) else None
+        safe_version = None
+        if isinstance(version, str) and len(version) <= 128:
+            try:
+                safe_version = str(Version(version))
+            except InvalidVersion:
+                pass
+        raise ResearchBlocked(code, safe_name, kind, safe_version) from None
 
 
 def require(condition, code, name=None):
@@ -271,12 +311,19 @@ class Catalog:
         if name not in self.index:
             raw = self.request(inventory.PYPI + name + "/", PYPI_HOST, MAX_INDEX, name,
                                "application/vnd.pypi.simple.v1+json")
-            self.index[name] = ([] if raw is None else parse_pypi(
-                name, json.loads(raw, object_pairs_hook=lock.unique_object),
-                self.tags, self.env["python_full_version"]))
+            with diagnose("PYPI_INDEX_REJECTED", name):
+                self.index[name] = ([] if raw is None else parse_pypi(
+                    name, json.loads(raw, object_pairs_hook=lock.unique_object),
+                    self.tags, self.env["python_full_version"]))
         return self.index[name]
 
     def details(self, row):
+        stage = ("PYPI_SIDECAR_REJECTED" if row.get("metadata_sha256")
+                 else "ARTIFACT_METADATA_REJECTED")
+        with diagnose(stage, row.get("name"), row.get("version")):
+            return self._details(row)
+
+    def _details(self, row):
         if "metadata" in row:
             return row["metadata"]
         key = row["file"], row["artifact_sha256"]
@@ -387,6 +434,11 @@ class Provider(AbstractProvider):
                 and requirement.specifier.contains(candidate.version, prereleases=True))
 
     def get_dependencies(self, candidate):
+        with diagnose("DEPENDENCY_DECLARATION_REJECTED", candidate.name,
+                      str(candidate.version)):
+            return self._get_dependencies(candidate)
+
+    def _get_dependencies(self, candidate):
         row = self.rows[candidate]
         details = self.catalog.details(row)
         deps = []
@@ -479,9 +531,12 @@ def scenario(catalog, base, supplemental, source, compiler, simulate):
         fixed = fixed_artifacts(base, supplemental, compiler)
         return resolve(catalog, fixed, root_requirements(source, compiler), simulate)
     except ResearchBlocked as exc:
-        return {"status": "RESEARCH_BLOCKED", "reason": exc.code, "package": exc.name}
-    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
-        return {"status": "RESEARCH_BLOCKED", "reason": "METADATA_OR_ARTIFACT_REJECTED"}
+        return exc.report()
+    except EXPECTED_ERRORS as exc:
+        kind = next((cls.__name__ for cls in ERROR_KINDS if isinstance(exc, cls)),
+                    "OTHER_EXPECTED_ERROR")
+        return {"status": "RESEARCH_BLOCKED", "reason": "METADATA_OR_ARTIFACT_REJECTED",
+                "error_kind": kind}
 
 
 def main():
@@ -514,7 +569,7 @@ def main():
                       if OBSERVED_EDGE in edges else "CONFLICT_NOT_RECONFIRMED",
                       "torch_requirements": edges, "historical_pin": HISTORICAL}
         except ResearchBlocked as exc:
-            strict = {"status": "RESEARCH_BLOCKED", "reason": exc.code, "package": exc.name}
+            strict = exc.report()
         report = {"schema": 1, "revision": args.revision, "approval": "NOT_APPROVED",
                   "kind": "research_dependency_metadata_closure_not_install_lock",
                   "target_marker_environment": env, "bootstrap_research_choice": RESEARCH_BOOTSTRAP,
