@@ -271,7 +271,9 @@ If mixed hardware is unavailable, document that limitation and do not
 claim heterogeneous TP support. Run explicit environment precedence and
 disabled switches; test the six tuned compute presets individually where
 eligible. Retain native kernel trace/dispatch evidence and the raw runner
-summary.json plus each suite XML and independent subtests.json. All
+summary.json plus each suite XML and independent subtests.json, including
+collected_cases and matching primary execution counts. Regenerate older
+reports rather than relabeling them. All
 profiles must have complete required cases, no failure/error/XPASS or
 unexplained skip; only the named SPP unsupported skip is accepted by CI.
 Inspect cleanup after every profile or timeout; do not globally kill GPU
@@ -449,3 +451,11 @@ per [release integrity](R2O_RELEASE_INTEGRITY.md) and
 assets and exact release claims before changing visibility or publishing.
 Do not ship CDNA artifacts under the RDNA-only manifest profile. Historical
 tags/draft assets stay unchanged unless separately authorized.
+
+## Pre-qualification assurance updates
+
+The additional hosted source audit is preliminary evidence only; see
+[R2O_CI.md](R2O_CI.md) and the mandatory [release audit](R2O_PUBLIC_RELEASE_AUDIT.md).
+Source fixes and audit-tool changes after Correction 15 require a new
+immutable candidate identity after the approved lock is committed. Do not
+carry passing evidence from a different commit/tree into the final bundle.

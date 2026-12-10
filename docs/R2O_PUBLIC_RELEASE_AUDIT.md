@@ -11,6 +11,21 @@ public reports. Never install scanners from an unreviewed curl-to-shell
 command, push changes, rewrite history, move tags or publish releases
 without explicit owner authorization.
 
+## Optional early hosted screening (Phase 18)
+
+The main-only R2O preliminary source audit in GitHub Actions can run
+without local GPUs or the operator's workstation. It checks the pinned
+scanner archive digest, local Git integrity, reachable-history matches
+and exact candidate-tree blob matches. The counts-only report is tied
+to a specific commit/tree and local ref-inventory digest. It is deliberately
+not the final full-history gate or an SBOM. It does not establish coverage
+of hidden/deleted/server-side refs, historical release assets, LFS payloads,
+archives, binary data, scanner-rule exclusions or all infrastructure
+identifiers. SPDX-header observation is not legal classification.
+A TRIAGE_REQUIRED report needs authorized private reproduction and review;
+a NO_MATCHES_OBSERVED report still requires all the steps below.
+Do not copy raw scan findings into a public issue or CI artifact.
+
 ## 1. Pin the candidate and inventory all accessible refs
 
 Obtain the reviewed source commit/tree from the maintainer, independently

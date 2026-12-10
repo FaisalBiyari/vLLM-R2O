@@ -52,6 +52,32 @@ permissions, privileged fork events, or persistent lab runners to make the
 workflow execute. Private-repository plan restrictions may prevent protection;
 resolve that with the repository owner before public release.
 
+### Preliminary hosted source audit (Phase 18)
+
+[.github/workflows/r2o-source-audit.yml](../.github/workflows/r2o-source-audit.yml)
+runs only on main, on explicit manual dispatch or changes to the audit
+workflow/script. It uses a full-depth checkout and an independently
+pinned Gitleaks 8.30.1 archive SHA-256 checked before checkout. It does not
+install candidate dependencies, execute candidate packages, persist
+checkout credentials, use repository secrets or publish anything.
+
+The audit checks Git object integrity, scans the history reachable from
+local checkout refs and materializes the exact candidate Git blobs into
+a private directory for a second scan. Symlink objects are treated as
+inert text; unsupported tree entries block the run. Its artifact contains
+counts and digests only, including the source-inventory digest and
+observed SPDX-header count. Raw matches, filenames, refs, scanner logs
+and file inventory are not uploaded. A successful workflow can report
+TRIAGE_REQUIRED; NO_MATCHES_OBSERVED is not proof of no secrets.
+The report explicitly sets release_qualification to NOT_ESTABLISHED.
+
+The scanner distribution digest was obtained from its upstream GitHub
+release asset metadata. This is a pinned acquisition, not independent
+publisher signature verification. The hosted scope is narrower than a
+maintainer's fresh mirror and complete privacy/license/SBOM review.
+Follow [the release audit](R2O_PUBLIC_RELEASE_AUDIT.md) for the mandatory
+final gate.
+
 ## Run the dependency-light CPU gate
 
 Use a clean checkout on the exact reviewed commit, an unprivileged Linux
@@ -241,8 +267,11 @@ summary.json with profile,
 source/tree SHA, Python, installed runtime information, selected suites,
 counts, timing and PASS/FAIL. Pytest 9 may report successful unittest
 subtests in the JUnit summary count without emitting separate testcase
-elements. The driver independently records primary cases, passing subtests
-and nonpassing subtests from real pytest hook reports. Only an exactly
+elements. The driver independently records collected cases, executed primary
+cases, passing subtests and nonpassing subtests from real pytest hooks.
+Collection and execution identities must agree; each declared test module
+must be represented in the XML, and duplicate JSON keys are rejected.
+Old reports without collected_cases must be regenerated. Only an exactly
 reconciled count is accepted; primary testcases and observed subtests are
 reported separately, and nonpassing subtests are fatal. Older pytest
 versions that aggregate subtests into primary cases record zero separate

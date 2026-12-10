@@ -268,8 +268,8 @@ installer from a clean checkout in a network-restricted Linux environment,
 verify the output and failure handling, rebuild and qualify the compatible
 ALU wheel, run source and wheel installation tests and record the actual
 installed versions and native ABI results. The clean-room build and hardware
-tests remain mandatory. Build provenance/attestations and release asset
-replacement will be completed in Corrections 14–15.
+tests remain mandatory. Corrections 14–15 implement build provenance and exact asset validation;
+actual owner-approved attestations and new release assets remain pending.
 
 ## Candidate wheel identity and integrity (Correction 14)
 

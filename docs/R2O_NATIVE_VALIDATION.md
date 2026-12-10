@@ -23,7 +23,7 @@ python -m pytest -q tests/rocm/test_r2o_native_validation.py
 
 The tests call native ops directly, check malformed inputs (including zero groups, mismatched shapes, strides, dtype, devices, alignment and debug overrides), and verify simple valid results and empty batches. On a gfx1030 host, missing native operators are failures, not skips. Cross-device tests need at least two GPUs. A non-ROCm or non-gfx1030 environment cannot qualify these kernels.
 
-Required release evidence: clean native build and passing suite on W6800X and V620, including two-device tests; run the relevant inherited ROCm skinny-GEMM regression suite and repeat the existing production GPTQ/FP16 serving benchmarks. Preserve throughput and correctness evidence against the previous qualified configuration.
+Required release evidence: clean native build and passing suite on W6800X, including two-device tests, and repeat on V620 if that optional device family is in the owner-approved release scope; run the relevant inherited ROCm skinny-GEMM regression suite and repeat the existing production GPTQ/FP16 serving benchmarks. Preserve throughput and correctness evidence against the previous qualified configuration.
 
 ## Scope boundary
 
