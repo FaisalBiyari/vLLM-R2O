@@ -1,0 +1,102 @@
+# Prequalification research — dependency conflict and performance comparison
+
+Status: source-level investigation only. No release approval, installed
+runtime, GPU measurement, supplier attestation or complete dependency lock.
+The ordered execution plan remains R2O_FINAL_QUALIFICATION.md.
+
+## 1. Observed artifacts
+
+Hosted publisher inventory run 48489931408 and bounded archive inspection
+run 48490605234 (commit ea851416cf31da166b552f0ce81f7a7943b56ed6)
+examined the exact historical pin set on separate official AMD/TheRock,
+AMD framework and PyPI indexes. The latter downloaded and validated ten
+wheels' identity, WHEEL, metadata and RECORD, and inspected the ROCm
+selector sdist without extraction to a live environment or code execution.
+Retain the report, not an unreviewed lock: artifact 16373628952,
+SHA-256 c8b913c0ace4162147a842767c0944a6ccfd81d2db553ea9097af1e9e5c38858.
+This is historical publisher evidence, not final-candidate CI.
+
+Actual Torch METADATA requires
+`triton==3.8.0+git669b31ac.rocm10.1.0`, whereas the current installer pin
+is `3.8.0+git669b31ac.rocm10.0.0`. The matching source revision does not
+establish binary equivalence. Torch/Vision device-gfx1030 extras respectively
+require amd-torch-device-gfx1030==2.13.0+rocm10.1.0 and
+amd-torchvision-device-gfx1030==0.28.0+rocm10.1.0. Both also require
+rocm-bootstrap without a version specifier. The selector source requires
+the exact 10.1.0 SDK core, libraries, devel and selected target device.
+Its observed sdist SHA-256 is
+e6616e62ebd1324031681e6e59349d46ee4f143a8d8f4f901a91c35c993041fc.
+The selector must be independently reviewed and built as described in
+R2O_RELEASE_BUILD_HANDOFF.md; that digest is not a wheel hash.
+
+The supplemental publisher probe observes only explicit candidates:
+the two required gfx1030 extras; bootstrap 0.1.0/0.2.0/0.3.0; both
+Triton builds; and TorchAudio 2.11.0.2+rocm10.1.0 as a comparator to the
+historical 2.11.0+rocm10.1.0 pin. A candidate not found, over budget or
+rejected is unresolved. Every report remains NOT_APPROVED. No alternative
+is a silent substitute. If both Triton wheels pass RECORD inspection,
+their Python and native member inventories provide a static comparison,
+not an import, compiler or ABI test. Identical RECORD inventory hashes
+only establish the selected member identities, not full-wheel equality.
+
+## 2. Make the dependency decision before candidate freeze
+
+1. Independently review publisher provenance and exact bytes. Build the
+   selector in a disposable, network-restricted CPython 3.12 environment
+   targeting gfx1030. Resolve all required extras and transitive wheels
+   including the appropriate bootstrap. Retain all wheel hashes and
+   license/build origin records. Do not execute unreviewed package code.
+2. Prepare separate, isolated research environments A and B on identical
+   physical W6800X hardware, with identical reviewed source and approved
+   dependencies except the compiler under comparison. A retains historical
+   Triton 10.0 with the precise Torch requirement exception only if the
+   maintainer explicitly approves that research configuration. B uses
+   Torch-required Triton 10.1. Do not edit installed METADATA, bypass pip
+   checks or change the public installer policy to force either case.
+   A separately reviewed research-only build/lock procedure may be needed
+   for B because the current production lock validator intentionally
+   rejects alternate pins. Repeat any TorchAudio comparison separately,
+   not simultaneously with the compiler comparison.
+3. Verify actual loaded package/native bytes, compiler and HIP versions,
+   wheel origins and dependency metadata, import/ABI and independent
+   numerical references. A real runtime failure or unsupported kernel
+   blocks that configuration; do not waive it to collect speed numbers.
+4. Run the gfx1030-core, gfx1030-triton, runtime-policy and architecture-model
+   profiles against each exact research build using the same local model
+   revision and masks. Use the same correctness tolerances as the final
+   qualification plan. Cover all six scoped GDN tuning requests, dense
+   and packed cases, eager/graph replay and safe fallback. Check kernel
+   trace/dispatch rather than inferring performance from configuration.
+5. Compare paired prefill and decode workloads, consistent with the
+   final qualification benchmark rules, holding model, dtype,
+   quantization, TP, context lengths, concurrency, GPU placement, clocks,
+   thermals, warm-up, graph mode, sampler and output lengths constant.
+   Capture TTFT, prefill tokens/s, decode tokens/s, aggregate throughput,
+   P95 latency, peak memory, stability and correctness. Test TP1/2/4
+   where physically available and supported; retain raw trials and
+   report medians and variation. Do not enable optional graph GPTQ,
+   QuickReduce or ALU merely to improve the score. Compare optional
+   scopes separately after core qualification.
+6. Prefer the metadata-compatible compiler only if the actual measured
+   results, compatibility and correctness support the change. If the
+   historical compiler is necessary, document and independently approve
+   the exact narrow exception and supporting qualification. Resolve
+   TorchAudio separately. Any changed pin or policy must be reviewed,
+   committed with tests and a complete approved lock, then all final
+   candidate-specific qualification rerun. Research results cannot be
+   relabeled to satisfy final release gates.
+
+## 3. Bound future optimization research
+
+After a safe baseline, prioritize profile-guided investigation of wave32
+skinny GEMM, GDN tuning, attention dispatch and collective overhead.
+Collect per-kernel traces and rank agreement on real devices; separate
+prefill from decode and communication from compute. Do not port RDNA2
+kernels to gfx90a by architecture spoofing or infer speedup on MI250.
+Keep stock upstream and corrected baseline comparisons on their
+independently reviewed artifact identities. New performance changes
+require their own differential correctness and regression evidence.
+
+The owner retains control of scope, exact dependency approvals, signed
+release inventory and publication. See R2O_PUBLIC_RELEASE_AUDIT.md for
+the outstanding full privacy, provenance, licensing and SBOM reviews.

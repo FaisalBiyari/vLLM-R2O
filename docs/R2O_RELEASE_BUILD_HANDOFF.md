@@ -83,6 +83,10 @@ is explicitly not an installation wheel. It does not resolve transitive
 dependencies, verify a complete wheelhouse, attest publisher identity or approve any
 substitution. The output is NOT_APPROVED and must not be renamed as the
 release lock. Review actual artifact bytes and complete the steps below.
+The supplemental report covers the two exact device extras found in real
+metadata, explicit bootstrap versions and compiler/audio comparators. It is
+also unapproved. See [prequalification research](R2O_PREQUALIFICATION_RESEARCH.md)
+for the confirmed dependency conflict and required comparative qualification.
 
 ## 2. Lock preparation and artifact-only validation
 
@@ -292,7 +296,10 @@ owner-approved scope options (example includes ALU):
 ~~~
 
 Require RELEASE_PREFLIGHT_CONSISTENCY_PASS; keep the resulting private
-packet separate from public assets. It checks consistency, not the truth
+packet separate from public assets. Keep source, assets and private evidence
+in disjoint directories; both the manifest and private index must be outside
+all three. Never copy the private index into the asset directory.
+It checks consistency, not the truth
 of operator attestations or authority to publish. If any identity or
 optional scope differs, stop and qualify the exact candidate bytes.
 

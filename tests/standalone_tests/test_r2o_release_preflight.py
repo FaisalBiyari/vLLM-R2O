@@ -89,3 +89,26 @@ def test_optional_assets_cannot_expand_reviewed_scope(tmp_path):
         pre.check_binding(bad, digest, abi, index, tmp_path, scope)
     with pytest.raises(ValueError, match="companion"):
         pre.check_binding(manifest, digest, abi, index, tmp_path, [])
+
+
+def test_preflight_private_layout_separates_review_inputs_from_public_assets(tmp_path):
+    source, assets, evidence = [tmp_path / name for name in ("source", "assets", "evidence")]
+    for directory in (source, assets, evidence):
+        directory.mkdir()
+    manifest, index = tmp_path / "manifest.json", tmp_path / "private-index.json"
+    pre.validate_private_layout(source, assets, manifest, index, evidence)
+    for root in (source, assets, evidence):
+        with pytest.raises(ValueError, match="outside"):
+            pre.validate_private_layout(source, assets, manifest, root / "index.json", evidence)
+        with pytest.raises(ValueError, match="outside"):
+            pre.validate_private_layout(source, assets, root / "manifest.json", index, evidence)
+    with pytest.raises(ValueError, match="distinct"):
+        pre.validate_private_layout(source, assets, manifest, manifest, evidence)
+    nested = assets / "private-evidence"
+    nested.mkdir()
+    with pytest.raises(ValueError, match="separated"):
+        pre.validate_private_layout(source, assets, manifest, index, nested)
+    alias = tmp_path / "alias"
+    alias.symlink_to(assets, target_is_directory=True)
+    with pytest.raises(ValueError, match="outside"):
+        pre.validate_private_layout(source, assets, manifest, alias / "index.json", evidence)

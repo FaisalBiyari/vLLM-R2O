@@ -204,7 +204,7 @@ class PolicyTests(unittest.TestCase):
             ("persist-credentials: false", "persist-credentials: true"),
             ("workflow_dispatch:", "pull_request:"),
             ("python3-packaging", "python3-packaging curl"),
-            ("path: ${{ runner.temp }}/r2o-dependency-inventory.json", "path: ${{ runner.temp }}"),
+            ("${{ runner.temp }}/r2o-dependency-supplemental.json", "${{ runner.temp }}/"),
         ):
             with self.subTest(old=old):
                 self.assertIn(old, DEPENDENCY_WORKFLOW)

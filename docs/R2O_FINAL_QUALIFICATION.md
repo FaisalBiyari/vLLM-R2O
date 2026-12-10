@@ -4,6 +4,9 @@
 single ordered handoff for the maintainer and authorized lab operator. All
 earlier correction documents remain the detailed procedures linked below.
 No result in this document is a claim that physical tests have run.
+The [prequalification research](R2O_PREQUALIFICATION_RESEARCH.md) records
+observed publisher metadata and the additional dependency decision to resolve
+before freezing the release candidate.
 
 Do not change production services, kernel/PCI isolation, existing tags or
 visibility, use sudo to bypass tests, install unapproved dependencies, or

@@ -110,19 +110,30 @@ def committed_lock(source, revision, lock):
             "approved dependency lock is not committed in the exact candidate")
 
 
+def validate_private_layout(source, assets, manifest_path, index_path, evidence):
+    require(evidence.is_dir() and not evidence.is_symlink(), "invalid private evidence directory")
+    roots = [source.resolve(), assets.resolve(), evidence.resolve()]
+    for i, first in enumerate(roots):
+        for second in roots[i + 1:]:
+            require(not first.is_relative_to(second) and not second.is_relative_to(first),
+                    "source, distributable assets and private evidence must be separated")
+    for path in (index_path, manifest_path):
+        require(not any(path.resolve().is_relative_to(root) for root in roots),
+                "index and manifest must be outside source, assets and evidence")
+    require(index_path.resolve() != manifest_path.resolve(),
+            "private index and public manifest must be distinct")
+
+
 def preflight(source, assets, manifest_path, manifest_hash, index_path, index_hash,
               evidence, revision, tree, lock, scopes):
-    require(evidence.is_dir() and not evidence.is_symlink(), "invalid private evidence directory")
-    require(not index_path.resolve().is_relative_to(evidence.resolve()),
-            "qualification index must be outside evidence directory")
-    require(not evidence.resolve().is_relative_to(assets.resolve())
-            and not assets.resolve().is_relative_to(evidence.resolve()),
-            "private evidence must be separated from distributable assets")
+    validate_private_layout(source, assets, manifest_path, index_path, evidence)
     require(release.file_sha(index_path) == release.sha(index_hash, 64),
             "private qualification index digest mismatch")
     release.verify_inputs(source, revision, tree, assets / "r2o-install-lock.json", lock)
     committed_lock(source, revision, lock)
     manifest = release.verify_bundle(assets, manifest_path, manifest_hash, revision, tree, lock)
+    require(not any(row["sha256"] == index_hash for row in manifest["assets"]),
+            "private qualification index must not be copied into distributable assets")
     index = qualification.read_json(index_path)
     count = qualification.check_bundle(index, evidence, revision, tree, scopes)
     abi = release.read_json(assets / "native-abi.json")

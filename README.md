@@ -18,6 +18,11 @@ Current main requires an independently approved wheel manifest. The release
 lock has not yet been qualified or shipped. See
 [verified installation](docs/R2O_INSTALLATION_SECURITY.md) before installing.
 The historical release wheels are not evidence of current-main compatibility.
+Publisher inspection confirmed the historical pins exist, but Torch's actual
+Triton requirement differs from the historical R2O compiler pin. See the
+[prequalification findings and comparison plan](docs/R2O_PREQUALIFICATION_RESEARCH.md).
+Do not substitute the compiler, waive the metadata conflict, or treat the
+publisher inventory as an approved installation lock.
 
 ```bash
 git clone https://github.com/FaisalBiyari/vLLM-R2O.git && cd vLLM-R2O
