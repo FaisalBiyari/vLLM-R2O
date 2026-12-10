@@ -351,11 +351,16 @@ jobs:
           test "$(id -u)" != 0
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           /usr/bin/python3 -I -B tools/r2o_dependency_inventory.py --probe --revision "$GITHUB_SHA" --output "$RUNNER_TEMP/r2o-dependency-inventory.json"
+      - name: Observe supplemental device and compiler alternatives
+        run: |
+          /usr/bin/python3 -I -B tools/r2o_dependency_inventory.py --supplemental --probe --revision "$GITHUB_SHA" --output "$RUNNER_TEMP/r2o-dependency-supplemental.json"
       - name: Upload unapproved publisher inventory
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: r2o-dependency-inventory-${{ github.sha }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/r2o-dependency-inventory.json
+          path: |
+            ${{ runner.temp }}/r2o-dependency-inventory.json
+            ${{ runner.temp }}/r2o-dependency-supplemental.json
           if-no-files-found: error
           retention-days: 30
           include-hidden-files: false

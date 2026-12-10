@@ -134,3 +134,29 @@ def test_probe_never_fabricates_approval_or_reuses_ambiguous_candidates(tmp_path
     assert result["probe_approval"] == "NOT_APPROVED"
     assert all(row["probe"]["status"] != "WHEEL_RECORD_VERIFIED_NOT_APPROVED"
                for row in result["packages"])
+
+
+def test_supplemental_observations_do_not_replace_pins_or_collapse_versions():
+    with patch.object(module.sys, "version_info", (3, 12)), \
+            patch.object(module.platform, "machine", return_value="x86_64"), \
+            patch.object(module, "sys_tags", return_value=TAGS), \
+            patch.object(module, "read_index", side_effect=OSError):
+        report = module.inventory("a" * 40, supplemental=True)
+    assert report["inventory_kind"] == "supplemental-research"
+    assert report["approval"] == "NOT_APPROVED"
+    assert len(report["packages"]) == len(module.SUPPLEMENTAL)
+    assert len([r for r in report["packages"] if r["name"] == "triton"]) == 2
+    assert module.PINS["triton"] == "3.8.0+git669b31ac.rocm10.0.0"
+    assert not report["dependency_closure_verified"]
+
+
+def test_supplemental_probe_inspects_each_version_independently(tmp_path):
+    rows = [{"name": "triton", "version": version, "role": "comparator",
+             "candidates": [{"file": version + ".whl", "kind": "wheel"}]}
+            for version in ("a", "b")]
+    report = {"inventory_kind": "supplemental-research", "packages": rows}
+    with patch.object(module, "download_artifact", side_effect=module.ProbeLimit) as download:
+        module.probe(report, tmp_path)
+    assert download.call_count == 2
+    assert all(r["probe"]["status"] == "SIZE_LIMIT" for r in rows)
+    assert report["probe_approval"] == "NOT_APPROVED"

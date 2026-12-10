@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Discover exact public dependency artifacts without downloading or executing them."""
+"""Observe exact publisher artifacts; optional bounded inert archive inspection."""
 
 import argparse
+import csv
+import io
 import hashlib
 import json
 import os
@@ -41,6 +43,18 @@ SOURCES = {
 }
 SDK_PACKAGES = ("rocm-sdk-core", "rocm-sdk-libraries", "rocm-sdk-devel",
                 "rocm-sdk-device-gfx1030")
+# Observed in the actual Torch/Vision metadata; alternatives are research
+# candidates only, not PINS or approval. Never resolve unbounded latest.
+SUPPLEMENTAL = (
+    ("amd-torch-device-gfx1030", "2.13.0+rocm10.1.0", AMD_FRAMEWORK, "device-extra"),
+    ("amd-torchvision-device-gfx1030", "0.28.0+rocm10.1.0", AMD_FRAMEWORK, "device-extra"),
+    ("rocm-bootstrap", "0.1.0", AMD_CORE, "bootstrap-comparator"),
+    ("rocm-bootstrap", "0.2.0", AMD_CORE, "bootstrap-comparator"),
+    ("rocm-bootstrap", "0.3.0", AMD_CORE, "bootstrap-comparator"),
+    ("triton", "3.8.0+git669b31ac.rocm10.0.0", AMD_FRAMEWORK, "historical-pin"),
+    ("triton", "3.8.0+git669b31ac.rocm10.1.0", AMD_FRAMEWORK, "torch-requirement-comparator"),
+    ("torchaudio", "2.11.0.2+rocm10.1.0", AMD_FRAMEWORK, "audio-comparator"),
+)
 MAX_INDEX = 8 * 1024 * 1024
 MAX_ARTIFACT = 768 * 1024 * 1024
 MAX_TOTAL = 3 * 1024 * 1024 * 1024
@@ -145,7 +159,7 @@ def discover(name, version, index, final_url, data, target_tags):
     return sorted(candidates.values(), key=lambda row: row["file"])
 
 
-def inventory(revision):
+def inventory(revision, supplemental=False):
     require(re.fullmatch(r"[0-9a-f]{40}", revision), "invalid source revision")
     require(sys.version_info[:2] == (3, 12) and sys.implementation.name == "cpython"
             and sys.platform == "linux" and platform.machine() == "x86_64",
@@ -153,13 +167,15 @@ def inventory(revision):
     target = set(sys_tags())
     pins = {**PINS, **dict.fromkeys(SDK_PACKAGES, PINS["rocm"])}
     require(set(PINS) == set(SOURCES), "publisher policy does not cover pins")
+    requested = SUPPLEMENTAL if supplemental else tuple(
+        (name, version, SOURCES.get(name, AMD_CORE), "base-pin")
+        for name, version in sorted(pins.items()))
     rows = []
-    for name, version in sorted(pins.items()):
-        index = SOURCES.get(name, AMD_CORE)
+    for name, version, index, role in requested:
         require(canonicalize_name(name) == name, "noncanonical pin")
         hosts = {"stable.repo.amd.com"} if index != PYPI else {"pypi.org", "files.pythonhosted.org"}
         url = index + name + "/"
-        row = {"name": name, "version": version, "index": url}
+        row = {"name": name, "version": version, "index": url, "role": role}
         try:
             final, data = read_index(url, hosts)
             candidates = discover(name, version, index, final, data, target)
@@ -172,6 +188,7 @@ def inventory(revision):
             row.update(candidates=[], status="INDEX_UNAVAILABLE_OR_REJECTED")
         rows.append(row)
     return {"schema": 1, "revision": revision, "profile": PROFILE,
+            "inventory_kind": "supplemental-research" if supplemental else "base-pins",
             "scope": "publisher_index_observation_only",
             "artifact_bytes_verified": False, "dependency_closure_verified": False,
             "approval": "NOT_APPROVED", "packages": rows}
@@ -288,7 +305,23 @@ def inspect_wheel(path, name, version):
         require(len(members) == 1 and members[0].file_size <= MAX_METADATA,
                 "ambiguous wheel metadata")
         message = BytesParser().parsebytes(archive.read(members[0]))
+        comparison = {}
+        if name == "triton":
+            # RECORD has already been verified against every member's bytes.
+            # Compare content identities, not native compatibility or speed.
+            record = members[0].filename.removesuffix("METADATA") + "RECORD"
+            entries = list(csv.reader(io.StringIO(archive.read(record).decode("utf-8"))))
+            for group, selected in (
+                ("python", [row for row in entries if row[0].endswith((".py", ".pyi"))]),
+                ("native", [row for row in entries
+                            if re.search(r"\.so(?:\.[0-9]+)*$", row[0])]),
+            ):
+                require(bool(selected), "Triton comparison group is empty")
+                comparison[group] = {"count": len(selected), "record_inventory_sha256":
+                    hashlib.sha256(json.dumps(sorted(selected), separators=(",", ":"))
+                                   .encode()).hexdigest()}
     return {"status": "WHEEL_RECORD_VERIFIED_NOT_APPROVED",
+            "code_record_comparison": comparison,
             "requires_dist": metadata_requirements(message),
             "provides_extra": sorted(canonicalize_name(extra)
                                      for extra in message.get_all("Provides-Extra", []))}
@@ -299,9 +332,16 @@ def probe(result, work):
     remaining = MAX_TOTAL
     order = ("rocm", "wheel", "pybind11", "torch", "torchaudio", "torchvision",
              "triton", *SDK_PACKAGES)
-    by_name = {row["name"]: row for row in result["packages"]}
-    for name in order:
-        row = by_name[name]
+    rows = result["packages"]
+    if result["inventory_kind"] == "supplemental-research":
+        # Distinct versions of a distribution remain distinct research rows.
+        # Compare small bootstrap and compiler artifacts before device wheels.
+        rows = sorted(rows, key=lambda row: row["role"] == "device-extra")
+    else:
+        by_name = {row["name"]: row for row in rows}
+        rows = [by_name[name] for name in order]
+    for row in rows:
+        name = row["name"]
         candidates = row["candidates"]
         if len(candidates) != 1:
             row["probe"] = {"status": "NO_UNAMBIGUOUS_ARTIFACT"}
@@ -338,9 +378,10 @@ def main():
     parser.add_argument("--revision", required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--probe", action="store_true")
+    parser.add_argument("--supplemental", action="store_true")
     args = parser.parse_args()
     os.umask(0o077)
-    result = inventory(args.revision)
+    result = inventory(args.revision, supplemental=args.supplemental)
     if args.probe:
         with tempfile.TemporaryDirectory(prefix="r2o-wheel-probe-") as temporary:
             probe(result, Path(temporary))
@@ -349,7 +390,10 @@ def main():
         stream.write("\n")
     # Only fixed package identities and enumerated statuses appear in logs.
     print(json.dumps({"revision": result["revision"], "approval": result["approval"],
+                      "inventory_kind": result["inventory_kind"],
                       "packages": [{"name": r["name"], "version": r["version"],
+                                    "role": r["role"],
+                                    "code_record_comparison": r.get("probe", {}).get("code_record_comparison", {}),
                                     "status": r["status"], "candidate_count": len(r["candidates"]),
                                     "probe_status": r.get("probe", {}).get("status"),
                                     "observed_sha256": r.get("probe", {}).get("observed_sha256"),
