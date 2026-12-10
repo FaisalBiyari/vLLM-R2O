@@ -28,7 +28,10 @@ or that the source change revokes an existing app's permissions.
 Dependabot is limited to proposed GitHub Actions updates for manual review.
 All eight issue forms route fork-specific reports to R2O and require
 sanitized evidence, not unpinned diagnostic downloads or raw logs.
-The CPU workflow is the sole active workflow definition. External
+The active workflow definitions are the reviewed CPU, source audit,
+source catalog, dependency inventory and private historical artifact review
+workflows. All use GitHub-hosted runners, full action SHA pins and read-only
+contents permissions. External
 integrations must still be independently checked and disabled/restricted
 where not needed (including Mergify, autoscaling, Buildkite, coverage,
 webhooks and any deployment integrations).
@@ -93,3 +96,40 @@ owner Settings page and record its state or an explicit blocker. Do not
 print token values or private runner identities in public evidence.
 See [R2O_PUBLIC_RELEASE_AUDIT.md](R2O_PUBLIC_RELEASE_AUDIT.md) for the
 maintainer return report and final publication criteria.
+
+
+## December 10, 2026 read-only recheck and owner evidence helper
+
+The repository remains private with main as its default branch,
+automatic merging disabled, wiki and Pages disabled. Main remains
+unprotected; the seven historical Dependabot branches also report
+unprotected. Branch-protection administration returned HTTP 403
+(resource not accessible by integration), and rulesets returned HTTP
+403 (private-repository plan limitation). Collaborator, deploy-key,
+workflow permission, private vulnerability reporting, runner and
+webhook endpoints were not available through the connector. These are
+unresolved administrative gates, not proof of safe settings. Do not
+make the repository public merely to enable protection features.
+
+The owner can now collect a sanitized candidate-bound read-only report:
+
+~~~bash
+gh auth status --hostname github.com
+python3 -I -B tools/r2o_governance.py \
+  --repo FaisalBiyari/vLLM-R2O \
+  --revision "$REVIEWED_R2O_COMMIT" --tree "$REVIEWED_R2O_TREE" \
+  --output "$PRIVATE_AUDIT/governance-observation.json"
+~~~
+
+Only GET requests are used. The collector records PASS/FAIL/NOT_RUN
+for individually corroborated settings and REVIEW_REQUIRED for
+effective rulesets, tag restrictions, installed app access and hosted
+content. An unavailable or malformed response never establishes a
+passing check. It verifies the authenticated owner's identity, exact
+main revision/tree, collaborators, invitations, deploy keys, hooks,
+self-hosted runners, workflow token/fork settings and vulnerability
+reporting when available. No raw collaborator identities, tokens or
+API response bodies are included in its output. Review the actual
+Settings pages for all nonpassing/unavailable/manual checks and
+document any owner-approved bypass policy. Retain this report as part
+of the private owner-settings gate; it is not itself owner approval.

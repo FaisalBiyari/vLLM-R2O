@@ -505,3 +505,12 @@ candidate, exact release asset inventory and private evidence, including
 architecture-specific runtime and benchmark wheel/lock/native hashes and
 optional ALU/QR scope. It is not authorization, signing, attestation
 authenticity, or publication approval. Do not publish its private packet.
+
+### Owner governance evidence helper
+
+Include the candidate-bound read-only governance observation from
+[repository governance](R2O_REPOSITORY_GOVERNANCE.md) with the private
+owner-settings attestation. Resolve every FAIL/NOT_RUN/REVIEW_REQUIRED
+item through authorized owner review; do not reinterpret API denial
+as a safe empty configuration. Never widen an Actions token or change
+repository visibility to obtain a passing observation.
