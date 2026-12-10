@@ -57,3 +57,27 @@ def test_acquisition_manifest_is_not_an_approved_lock():
     assert manifest["approval"] == "NOT_APPROVED"
     assert manifest["artifacts"][0]["kind"] == "selector_source_not_wheel"
     assert not manifest["selector_wheel_built"]
+
+
+def test_legacy_scan_distinguishes_imports_from_text(tmp_path):
+    path = tmp_path / "fixture.whl"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("fixture/a.py", "import pkg_resources\n")
+        archive.writestr("fixture/b.py", "# pkg_resources is mentioned\n")
+        archive.writestr("fixture/c.py", "import importlib\nimportlib.import_module('pkg_resources.foo')\n")
+        archive.writestr("fixture/d.py", "from pkg_resources import resource_filename\n")
+        archive.writestr("fixture/e.py", "from .pkg_resources import fixture\n")
+    result = mod.legacy_refs(path)
+    assert result["python_files_with_token"] == 5
+    assert result["python_files_with_direct_import"] == 2
+    assert result["python_files_with_literal_dynamic_import"] == 1
+    assert result["status"] == "STATIC_TRIAGE_COMPLETE_NOT_RUNTIME_PROOF"
+
+
+def test_legacy_scan_marks_unparsed_token_file(tmp_path):
+    path = tmp_path / "fixture.whl"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("fixture/a.py", "import pkg_resources\ninvalid (")
+    result = mod.legacy_refs(path)
+    assert result["token_files_ast_blocked"] == 1
+    assert result["status"] == "STATIC_TRIAGE_INCOMPLETE"

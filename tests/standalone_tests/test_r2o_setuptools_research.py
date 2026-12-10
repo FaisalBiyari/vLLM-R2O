@@ -85,3 +85,12 @@ def test_stage1_native_probe_rejects_unverified_archive(tmp_path):
         archive.writestr("fixture.so", b"\x7fELF")
     with pytest.raises(ValueError, match="ambiguous RECORD"):
         stage1.native_links(path, tmp_path)
+
+
+def test_stage1_git_blob_identity():
+    assert stage1.git_blob(b"hello\n") == "ce013625030ba8dba906f756967f9e9ca394464a"
+
+
+def test_stage1_source_pin_not_same_as_runtime_artifact():
+    assert stage1.EXT_SOURCE_SHA != stage1.FFI_LOADER_BLOB
+    assert len(stage1.EXT_SOURCE_BLOBS) == 3

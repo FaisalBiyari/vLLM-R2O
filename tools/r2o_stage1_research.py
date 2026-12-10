@@ -35,6 +35,15 @@ EXT = "torch-c-dlpack-ext"
 TILE = "tilelang"
 FFI = "apache-tvm-ffi"
 MAX_EXT = 12
+EXT_SOURCE_SHA = "d06f0357d575d22a168cc77acb9020fc4bae30968ceb6718a055dcbe92bacabe"
+EXT_SOURCE_COMMIT = "dcd07cfe27465287ee5b203b742e85dcfb99606a"
+EXT_SOURCE_BLOBS = {
+    "pyproject.toml": "4eb7d584f7c559528df6d111528cf583d82e622f",
+    "build_backend.py": "639977e5fa4029139265f60e26a49a99a46e0563",
+    "torch_c_dlpack_ext/core.py": "6b63e0a8bc32ddce8632a09e32e200cbb5b3cb28",
+}
+FFI_SOURCE_COMMIT = "3c35034fd1026011736e19a4e0e1ed0f22058c42"
+FFI_LOADER_BLOB = "7012108478edc584cbca0e1b1f9ac769d9eca6ab"
 TILE_VERSIONS = {"0.1.9", "0.1.10", "0.1.11", "0.1.12", "0.1.13",
                  "0.1.14", "0.1.15", "0.1.16"}
 MAX_NATIVE = 32 * 1024**2
@@ -138,6 +147,7 @@ def ext_candidate(row, frozen, graphs, source, catalog, env, work):
                                   "artifact_sha256")}
     path = work / row["file"]
     report["status"] = "CANDIDATE_BLOCKED"
+    report["wheel_policy_verified"] = False
     try:
         require(row["size"] <= MAX_NATIVE, "extension archive over budget")
         setuptools_research.get_archive(row, work)
@@ -145,6 +155,14 @@ def ext_candidate(row, frozen, graphs, source, catalog, env, work):
         # Even a malformed WHEEL can be examined inertly if its exact bytes
         # and RECORD are verified. This never changes the strict verdict.
         report["native_links"] = native_links(path, work)
+        with zipfile.ZipFile(path) as z:
+            _, files = lock.archive_inventory(z)
+            wheel = [n for n in files if re.fullmatch(r"[^/]+\.dist-info/WHEEL", n)]
+            require(len(wheel) == 1, "ambiguous WHEEL")
+            msg = lock.header_message(z, files, wheel[0], 65536)
+            report["root_is_purelib"] = [v if v.lower() in ("true", "false")
+                                         else "NONCANONICAL"
+                                         for v in msg.get_all("Root-Is-Purelib", [])]
         details = inventory.inspect_wheel(path, EXT, row["version"])
         if row.get("metadata_sha256"):
             enriched = {**row, **catalog.details(row), "selected_extras": []}
@@ -263,6 +281,106 @@ def selector_static(path, row, graph):
             "source_execution_performed": False}
 
 
+def git_blob(raw):
+    return hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+
+
+def extension_source_review(catalog, work):
+    """Exact publisher sdist and the three reviewed upstream source identities."""
+    name = EXT
+    raw = catalog.request(inventory.PYPI + name + "/", closure.PYPI_HOST,
+                          closure.MAX_INDEX, name, "application/vnd.pypi.simple.v1+json")
+    require(raw is not None, "missing publisher index")
+    index = json.loads(raw, object_pairs_hook=lock.unique_object)
+    from packaging.utils import canonicalize_name
+    require(canonicalize_name(index["name"]) == name, "source index identity")
+    filename = "torch_c_dlpack_ext-0.1.5.tar.gz"
+    matches = [r for r in index["files"] if r.get("filename") == filename]
+    require(len(matches) == 1, "ambiguous publisher sdist")
+    row = matches[0]
+    from urllib.parse import unquote
+    parts = inventory.validated_url(row["url"], closure.FILE_HOST)
+    require(row.get("yanked") in (False, None) and not parts.fragment
+            and unquote(parts.path.rsplit("/", 1)[-1]) == filename
+            and row["hashes"]["sha256"] == EXT_SOURCE_SHA
+            and type(row["size"]) is int and 0 < row["size"] <= 1024**2,
+            "publisher sdist differs from reviewed hash")
+    path = work / filename
+    try:
+        size, digest = inventory.download_artifact(
+            {"url": row["url"], "index_sha256": EXT_SOURCE_SHA}, path, row["size"])
+        require(size == row["size"] and digest == EXT_SOURCE_SHA and
+                archives.sha(path) == digest, "sdist identity mismatch")
+        files = {}
+        seen = set()
+        total = 0
+        with tarfile.open(path, "r:gz") as archive:
+            for member in archive:
+                parts = member.name.rstrip("/").split("/")
+                require(len(seen) < 256 and len(parts) >= 1 and
+                        parts[0] == filename.removesuffix(".tar.gz") and
+                        all(p not in ("", ".", "..") for p in parts) and
+                        "\\" not in member.name and
+                        not any(ord(ch) < 32 or ord(ch) == 127 for ch in member.name) and
+                        member.name.rstrip("/") not in seen and
+                        (member.isfile() or member.isdir()) and
+                        0 <= member.size <= 2 * 1024**2 - total,
+                        "unsafe or over-budget extension source archive")
+                seen.add(member.name.rstrip("/"))
+                total += member.size
+                if member.isfile():
+                    with archive.extractfile(member) as stream:
+                        contents = stream.read(member.size + 1)
+                    require(len(contents) == member.size and len(parts) > 1,
+                            "truncated source member")
+                    files["/".join(parts[1:])] = contents
+        identities = {name: git_blob(files[name]) for name in EXT_SOURCE_BLOBS}
+        require(identities == EXT_SOURCE_BLOBS, "source does not match reviewed publisher commit")
+        cfg = tomllib.loads(files["pyproject.toml"].decode())
+        require(canonicalize_name(cfg["project"]["name"]) == EXT and
+                cfg["project"]["version"] == "0.1.5", "sdist project identity mismatch")
+        return {"status": "EXACT_SOURCE_BYTES_MATCH_NOT_APPROVED",
+                "sha256": digest, "publisher_commit": EXT_SOURCE_COMMIT,
+                "build_file_git_blobs": identities,
+                "build_backend": cfg["build-system"]["build-backend"],
+                "build_requirements": cfg["build-system"]["requires"],
+                "has_backend_path": bool(cfg["build-system"].get("backend-path")),
+                "runtime_requirements": cfg["project"]["dependencies"],
+                "license_notice_present": "LICENSE" in files and "NOTICE" in files,
+                "source_member_count": len(files), "source_execution_performed": False}
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def ffi_loader_review(row, work):
+    """Check the pinned FFI wheel's actual source, not current upstream main."""
+    path = work / row["file"]
+    try:
+        require(row["size"] <= archives.MAX_ARCHIVE, "FFI archive over budget")
+        setuptools_research.get_archive(row, work)
+        details = inventory.inspect_wheel(path, FFI, row["version"])
+        require(all(details[k] == row[k] for k in archives.FIELDS),
+                "FFI metadata differs from frozen graph")
+        with zipfile.ZipFile(path) as z:
+            _, files = lock.archive_inventory(z)
+            name = "tvm_ffi/_optional_torch_c_dlpack.py"
+            require(name in files and files[name].file_size <= 1024**2,
+                    "FFI loader missing or oversized")
+            raw = z.read(files[name])
+        require(row["version"] == "0.1.11" and git_blob(raw) == FFI_LOADER_BLOB,
+                "FFI loader differs from reviewed source")
+        return {"status": "EXACT_LOADER_MATCH_NOT_RUNTIME_PROOF",
+                "archive_sha256": row["artifact_sha256"],
+                "source_commit": FFI_SOURCE_COMMIT, "loader_git_blob": git_blob(raw),
+                "rocm_override": b"prefer_rocm_override" in raw,
+                "explicit_rocm_build_arg": b"--build-with-rocm" in raw,
+                "legacy_major_minor_cache_name": b"torch{major}{minor}-{device}{suffix}" in raw,
+                "disable_env_present": b"TVM_FFI_DISABLE_TORCH_C_DLPACK" in raw,
+                "source_execution_performed": False}
+    finally:
+        path.unlink(missing_ok=True)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("input", "source", "output"):
@@ -302,12 +420,21 @@ def main():
             selector_result = {"status": "SELECTOR_REVIEW_BLOCKED"}
         finally:
             path.unlink(missing_ok=True)
+        try:
+            extension_source = extension_source_review(catalog, work)
+        except ERRORS:
+            extension_source = {"status": "EXTENSION_SOURCE_REVIEW_BLOCKED"}
+        try:
+            ffi_loader = ffi_loader_review(graph[FFI], work)
+        except ERRORS:
+            ffi_loader = {"status": "FFI_LOADER_REVIEW_BLOCKED"}
         queries = {(r["name"], r["version"]): [{"basis": "exact_public_version",
                     "scopes": ["stage1_remediation"]}] for r in extensions + tiles}
         advisory = screen.screen(queries)
         report = {"schema": 1, "revision": args.revision, "approval": "NOT_APPROVED",
                   "frozen_closure_sha256": csha, "extension_candidates": extensions,
                   "tilelang_candidates": tiles, "selector": selector_result,
+                  "extension_source": extension_source, "ffi_loader": ffi_loader,
                   "frozen_extension_incoming": incoming(graph, EXT, env),
                   "frozen_ffi_incoming": incoming(graph, FFI, env),
                   "advisories": advisory, "production_pins_changed": False,

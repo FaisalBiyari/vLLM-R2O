@@ -31,8 +31,6 @@ import r2o_research_archives as archives
 VERSIONS = ("83.0.0", "84.1.0")
 # Three known constraints in the actual ROCm profile, not arbitrary waivers.
 ROOT_CAPS = {"<80,>=78.1.1", "<80.0.0,>=78.1.1", "<81.0.0,>=78.1.1"}
-LEGACY = re.compile(rb"\bpkg_resources\b")
-SCAN_LIMIT = 96 * 1024**2
 
 
 def require(condition, message):
@@ -40,25 +38,8 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def legacy_refs(path):
-    """Static lexical triage only; no AST execution or import of wheel code."""
-    with zipfile.ZipFile(path) as archive:
-        _, files = lock.archive_inventory(archive)
-        selected = sorted((name, m) for name, m in files.items() if name.endswith(".py"))
-        total = matches = 0
-        skipped = 0
-        for name, member in selected:
-            if member.file_size > 4 * 1024**2 or total + member.file_size > SCAN_LIMIT:
-                skipped += 1
-                continue
-            raw = archive.read(member)
-            total += len(raw)
-            matches += bool(LEGACY.search(raw))
-        return {"python_files": len(selected), "python_files_with_token": matches,
-                "skipped_files": skipped, "bytes_read": total,
-                "has_top_level_pkg_resources": any(
-                    name == "pkg_resources.py" or name.startswith("pkg_resources/")
-                    for name in files)}
+# Shared scanner also covers the exact frozen transitive wheel archives.
+legacy_refs = archives.legacy_refs
 
 
 def get_archive(row, work):
