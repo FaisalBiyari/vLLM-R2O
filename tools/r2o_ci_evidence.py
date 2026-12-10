@@ -47,7 +47,7 @@ def export_evidence(source, destination, revision, tree):
                 "CPU suite identity or selection mismatch")
         xml = regular_report(source / (name + ".xml"), 32 * 1024 * 1024)
         audit = validate_subtest_audit(source / (name + ".subtests.json"))
-        counts = validate_junit(xml, "offline", name, audit)
+        counts = validate_junit(xml, "offline", name, audit, files)
         require(counts["expected_skips"] == 0 and counts["passed"] == counts["selected"],
                 "CPU evidence contains non-passing cases")
         require(all(type(recorded.get(key)) is int and recorded[key] == value

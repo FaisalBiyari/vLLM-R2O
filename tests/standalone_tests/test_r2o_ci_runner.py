@@ -63,6 +63,15 @@ class Probe(unittest.TestCase):
             self.run_probe(source.replace("self.assertGreater(value, 0)",
                                           "self.assertGreater(value, 1)"))
 
+    def test_successful_pytest_exit_cannot_hide_unexecuted_cases(self):
+        source = """import pytest
+def test_first(): pass
+def test_second(): pytest.exit("stop", returncode=0)
+def test_third(): raise AssertionError("not executed")
+"""
+        with self.assertRaisesRegex(ValueError, "exit status"):
+            self.run_probe(source)
+
     def test_skips_and_xfails_are_not_success(self):
         for statement in ("pytest.skip('hardware missing')", "pytest.xfail('known failure')"):
             source = "import pytest\ndef test_probe():\n    " + statement + "\n"

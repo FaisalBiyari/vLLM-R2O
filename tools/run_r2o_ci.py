@@ -179,7 +179,7 @@ def run_suite(profile, suite, cwd, report, env):
     return {"suite": name, "files": files, "selection": expression,
             "seconds": round(time.monotonic() - started, 2),
             "passed_subtests": audit["passed_subtests"],
-            **validate_junit(xml, profile, name, audit)}
+            **validate_junit(xml, profile, name, audit, files)}
 
 
 def main():

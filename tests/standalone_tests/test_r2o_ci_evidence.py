@@ -37,17 +37,17 @@ class EvidenceTests(unittest.TestCase):
                         "python": PRIVATE, "suites": []}
         for name, files, selection in evidence.OFFLINE:
             suite = ET.Element("testsuite", name=PRIVATE, hostname=PRIVATE,
-                               tests="2", failures="0", errors="0", skipped="0")
-            for index in range(2):
-                case = ET.SubElement(suite, "testcase", classname=PRIVATE,
+                               tests=str(len(files)), failures="0", errors="0", skipped="0")
+            for index, file in enumerate(files):
+                case = ET.SubElement(suite, "testcase", classname=Path(file).stem + "." + PRIVATE,
                                      name=f"{PRIVATE}-{index}")
                 ET.SubElement(case, "system-out").text = PRIVATE
             ET.ElementTree(suite).write(self.source / (name + ".xml"))
             (self.source / (name + ".subtests.json")).write_text(json.dumps(
-                {"primary_cases": 2, "passed_subtests": 0, "nonpassing_subtests": 0}))
+                {"primary_cases": len(files), "collected_cases": len(files), "passed_subtests": 0, "nonpassing_subtests": 0}))
             self.summary["suites"].append({"suite": name, "files": list(files),
-                                           "selection": selection, "passed": 2,
-                                           "selected": 2, "expected_skips": 0,
+                                           "selection": selection, "passed": len(files),
+                                           "selected": len(files), "expected_skips": 0,
                                            "passed_subtests": 0,
                                            "arbitrary": PRIVATE})
         self.write_summary()
@@ -60,7 +60,7 @@ class EvidenceTests(unittest.TestCase):
 
     def test_allowlisted_export_retains_counts_without_raw_strings(self):
         result = self.export()
-        self.assertEqual(result["total_passed"], 2 * len(evidence.OFFLINE))
+        self.assertEqual(result["total_passed"], sum(len(files) for _, files, _ in evidence.OFFLINE))
         self.assertEqual(result["revision"], REVISION)
         self.assertEqual(result["tree"], TREE)
         self.assertEqual(len(list(self.output.iterdir())), len(evidence.OFFLINE) + 1)
@@ -68,7 +68,8 @@ class EvidenceTests(unittest.TestCase):
             self.assertNotIn(PRIVATE, path.read_text())
             if path.suffix == ".xml":
                 xml = ET.parse(path).getroot()
-                self.assertEqual(len(xml.findall("testcase")), 2)
+                self.assertEqual(len(xml.findall("testcase")),
+                                 len(dict((name, files) for name, files, _ in evidence.OFFLINE)[path.stem]))
                 self.assertEqual(xml.find("testcase").get("name"), "case-00001")
                 self.assertIsNone(xml.find(".//system-out"))
 
@@ -80,7 +81,7 @@ class EvidenceTests(unittest.TestCase):
                                 text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         summary = json.loads((self.output / "summary.json").read_text())
-        self.assertEqual(summary["total_passed"], 2 * len(evidence.OFFLINE))
+        self.assertEqual(summary["total_passed"], sum(len(files) for _, files, _ in evidence.OFFLINE))
         command[command.index("--output") + 1] = str(self.root / "rejected")
         self.summary["status"] = PRIVATE
         self.write_summary()
@@ -94,10 +95,11 @@ class EvidenceTests(unittest.TestCase):
         name = evidence.OFFLINE[0][0]
         path = self.source / (name + ".xml")
         xml = ET.parse(path)
-        xml.getroot().set("tests", "5")
+        n = len(evidence.OFFLINE[0][1])
+        xml.getroot().set("tests", str(n + 3))
         xml.write(path)
         audit_path = self.source / (name + ".subtests.json")
-        audit = {"primary_cases": 2, "passed_subtests": 3, "nonpassing_subtests": 0}
+        audit = {"primary_cases": n, "collected_cases": n, "passed_subtests": 3, "nonpassing_subtests": 0}
         audit_path.write_text(json.dumps(audit))
         self.summary["suites"][0]["passed_subtests"] = 2
         self.write_summary()
@@ -108,7 +110,7 @@ class EvidenceTests(unittest.TestCase):
         self.write_summary()
         result = self.export()
         self.assertEqual(result["total_passed_subtests"], 3)
-        self.assertEqual(result["total_passed"], 2 * len(evidence.OFFLINE))
+        self.assertEqual(result["total_passed"], sum(len(files) for _, files, _ in evidence.OFFLINE))
 
     def test_rejects_unmatched_or_failed_summary(self):
         for key, value in (("revision", "c" * 40), ("tree", "c" * 40),
@@ -128,7 +130,7 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.export()
         self.summary["suites"].append(record)
-        record["passed"] = 1
+        record["passed"] = 0
         self.write_summary()
         with self.assertRaises(ValueError):
             self.export()

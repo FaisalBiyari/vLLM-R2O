@@ -104,23 +104,37 @@ def validate_subtest_audit(path):
     """Require independent pytest hook evidence, not an inferred XML delta."""
     require(path.is_file() and not path.is_symlink() and path.stat().st_size <= 1024,
             "missing or invalid pytest report audit")
-    audit = json.loads(path.read_text())
+    def unique_pairs(pairs):
+        result = {}
+        for key, value in pairs:
+            require(key not in result, "duplicate pytest audit key")
+            result[key] = value
+        return result
+
+    audit = json.loads(path.read_text(), object_pairs_hook=unique_pairs)
     require(isinstance(audit, dict)
-            and set(audit) == {"primary_cases", "passed_subtests", "nonpassing_subtests"}
+            and set(audit) == {"primary_cases", "collected_cases", "passed_subtests", "nonpassing_subtests"}
             and all(type(value) is int and 0 <= value <= 10_000_000
                     for value in audit.values()), "invalid pytest report audit")
-    require(audit["primary_cases"] > 0 and audit["nonpassing_subtests"] == 0,
+    require(audit["primary_cases"] > 0 and audit["primary_cases"] == audit["collected_cases"]
+            and audit["nonpassing_subtests"] == 0,
             "missing primary cases or nonpassing pytest subtests")
     return audit
 
 
-def validate_junit(path, profile, suite, audit=None):
+def validate_junit(path, profile, suite, audit=None, files=None):
     """Require real executed tests; skips/xfails are not qualification passes."""
-    require(path.is_file() and path.stat().st_size <= 32 * 1024 * 1024,
+    require(path.is_file() and not path.is_symlink() and path.stat().st_size <= 32 * 1024 * 1024,
             "missing or oversized JUnit report")
     root = ET.parse(path).getroot()
     require(root.tag in ("testsuites", "testsuite"), "invalid JUnit root")
-    cases = root.findall(".//testcase")
+    summaries = [root] if root.tag == "testsuite" else root.findall("testsuite")
+    require(len(summaries) == 1, "expected one pytest suite summary")
+    summary = summaries[0]
+    cases = summary.findall("testcase")
+    require(cases == root.findall(".//testcase"), "testcases outside the pytest suite")
+    expected_modules = {Path(file).stem for file in files} if files is not None else None
+    observed_modules = set()
     require(bool(cases), "no tests executed")
     passed = expected_skips = 0
     seen = set()
@@ -130,6 +144,12 @@ def validate_junit(path, profile, suite, audit=None):
         key = (cls, name)
         require(bool(name and cls) and key not in seen, "invalid/duplicate testcase identity")
         seen.add(key)
+        if expected_modules is not None:
+            # pytest may prefix package directories and append a unittest
+            # class name; require an exact module component, never a substring.
+            matches = expected_modules.intersection(cls.split("."))
+            require(len(matches) == 1, "testcase outside declared suite files")
+            observed_modules.update(matches)
         require(case.find("failure") is None and case.find("error") is None,
                 f"test failed: {cls}::{name}")
         skipped = case.find("skipped")
@@ -147,15 +167,16 @@ def validate_junit(path, profile, suite, audit=None):
         require(allowed and expected_skips == 0, f"unexpected skip/xfail: {cls}::{name}")
         expected_skips += 1
     require(passed > 0, "no passing test cases")
-    summaries = [root] if root.tag == "testsuite" else root.findall("testsuite")
-    require(len(summaries) == 1, "expected one pytest suite summary")
-    summary = summaries[0]
+    if expected_modules is not None:
+        require(observed_modules == expected_modules, "missing declared suite file coverage")
+        require(all(key in summary.attrib for key in ("tests", "failures", "errors", "skipped")),
+                "missing pytest suite counters")
     require(int(summary.get("failures", "0")) == 0
             and int(summary.get("errors", "0")) == 0, "JUnit summary reports failures")
     reported_tests = int(summary.get("tests", str(len(cases))))
     allowed_counts = {len(cases)}
     if audit is not None:
-        require(audit["primary_cases"] == len(cases)
+        require(audit["primary_cases"] == audit["collected_cases"] == len(cases)
                 and audit["nonpassing_subtests"] == 0,
                 "pytest hook and JUnit primary cases disagree")
         # Pytest 9 may count passing subtests in tests= without emitting

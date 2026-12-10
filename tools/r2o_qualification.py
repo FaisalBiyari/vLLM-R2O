@@ -216,7 +216,7 @@ def check_bundle(index, root, revision, tree, scopes):
             for i, suite in enumerate(suites):
                 xml, audit_path = paths[1 + 2 * i:3 + 2 * i]
                 audit = validate_subtest_audit(audit_path)
-                actual = validate_junit(xml, row["profile"], suite["suite"], audit)
+                actual = validate_junit(xml, row["profile"], suite["suite"], audit, suite["files"])
                 require(all(suite[k] == v for k, v in actual.items())
                         and suite["passed_subtests"] == audit["passed_subtests"],
                         "raw JUnit/hook results differ from profile summary")

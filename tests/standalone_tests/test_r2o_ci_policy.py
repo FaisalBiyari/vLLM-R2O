@@ -51,7 +51,7 @@ class PolicyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "counts disagree"):
             policy.validate_junit(self.xml, "offline", "installer")
         path = self.root / "audit.json"
-        audit = {"primary_cases": 1, "passed_subtests": 2, "nonpassing_subtests": 0}
+        audit = {"primary_cases": 1, "collected_cases": 1, "passed_subtests": 2, "nonpassing_subtests": 0}
         path.write_text(json.dumps(audit))
         self.assertEqual(policy.validate_junit(self.xml, "offline", "installer",
                                                policy.validate_subtest_audit(path)),
@@ -59,12 +59,36 @@ class PolicyTests(unittest.TestCase):
         for change in ({"primary_cases": 2}, {"passed_subtests": 1}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 policy.validate_junit(self.xml, "offline", "installer", {**audit, **change})
-        for change in ({"primary_cases": 0}, {"nonpassing_subtests": 1},
+        for change in ({"primary_cases": 0}, {"collected_cases": 2}, {"nonpassing_subtests": 1},
                        {"passed_subtests": True}, {"passed_subtests": -1},
                        {"unexpected": 0}):
             path.write_text(json.dumps({**audit, **change}))
             with self.subTest(change=change), self.assertRaises(ValueError):
                 policy.validate_subtest_audit(path)
+
+    def test_declared_file_coverage_and_xml_structure(self):
+        cases = ('<testcase classname="tests.alpha.Test" name="one"/>'
+                 '<testcase classname="beta" name="two"/>')
+        summary = 'tests="2" failures="0" errors="0" skipped="0"'
+        files = ("tests/alpha.py", "tests/beta.py")
+        self.xml.write_text(f"<testsuites><testsuite {summary}>{cases}</testsuite></testsuites>")
+        self.assertEqual(policy.validate_junit(self.xml, "offline", "probe", files=files)["passed"], 2)
+        for bad in (cases.replace('classname="beta"', 'classname="alpha"'),
+                    cases.replace('classname="beta"', 'classname="not_beta"'),
+                    cases.replace('classname="beta"', 'classname="beta.alpha"')):
+            self.xml.write_text(f"<testsuites><testsuite {summary}>{bad}</testsuite></testsuites>")
+            with self.assertRaises(ValueError):
+                policy.validate_junit(self.xml, "offline", "probe", files=files)
+        self.xml.write_text(f"<testsuites><testsuite {summary}/>{cases}</testsuites>")
+        with self.assertRaisesRegex(ValueError, "outside"):
+            policy.validate_junit(self.xml, "offline", "probe", files=files)
+
+    def test_duplicate_hook_keys_fail(self):
+        path = self.root / "audit.json"
+        path.write_text('{"primary_cases":1,"collected_cases":1,"passed_subtests":0,'
+                        '"nonpassing_subtests":5,"nonpassing_subtests":0}')
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            policy.validate_subtest_audit(path)
 
     def test_only_known_unsupported_spp_case_may_skip(self):
         allowed = ('<testcase classname="tests.rocm.test_r2o_attention_numerics" '

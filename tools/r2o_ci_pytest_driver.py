@@ -22,8 +22,12 @@ def main():
     class ReportAudit:
         def __init__(self):
             self.primary = set()
+            self.collected = None
             self.passed_subtests = 0
             self.nonpassing_subtests = 0
+
+        def pytest_collection_finish(self, session):
+            self.collected = [item.nodeid for item in session.items]
 
         def pytest_runtest_logreport(self, report):
             if isinstance(report, SubtestReport):
@@ -36,8 +40,17 @@ def main():
 
     audit = ReportAudit()
     rc = pytest.main(args, plugins=[audit])
+    # pytest.exit(0) or an early stop must not turn partial execution
+    # into successful qualification. Compare actual collected node IDs.
+    if int(rc) == 0 and (
+        not audit.collected
+        or len(audit.collected) != len(set(audit.collected))
+        or set(audit.collected) != audit.primary
+    ):
+        return 1
     with Path(audit_path).open("x", encoding="utf-8") as stream:
         json.dump({"primary_cases": len(audit.primary),
+                   "collected_cases": len(audit.collected or []),
                    "passed_subtests": audit.passed_subtests,
                    "nonpassing_subtests": audit.nonpassing_subtests}, stream)
     return int(rc)
