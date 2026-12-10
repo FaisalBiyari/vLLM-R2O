@@ -14,6 +14,8 @@ policy = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(policy)
 
 WORKFLOW = (ROOT / ".github/workflows/r2o-cpu.yml").read_text()
+AUDIT_WORKFLOW = (ROOT / ".github/workflows/r2o-source-audit.yml").read_text()
+WORKFLOW_NAMES = ["r2o-cpu.yml", "r2o-source-audit.yml"]
 
 
 class PolicyTests(unittest.TestCase):
@@ -24,6 +26,7 @@ class PolicyTests(unittest.TestCase):
         self.xml = self.root / "junit.xml"
         self.workflows = self.root / ".github/workflows"
         self.workflows.mkdir(parents=True)
+        (self.workflows / "r2o-source-audit.yml").write_text(AUDIT_WORKFLOW)
 
     def report(self, cases, profile="offline", suite="installer", summary=""):
         self.xml.write_text(f"<testsuites><testsuite {summary}>{cases}</testsuite></testsuites>")
@@ -131,7 +134,7 @@ class PolicyTests(unittest.TestCase):
     def test_workflow_trust_boundary(self):
         path = self.workflows / "r2o-cpu.yml"
         path.write_text(WORKFLOW)
-        self.assertEqual(policy.validate_workflows(self.root), ["r2o-cpu.yml"])
+        self.assertEqual(policy.validate_workflows(self.root), WORKFLOW_NAMES)
         mutations = (
             ("contents: read", "contents: write"),
             ("ubuntu-24.04", "self-hosted"),
@@ -165,13 +168,32 @@ class PolicyTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     policy.validate_workflows(self.root)
         path.write_text(WORKFLOW + "\n# Comment-only changes are harmless.\n")
-        self.assertEqual(policy.validate_workflows(self.root), ["r2o-cpu.yml"])
+        self.assertEqual(policy.validate_workflows(self.root), WORKFLOW_NAMES)
         path.rename(self.workflows / "upstream.yml")
         with self.assertRaisesRegex(ValueError, "unreviewed"):
             policy.validate_workflows(self.root)
 
+    def test_audit_workflow_trust_boundary(self):
+        (self.workflows / "r2o-cpu.yml").write_text(WORKFLOW)
+        path = self.workflows / "r2o-source-audit.yml"
+        self.assertEqual(policy.validate_workflows(self.root), WORKFLOW_NAMES)
+        for old, new in (
+            ("contents: read", "contents: write"),
+            ("ubuntu-24.04", "self-hosted"),
+            ("fetch-depth: 0", "fetch-depth: 1"),
+            ("persist-credentials: false", "persist-credentials: true"),
+            ("sha256sum --check --status", "true"),
+            ("workflow_dispatch:", "pull_request:"),
+            ("path: ${{ runner.temp }}/r2o-source-audit.json", "path: ${{ runner.temp }}"),
+        ):
+            with self.subTest(old=old):
+                self.assertIn(old, AUDIT_WORKFLOW)
+                path.write_text(AUDIT_WORKFLOW.replace(old, new))
+                with self.assertRaises(ValueError):
+                    policy.validate_workflows(self.root)
+
     def test_committed_workflow_contract(self):
-        self.assertEqual(policy.validate_workflows(ROOT), ["r2o-cpu.yml"])
+        self.assertEqual(policy.validate_workflows(ROOT), WORKFLOW_NAMES)
 
     def test_legacy_native_experiment_not_required_for_serving(self):
         qr_selection = policy.PROFILES["gfx1030-qr"][0][2]

@@ -15,7 +15,8 @@ OFFLINE = (
                    "tests/standalone_tests/test_r2o_ci_evidence.py",
                    "tests/standalone_tests/test_r2o_port.py",
                    "tests/standalone_tests/test_r2o_licensing.py",
-                   "tests/standalone_tests/test_r2o_release.py"), ""),
+                   "tests/standalone_tests/test_r2o_release.py",
+                   "tests/standalone_tests/test_r2o_hosted_audit.py"), ""),
     ("installer", ("tests/standalone_tests/test_r2o_install_security.py",), ""),
     ("serving", ("tests/standalone_tests/test_r2o_serving_security.py",), ""),
     ("launcher", ("tests/rocm/test_r2o_launch_environment.py",), ""),
@@ -255,8 +256,61 @@ jobs:
 '''
 
 
+AUDIT_WORKFLOW_CONTRACT = r'''name: R2O preliminary source audit
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/r2o-source-audit.yml'
+      - 'tools/r2o_hosted_source_audit.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Retrieve pinned scanner before checkout
+        run: |
+          set -eu
+          umask 077
+          mkdir "$RUNNER_TEMP/r2o-scanner"
+          cd "$RUNNER_TEMP/r2o-scanner"
+          curl -q --globoff --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --silent --show-error --location --max-redirs 5 --connect-timeout 30 --max-time 180 --output scanner.tar.gz -- https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  scanner.tar.gz' | sha256sum --check --status
+          tar -xOzf scanner.tar.gz gitleaks > gitleaks
+          chmod 700 gitleaks
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Scan local reachable history and exact tracked blobs
+        run: |
+          test "$(id -u)" != 0
+          /usr/bin/python3 -I -B tools/r2o_hosted_source_audit.py --repo "$GITHUB_WORKSPACE" --revision "$GITHUB_SHA" --scanner "$RUNNER_TEMP/r2o-scanner/gitleaks" --output "$RUNNER_TEMP/r2o-source-audit.json"
+      - name: Upload counts-only preliminary report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: r2o-source-audit-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/r2o-source-audit.json
+          if-no-files-found: error
+          retention-days: 30
+          include-hidden-files: false
+          overwrite: false
+'''
+
+
 def validate_workflows(root):
-    """Fail closed on changes to the one supported hosted CI workflow."""
+    """Fail closed on changes to the two supported hosted CI workflows."""
     import yaml
 
     class UniqueLoader(yaml.BaseLoader):
@@ -272,12 +326,15 @@ def validate_workflows(root):
 
     UniqueLoader.add_constructor("tag:yaml.org,2002:map", mapping)
     active = sorted((root / ".github/workflows").glob("*.y*ml"))
-    require([p.name for p in active] == ["r2o-cpu.yml"],
+    contracts = {"r2o-cpu.yml": CPU_WORKFLOW_CONTRACT,
+                 "r2o-source-audit.yml": AUDIT_WORKFLOW_CONTRACT}
+    require([p.name for p in active] == sorted(contracts),
             "unreviewed or missing active CI workflow")
-    require(active[0].is_file() and not active[0].is_symlink(),
-            "active CI workflow must be a regular file")
-    data = yaml.load(active[0].read_text(), Loader=UniqueLoader)
-    expected = yaml.load(CPU_WORKFLOW_CONTRACT, Loader=UniqueLoader)
-    require(data == expected,
-            "active CI workflow deviates from the reviewed security and execution contract")
+    for path in active:
+        require(path.is_file() and not path.is_symlink(),
+                "active CI workflow must be a regular file")
+        data = yaml.load(path.read_text(), Loader=UniqueLoader)
+        expected = yaml.load(contracts[path.name], Loader=UniqueLoader)
+        require(data == expected,
+                "active CI workflow deviates from the reviewed security and execution contract")
     return [p.name for p in active]
