@@ -411,7 +411,8 @@ Index structure (illustrative shape, not actual evidence):
 ```
 
 For performance gate reports use top-level revision, tree, gate,
-baseline_kind (stock-upstream or same-source-disabled), baseline_revision
+baseline_kind (stock-upstream or same-source-disabled), baseline_revision,
+candidate_wheel_sha256, candidate_lock_sha256, candidate_native_sha256
 and cases object. Cases must cover every tpN-short-single,
 tpN-short-load, tpN-long-single and tpN-long-load for the gate's TP list.
 Each case contains workload_sha256, baseline_config_sha256,
@@ -469,3 +470,35 @@ The additional hosted source audit is preliminary evidence only; see
 Source fixes and audit-tool changes after Correction 15 require a new
 immutable candidate identity after the approved lock is committed. Do not
 carry passing evidence from a different commit/tree into the final bundle.
+
+
+## Pre-signing consistency gate (Phase 20)
+
+Use the exact distributable RDNA wheel across every RDNA qualification
+profile and performance gate. Independently rebuilt wheels may differ;
+do not use results from another build to approve the distributed bytes.
+If a separate ALU environment rebuilt a different vLLM wheel, install and
+audit the exact candidate wheel with the approved companion and repeat the
+applicable tests. CDNA remains a separate reviewed build per architecture.
+
+In addition to the existing attestation fields, record these machine-read
+identities on the first JSON attestation for each listed manual gate:
+
+- dependency-lock: lock_sha256.
+- core-clean-install, binary-abi-sbom, mi250-build-abi and optional
+  gfx942-build-abi/gfx950-build-abi: wheel_sha256, lock_sha256, native_sha256.
+  native_sha256 is the installed vllm/_rocm_C.abi3.so digest.
+- alu-build-abi-license: companion_sha256.
+- gfx1030-qr-build-abi: qr_sha256.
+- candidate-asset-review: manifest_sha256, lock_sha256, wheel_sha256.
+  Create the manifest first; keep this private attestation outside the
+  distributable assets, so there is no circular digest.
+
+After the owner independently reviews the exact manifest and private
+qualification index digests, run the pre-signing gate in
+[R2O_RELEASE_BUILD_HANDOFF.md](R2O_RELEASE_BUILD_HANDOFF.md).
+A preflight consistency pass binds the approved lock committed in the
+candidate, exact release asset inventory and private evidence, including
+architecture-specific runtime and benchmark wheel/lock/native hashes and
+optional ALU/QR scope. It is not authorization, signing, attestation
+authenticity, or publication approval. Do not publish its private packet.

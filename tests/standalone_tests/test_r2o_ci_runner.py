@@ -253,6 +253,8 @@ class QualificationEvidenceTests(unittest.TestCase):
                           "candidate": [dict(run) for _ in range(5)]}
         report = {"revision": "a" * 40, "tree": "b" * 40, "gate": "probe",
                   "baseline_kind": "stock-upstream", "baseline_revision": q.BASE,
+                  **dict.fromkeys(("candidate_wheel_sha256", "candidate_lock_sha256",
+                                  "candidate_native_sha256"), "d" * 64),
                   "cases": cases}
         def check(data):
             q.check_benchmarks(data, row, "a" * 40, "b" * 40, "probe")

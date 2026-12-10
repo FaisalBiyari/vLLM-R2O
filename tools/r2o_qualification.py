@@ -48,7 +48,7 @@ def matrix(scopes):
         profile(label + "-model-tp1", "architecture-model", arch, 1, 1)
         profile(label + "-model-tp2", "architecture-model", arch, 2, 2)
         rows[label + "-serving-numerics"] = {}
-        rows[label + "-performance"] = {"benchmark_tps": groups}
+        rows[label + "-performance"] = {"benchmark_tps": groups, "arch": arch}
 
     rdna = ["w6800x"] + [s for s in ("v620", "w6800x-duo") if s in scopes]
     for label in rdna:
@@ -61,7 +61,7 @@ def matrix(scopes):
         if "gptq-graph" in scopes:
             rows[label + "-gptq-graph"] = {}
         if "mtp2" in scopes:
-            rows[label + "-mtp2"] = {"benchmark_tps": [4]}
+            rows[label + "-mtp2"] = {"benchmark_tps": [4], "arch": "gfx1030"}
         if "long-240k" in scopes:
             rows[label + "-240k"] = {}
     if "alu" in scopes:
@@ -141,6 +141,9 @@ def benchmark_cases(tps):
 def check_benchmarks(report, row, revision, tree, gate):
     require(report["revision"] == revision and report["tree"] == tree
             and report["gate"] == gate, "benchmark identity mismatch")
+    require(all(hexid(report.get(key), 64) for key in ("candidate_wheel_sha256",
+                "candidate_lock_sha256", "candidate_native_sha256")),
+            "benchmark candidate artifact identities missing")
     kind = report["baseline_kind"]
     require(kind in ("stock-upstream", "same-source-disabled")
             and report["baseline_revision"] == (BASE if kind == "stock-upstream" else revision),

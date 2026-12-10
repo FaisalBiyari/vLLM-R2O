@@ -7,6 +7,7 @@ import base64
 import csv
 import hashlib
 import io
+import importlib.util
 import json
 import re
 import os
@@ -405,7 +406,11 @@ def bundle_manifest(directory, revision, tree, lock, approved_names):
                 "QuickReduce evidence identity mismatch")
     # If other wheels are distributed, their bytes must be in the approved
     # dependency lock or the separately qualified companion record.
-    lock_info = read_json(directory / "r2o-install-lock.json")
+    spec = importlib.util.spec_from_file_location(
+        "r2o_manifest_lock", Path(__file__).with_name("r2o_install_lock.py"))
+    validator = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(validator)
+    lock_info = validator.read_lock(directory / "r2o-install-lock.json", lock)
     dependencies = {row["file"]: row["sha256"] for row in lock_info["wheels"]}
     require(len(dependencies) == len(lock_info["wheels"]), "duplicate lock wheel filename")
     companion = abi_info.get("companion")

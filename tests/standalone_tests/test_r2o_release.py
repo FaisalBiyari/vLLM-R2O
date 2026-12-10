@@ -207,7 +207,17 @@ def bundle_fixture(tmp_path):
     assets = tmp_path / "assets"
     assets.mkdir()
     lock = assets / "r2o-install-lock.json"
-    lock.write_text('{"wheels":[]}\n')
+    lock_spec = importlib.util.spec_from_file_location(
+        "r2o_test_manifest_lock", ROOT / "tools/r2o_install_lock.py")
+    validator = importlib.util.module_from_spec(lock_spec)
+    lock_spec.loader.exec_module(validator)
+    rows = []
+    for name in sorted(validator.REQUIRED):
+        version = validator.PINS.get(name, "1.0")
+        rows.append({"name": name, "version": version,
+                     "file": name.replace("-", "_") + f"-{version}-py3-none-any.whl",
+                     "sha256": "a" * 64})
+    lock.write_text(json.dumps({"schema": 1, "profile": validator.PROFILE, "wheels": rows}))
     digest = hashlib.sha256(lock.read_bytes()).hexdigest()
     wheel = make_wheel(assets)
     audit_info = release.audit(wheel, ROOT, REV, TREE, digest)
@@ -285,5 +295,20 @@ def test_manifest_rejects_unqualified_standalone_native_asset(tmp_path):
     assets, digest, _ = bundle_fixture(tmp_path)
     (assets / "qr_gfx1030_vllm031.so").write_bytes(b"unqualified")
     with pytest.raises(ValueError, match="standalone native"):
+        release.bundle_manifest(assets, REV, TREE, digest,
+                                [p.name for p in assets.iterdir()])
+
+
+def test_manifest_rejects_semantically_invalid_lock_even_if_hash_and_reports_match(tmp_path):
+    assets, _, wheel = bundle_fixture(tmp_path)
+    lock = assets / "r2o-install-lock.json"
+    lock.write_text('{"wheels":[]}')
+    digest = release.file_sha(lock)
+    for name in ("wheel-audit.json", "native-abi.json"):
+        path = assets / name
+        report = json.loads(path.read_text())
+        report["lock_sha256"] = digest
+        path.write_text(json.dumps(report))
+    with pytest.raises(ValueError, match="lock schema|wheel list"):
         release.bundle_manifest(assets, REV, TREE, digest,
                                 [p.name for p in assets.iterdir()])

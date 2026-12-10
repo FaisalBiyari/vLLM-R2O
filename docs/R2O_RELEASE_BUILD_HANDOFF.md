@@ -273,6 +273,29 @@ signatures, licenses or the truth of hardware evidence.
   --output "$AUDIT/release-manifest.json"
 ```
 
+Before signing, run the additional private preflight after assembling
+and independently reviewing the manifest and full evidence index. The
+qualification handoff specifies the extra candidate-bound attestation
+fields and benchmark artifact hashes. Obtain APPROVED_MANIFEST_SHA256
+and APPROVED_INDEX_SHA256 from that independent review; use the actual
+owner-approved scope options (example includes ALU):
+
+~~~bash
+"$PREP_PY" -I -B "$SRC/tools/r2o_release_preflight.py" \
+  --source "$SRC" --assets "$ASSETS" \
+  --revision "$REVIEWED_R2O_COMMIT" --tree "$REVIEWED_R2O_TREE" \
+  --lock-sha256 "$APPROVED_LOCK_SHA256" \
+  --manifest "$AUDIT/release-manifest.json" --manifest-sha256 "$APPROVED_MANIFEST_SHA256" \
+  --index "$PRIVATE_INDEX" --index-sha256 "$APPROVED_INDEX_SHA256" \
+  --evidence-dir "$PRIVATE_FLAT_EVIDENCE" --scope alu \
+  --output "$AUDIT/private-release-preflight.json"
+~~~
+
+Require RELEASE_PREFLIGHT_CONSISTENCY_PASS; keep the resulting private
+packet separate from public assets. It checks consistency, not the truth
+of operator attestations or authority to publish. If any identity or
+optional scope differs, stop and qualify the exact candidate bytes.
+
 Keep manifest/signature outside the flat asset directory. Only the owner
 may authorize signing, pushing a tag, uploading a release or changing
 visibility. Verify the candidate tag is unused locally AND remotely
