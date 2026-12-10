@@ -124,6 +124,19 @@ def validate_private_layout(source, assets, manifest_path, index_path, evidence)
             "private index and public manifest must be distinct")
 
 
+def require_reviewed_json_dependency(lock_data):
+    """The December 2026 unpatched orjson disclosure is a release blocker.
+
+    Fail closed for the entire distribution, not only a reported vulnerable
+    version: no verified upstream patched release exists at this review.
+    A later, separately reviewed remediation must update this explicit gate.
+    """
+    from packaging.utils import canonicalize_name
+    require(not any(canonicalize_name(row["name"]) in ("orjson", "meteorjson-orjson")
+                    for row in lock_data["wheels"]),
+            "release blocked: unresolved orjson security migration; no import-shim waiver")
+
+
 def preflight(source, assets, manifest_path, manifest_hash, index_path, index_hash,
               evidence, revision, tree, lock, scopes):
     validate_private_layout(source, assets, manifest_path, index_path, evidence)
@@ -131,6 +144,7 @@ def preflight(source, assets, manifest_path, manifest_hash, index_path, index_ha
             "private qualification index digest mismatch")
     release.verify_inputs(source, revision, tree, assets / "r2o-install-lock.json", lock)
     committed_lock(source, revision, lock)
+    require_reviewed_json_dependency(release.read_json(assets / "r2o-install-lock.json"))
     manifest = release.verify_bundle(assets, manifest_path, manifest_hash, revision, tree, lock)
     require(not any(row["sha256"] == index_hash for row in manifest["assets"]),
             "private qualification index must not be copied into distributable assets")

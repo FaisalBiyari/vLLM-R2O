@@ -591,3 +591,69 @@ diagnostics distinguish setup, dependency, archive and execution errors.
 The synthetic CPU result is not a substitute for the actual setup.py
 probe. The full C++/HIP/Rust build, runtime ABI, native/OS screening and
 hardware gates remain open. No production requirement was relaxed.
+
+
+## 14. Stage 1: real-build storage limits and newly disclosed JSON blocker
+
+CPU run 48656961466 on 04cb5063925cc404e43dcf5f2a716b698c55b664
+passed 435 tests and exact tree reproduction. Research run 48656961302
+reproduced the selector again and independently derived all 35 full
+build-input package identities. Both metadata arms installed their 21
+package subsets but stopped at real Torch import. No successful actual
+vLLM metadata generation was observed. Private report artifact
+16462320972, SHA-256
+9d6c217ca26bb451529654f273c33b5d3291c3bcb83ddb1a41871ce5d3690aeb.
+
+CPU run 48673388945 on ff836d1e322b77f61ac30ae5cb6f0d9a8b5cd395
+passed 440 tests and exact tree reconstruction. Research run
+48673388734 strictly verified all 35 native build-input archives;
+the unpacked size was 9743379210 bytes. The paired metadata probe's
+combined wheel expansion was 5522413669 bytes. Both were blocked
+by the previous conservative disk preflight; native compilation
+and the corrected real metadata execution did not occur. Private
+report artifact 16468828157, SHA-256
+e3bf2e848461ae9457a9e6cdb82fc6b7f89904aa0596f805c36b6211bcb47c52.
+
+The hosted tooling now measures one sequential installation arm plus
+the largest single-wheel or nested SDK expansion and a reserve. The
+full vLLM build manifest remains available, while a smaller exact
+host-addon-only closure retains ROCm SDK development/core/libraries
+and the explicit device target plus Torch/FFI and required compiler
+metadata. No metadata waiver, GPU device exposure, unverified toolchain
+or unsafe runner cleanup is permitted. A separately pinned official
+Python 3.12.16-trixie amd64 OCI manifest provides the native compiler
+fixture: sha256:631acd64e92a5dab57dd4e3bfcb2357b5483647f4eb54bd6a1472a49254214c4.
+It is not an approved deployment image. The guest uses standard site
+initialization before importing Torch. Any successful derivative must
+be reproduced twice from fresh isolated environments; the host
+verifies compiler/input/source identities and ELF metadata.
+
+The same run returned four new OSV IDs for orjson 3.13.0:
+PYSEC-2026-4403, PYSEC-2026-4404, PYSEC-2026-4405, PYSEC-2026-4406.
+CERT/CC VU#691395 (2026-12-08) and the coordinated Trail of Bits/OpenAI
+disclosure (2026-12-10) establish a serious unpatched upstream security
+problem. There are five disclosed CVEs across the coordinated findings;
+do not equate the number of observed OSV IDs with the number of CVEs.
+No downgrade or import-hook workaround is approved. The existing
+requirements/common.txt root orjson>=3.11.6 must be migrated together
+with every active transitive requirement and runtime call site.
+Research the standard library json or pydantic_core first; the
+temporary meteorjson 3.13.0 fork is a compatibility comparator only,
+with promised security maintenance through 2027-05-31. It does not
+satisfy orjson distribution requirements by identity. The release
+pre-signing consistency gate now rejects orjson and meteorjson-orjson.
+No production pin changed. Require exact source/wheel provenance,
+correctness/performance checks, transitive migration and fresh
+advisory review before removing the gate.
+
+Public references:
+https://kb.cert.org/vuls/id/691395
+https://blog.trailofbits.com/2026/12/10/unpatched-critical-vulnerabilities-in-orjson/
+https://github.com/trailofbits/meteorjson/releases/tag/v3.13.0
+
+The new OS inventory queries exact Debian 13 source package versions
+from the digest-pinned research image. The bounded host ELF inventory
+maps DT_NEEDED and SONAME observations to exact wheel identities and
+records uninspected nested archives or budget-limited native objects.
+Neither establishes complete vendor native or target host OS CVE
+coverage. Both report-only checks remain research evidence.

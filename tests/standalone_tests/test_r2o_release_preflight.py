@@ -112,3 +112,13 @@ def test_preflight_private_layout_separates_review_inputs_from_public_assets(tmp
     alias.symlink_to(assets, target_is_directory=True)
     with pytest.raises(ValueError, match="outside"):
         pre.validate_private_layout(source, assets, manifest, alias / "index.json", evidence)
+
+
+@pytest.mark.parametrize("name", ["orjson", "ORJSON", "meteorjson_orjson"])
+def test_release_preflight_blocks_unresolved_orjson_or_shim(name):
+    with pytest.raises(ValueError, match="unresolved orjson security migration"):
+        pre.require_reviewed_json_dependency({"wheels": [{"name": name, "version": "3.13.0"}]})
+
+
+def test_release_preflight_allows_independent_json_library_identity():
+    pre.require_reviewed_json_dependency({"wheels": [{"name": "meteorjson", "version": "3.13.0"}]})

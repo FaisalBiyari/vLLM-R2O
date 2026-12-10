@@ -116,7 +116,9 @@ def research_graphs(graphs, source, env, replacements, selector=None, dlpack=Non
             "metadata_comparator_includes_unresolved_rows": bool(unresolved),
             "simulated_torch_triton_exception": scope != "torch_matched",
             "research_root_requirements": [str(r) for r in roots],
-            "production_requirements_changed": False}
+            "production_requirements_changed": False,
+            "known_security_blockers": ["orjson_unpatched_disclosure_2026_12_10"]
+            if "orjson" in graph else []}
         selected[scope] = graph
     return selected, reports
 
@@ -984,6 +986,93 @@ def research_os_screen(work):
         shutil.rmtree(inputs)
 
 
+def orjson_source_inventory(source, revision):
+    """Inert audit of exact tracked source, including direct import forms."""
+    import ast
+
+    require(re.fullmatch(r"[0-9a-f]{40}", revision), "invalid source revision")
+    proc = subprocess.run(
+        ["git", "-C", str(source), "grep", "-I", "-l", "-w", "orjson",
+         revision, "--", "vllm", "tests", "requirements", "pyproject.toml", "setup.py"],
+        capture_output=True, timeout=60, check=False)
+    require(proc.returncode in (0, 1) and len(proc.stdout) <= 1024**2,
+            "orjson source inventory blocked")
+    paths = []
+    imports = []
+    for line in proc.stdout.decode("utf-8").splitlines():
+        prefix, sep, path = line.partition(":")
+        require(sep and prefix == revision and not path.startswith("/") and
+                all(part not in ("", ".", "..") for part in path.split("/")),
+                "invalid orjson source path")
+        paths.append(path)
+        if not path.endswith(".py"):
+            continue
+        raw = subprocess.check_output(["git", "-C", str(source), "show",
+                                       revision + ":" + path], timeout=10)
+        require(len(raw) <= 4 * 1024**2, "orjson source file over budget")
+        parsed = ast.parse(raw, filename="tracked-source")
+        lines = set()
+        for node in ast.walk(parsed):
+            if isinstance(node, ast.Import) and any(
+                    alias.name == "orjson" or alias.name.startswith("orjson.")
+                    for alias in node.names):
+                lines.add(node.lineno)
+            elif isinstance(node, ast.ImportFrom) and node.module and (
+                    node.module == "orjson" or node.module.startswith("orjson.")):
+                lines.add(node.lineno)
+        if lines:
+            imports.append({"path": path, "import_lines": sorted(lines)})
+    require(len(paths) <= 1024, "orjson source inventory over budget")
+    return {"tracked_token_paths": sorted(paths), "direct_imports": imports,
+            "token_path_count": len(paths), "direct_import_file_count": len(imports),
+            "runtime_import_file_count": sum(x["path"].startswith("vllm/") for x in imports),
+            "dynamic_import_coverage_complete": False}
+
+
+def orjson_research(graphs, source, revision, catalog, env, work):
+    """Investigate the newly disclosed unpatched package, never execute it."""
+    report = {"status": "ORJSON_RELEASE_BLOCKER", "approval": "NOT_APPROVED",
+              "disclosure_date": "2026-12-10",
+              "observed_advisories": ["PYSEC-2026-4403", "PYSEC-2026-4404",
+                                      "PYSEC-2026-4405", "PYSEC-2026-4406"],
+              "upstream_patch_verified": False, "downgrade_approved": False,
+              "known_affected_versions_present": True, "arms": {}}
+    for scope, graph in graphs.items():
+        compiler = closure.MATCHED if scope == "torch_matched" else closure.HISTORICAL
+        roots = closure.root_requirements(source, compiler)
+        report["arms"][scope] = {
+            "orjson_version": graph["orjson"]["version"],
+            "root_requirements": [str(r) for r in roots if closure.identifier(r)[0] == "orjson"],
+            "active_incoming_requirements": stage1.incoming(graph, "orjson", env)}
+    try:
+        report["source_inventory"] = orjson_source_inventory(source, revision)
+    except ERRORS as exc:
+        report["source_inventory"] = {"status": "SOURCE_INVENTORY_BLOCKED",
+                                      "error_kind": type(exc).__name__}
+    try:
+        row = cpu.exact_candidate(catalog, "meteorjson", "3.13.0")
+        path = setuptools_research.get_archive(row, work)
+        try:
+            cpu.verify_wheel(row, path)
+            links = stage1.native_links(path, work)
+        finally:
+            path.unlink(missing_ok=True)
+        checks = screen.screen({("meteorjson", "3.13.0"): [
+            {"basis": "public_migration_comparator_only"}]})
+        report["migration_candidate"] = {
+            "name": row["name"], "version": row["version"], "file": row["file"],
+            "artifact_sha256": row["artifact_sha256"], "strict_wheel_verified": True,
+            "requires_dist": row["requires_dist"], "provides_extra": row["provides_extra"],
+            "native_links": links, "advisories": checks,
+            "upstream_source_provenance_reviewed": False,
+            "satisfies_orjson_distribution_requirement": False,
+            "import_shim_approved": False, "runtime_qualified": False}
+    except ERRORS as exc:
+        report["migration_candidate"] = {"status": "MIGRATION_RESEARCH_BLOCKED",
+                                         "error_kind": type(exc).__name__}
+    return report
+
+
 def run_followup(graphs, source, revision, catalog, env, work, selector_path=None):
     # A separate catalog budget for this stage is supplied by the caller.
     result = {"approval": "NOT_APPROVED", "production_pins_changed": False,
@@ -999,6 +1088,11 @@ def run_followup(graphs, source, revision, catalog, env, work, selector_path=Non
     selected, reports = research_graphs(graphs, source, env,
                                         {"setuptools": patched, stage1.FFI: ffi}, built)
     result["closures"] = reports
+    try:
+        result["orjson_remediation"] = orjson_research(graphs, source, revision, catalog, env, work)
+    except ERRORS as exc:
+        result["orjson_remediation"] = {"status": "ORJSON_RELEASE_BLOCKER",
+                                        "error_kind": type(exc).__name__}
     try:
         result["full_vllm_build_inputs"] = native_build_manifest(
             selected["torch_matched"], env, built is not None, full=True)
