@@ -104,3 +104,37 @@ def test_vendor_observation_preserves_shared_scanner_status(monkeypatch, tmp_pat
     assert report["status"] == "STATIC_TRIAGE_COMPLETE"
     assert report["name"] == "torch"
     assert report["python_files_with_token"] == 0
+
+
+import r2o_stage1_cpu as stage1_cpu
+
+
+def test_stage1_cpu_root_change_rejects_unexpected_pin():
+    roots = [Requirement("apache-tvm-ffi==0.1.11"), Requirement("tilelang==0.1.10")]
+    assert [str(r) for r in stage1_cpu.substitute_root(
+        roots, "apache-tvm-ffi", "0.1.11", "0.1.13")] == [
+            "apache-tvm-ffi==0.1.13", "tilelang==0.1.10"]
+    with pytest.raises(ValueError, match="unexpected exact root"):
+        stage1_cpu.substitute_root(roots, "apache-tvm-ffi", "0.1.12", "0.1.13")
+
+
+def test_stage1_cpu_sandbox_mounts_only_explicit_inputs(tmp_path):
+    cmd = stage1_cpu.sandbox_command(tmp_path / "inputs", tmp_path / "work")
+    for flag in ("--unshare-user", "--unshare-net", "--clearenv", "--disable-userns"):
+        assert flag in cmd
+    assert "/home/runner" not in cmd
+    assert "/var/run/docker.sock" not in cmd
+    assert str(ROOT) not in cmd
+
+
+def test_stage1_cpu_subset_rejects_native_dependency(monkeypatch):
+    monkeypatch.setattr(stage1_cpu, "CPU_ROOTS", ("torch",))
+    graph = {"torch": {"version": "2.13.0", "provides_extra": []}}
+    with pytest.raises(ValueError, match="unexpected native dependency"):
+        stage1_cpu.cpu_subset(graph, mod.closure.default_environment())
+
+
+def test_stage1_cpu_subset_rejects_missing_edge(monkeypatch):
+    monkeypatch.setattr(stage1_cpu, "CPU_ROOTS", ("missing",))
+    with pytest.raises(ValueError, match="unexpected CPU dependency"):
+        stage1_cpu.cpu_subset({}, mod.closure.default_environment())
