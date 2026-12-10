@@ -1,3 +1,6 @@
+// Modified by the R2O fork from the pinned upstream vLLM source.
+// Preserve upstream and third-party notices; see docs/R2O_THIRD_PARTY.md.
+
 #include <torch/all.h>
 #include "core/registration.h"
 #include <torch/library.h>

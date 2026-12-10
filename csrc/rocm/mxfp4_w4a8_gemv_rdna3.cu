@@ -1,3 +1,6 @@
+// Modified by the R2O fork from the pinned upstream vLLM source.
+// Preserve upstream and third-party notices; see docs/R2O_THIRD_PARTY.md.
+
 // MXFP4 x int8 (W4A8) GEMV for RDNA3/RDNA3.5 (gfx11) small-batch decode.
 //
 // Activations are quantized to int8 per 32-element group (symmetric, one fp32
