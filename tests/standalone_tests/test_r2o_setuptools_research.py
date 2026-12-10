@@ -159,35 +159,47 @@ def test_stage1_oci_mount_rejects_comma(tmp_path):
                                   tmp_path / "work", "r2o-cpu-fixture")
 
 
-def test_stage1_selector_normalizes_only_literal_target_fields():
-    source = (
-        '__version__ = "10.1.0"\n'
-        'PY_PACKAGE_SUFFIX_NONCE: str = "_test"\n'
-        'DEFAULT_TARGET_FAMILY: str = "gfx1030"\n'
-        'AVAILABLE_TARGET_FAMILIES: list[str] = ["gfx1030"]\n'
-        'LINUX_TARGET_FAMILIES: list[str] = ["gfx1030"]\n'
-        'WINDOWS_TARGET_FAMILIES: list[str] = []\n'
-        'def safe():\n    return 42\n')
-    normalized, target = stage1_cpu.normalized_dist_info(source.encode())
-    assert target["gfx1030_available"]
-    assert normalized.decode() == "".join(stage1_cpu.GENERATED.values()) + "def safe():\n    return 42\n"
+def generated_selector_fixture(monkeypatch):
+    base = b"# Reviewed template\n"
+    monkeypatch.setattr(stage1_cpu, "DIST_INFO_TEMPLATE_BYTES", len(base))
+    monkeypatch.setattr(stage1_cpu, "DIST_INFO_TEMPLATE_BLOB", stage1.git_blob(base))
+    trailer = (
+        "__version__ = '10.1.0'\n"
+        "PY_PACKAGE_SUFFIX_NONCE = '_test'\n"
+        + stage1_cpu.LIBRARIES_OVERRIDE + "\n"
+        "DEFAULT_TARGET_FAMILY = 'gfx1030'\n"
+        "AVAILABLE_TARGET_FAMILIES.append('gfx1030')\n"
+        "LINUX_TARGET_FAMILIES.append('gfx1030')\n"
+    ).encode()
+    return base, trailer
+
+
+def test_stage1_selector_accepts_exact_template_and_upstream_trailer(monkeypatch):
+    base, trailer = generated_selector_fixture(monkeypatch)
+    report = stage1_cpu.generated_dist_info(base + trailer)
+    assert report["gfx1030_available"]
+    assert report["arch_neutral_libraries"]
+    assert report["normalized_dist_info_git_blob"] == stage1.git_blob(base)
+
+
+@pytest.mark.parametrize("transform", [
+    lambda t: t + b"bad()\n",
+    lambda t: t.replace(b"'10.1.0'", b"str('10.1.0')"),
+    lambda t: t.replace(b"gfx1030", b"gfx90a"),
+    lambda t: t + b"LINUX_TARGET_FAMILIES.append('gfx1030')\n",
+    lambda t: t.replace(b"__version__ = '10.1.0'", b"__version__ = '10.1.0'; bad()"),
+    lambda t: t.replace(b"LINUX_TARGET_FAMILIES.append('gfx1030')", b"LINUX_TARGET_FAMILIES.append('gfx90a')"),
+])
+def test_stage1_selector_rejects_invalid_generated_trailer(monkeypatch, transform):
+    base, trailer = generated_selector_fixture(monkeypatch)
     with pytest.raises((ValueError, SyntaxError)):
-        stage1_cpu.normalized_dist_info(
-            source.replace('"10.1.0"', 'str("10.1.0")').encode())
-    with pytest.raises(ValueError):
-        stage1_cpu.normalized_dist_info(source.replace("gfx1030", "gfx90a").encode())
+        stage1_cpu.generated_dist_info(base + transform(trailer))
 
 
-def test_stage1_selector_rejects_extra_same_line_statement():
-    source = (
-        '__version__ = "10.1.0"; bad()\n'
-        'PY_PACKAGE_SUFFIX_NONCE: str = "_test"\n'
-        'DEFAULT_TARGET_FAMILY: str = "gfx1030"\n'
-        'AVAILABLE_TARGET_FAMILIES: list[str] = ["gfx1030"]\n'
-        'LINUX_TARGET_FAMILIES: list[str] = ["gfx1030"]\n'
-        'WINDOWS_TARGET_FAMILIES: list[str] = []\n')
-    with pytest.raises(ValueError):
-        stage1_cpu.normalized_dist_info(source.encode())
+def test_stage1_selector_rejects_modified_template(monkeypatch):
+    base, trailer = generated_selector_fixture(monkeypatch)
+    with pytest.raises(ValueError, match="template identity"):
+        stage1_cpu.generated_dist_info(b"x" + base[1:] + trailer)
 
 
 def test_stage1_selector_template_observations_preserve_mismatch_identity(monkeypatch):

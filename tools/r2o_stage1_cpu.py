@@ -494,75 +494,80 @@ SELECTOR_BLOBS = {
 }
 DIST_INFO = "src/rocm_sdk/_dist_info.py"
 DIST_INFO_TEMPLATE_BLOB = "7c7b6fb53a48170bde825a42e637dafb6b8db0b2"
-GENERATED = {
-    "__version__": '__version__ = "DEFAULT"\n',
-    "PY_PACKAGE_SUFFIX_NONCE": 'PY_PACKAGE_SUFFIX_NONCE: str = "_DEFAULT"\n',
-    "DEFAULT_TARGET_FAMILY": 'DEFAULT_TARGET_FAMILY: str = "DEFAULT"\n',
-    "AVAILABLE_TARGET_FAMILIES": "AVAILABLE_TARGET_FAMILIES: list[str] = []\n",
-    "LINUX_TARGET_FAMILIES": "LINUX_TARGET_FAMILIES: list[str] = []\n",
-    "WINDOWS_TARGET_FAMILIES": "WINDOWS_TARGET_FAMILIES: list[str] = []\n",
-}
+# TheRock appends a small generated trailer rather than replacing the
+# template's default values. See build_tools/_therock_utils/py_packaging.py
+# at SELECTOR_UPSTREAM, blob d993dcd7a8001ae7a46c170d90d6012ce15f4af8.
+DIST_INFO_TEMPLATE_BYTES = 15299
 TARGET_FAMILY = re.compile(r"gfx[0-9A-Za-z_-]+(?::xnack[+-])?")
+LIBRARIES_OVERRIDE = 'ALL_PACKAGES["libraries"].dist_package_template = "rocm-sdk-libraries"'
+TARGET_LISTS = ("AVAILABLE_TARGET_FAMILIES", "LINUX_TARGET_FAMILIES",
+                "WINDOWS_TARGET_FAMILIES")
 
 
-def normalized_dist_info(raw):
-    """Permit only six known literal substitutions; compare all other bytes."""
-    source = raw.decode("utf-8")
-    lines = source.splitlines(keepends=True)
-    values, replacements = {}, []
-    for stmt in ast.parse(source).body:
-        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
-            target = stmt.targets[0]
-        elif isinstance(stmt, ast.AnnAssign):
-            target = stmt.target
-        else:
-            continue
-        if not isinstance(target, ast.Name) or target.id not in GENERATED:
-            continue
-        name = target.id
-        require(name not in values and stmt.col_offset == 0, "duplicate generated field")
-        # literal_eval rejects executable expressions. Require the original
-        # target/annotation shape too, not just a matching variable name.
-        expected = ast.parse(GENERATED[name]).body[0]
-        actual_header = (ast.dump(stmt.annotation) if isinstance(stmt, ast.AnnAssign) else None)
-        expected_header = (ast.dump(expected.annotation)
-                           if isinstance(expected, ast.AnnAssign) else None)
-        require(type(stmt) is type(expected) and actual_header == expected_header
-                and (not isinstance(stmt, ast.AnnAssign) or stmt.simple == expected.simple),
-                "generated assignment shape mismatch")
-        # No extra statement may share the replaced lines.
-        require(not any(other is not stmt and getattr(other, "lineno", 0) <= stmt.end_lineno
-                        and getattr(other, "end_lineno", -1) >= stmt.lineno
-                        for other in ast.parse(source).body
-                        if getattr(other, "lineno", 0) != stmt.lineno
-                        or getattr(other, "end_lineno", 0) != stmt.end_lineno),
-                "overlapping generated statements")
-        values[name] = ast.literal_eval(stmt.value)
-        replacements.append((stmt.lineno - 1, stmt.end_lineno, GENERATED[name]))
-    require(set(values) == set(GENERATED), "missing generated fields")
-    require(values["__version__"] == "10.1.0" and isinstance(values["PY_PACKAGE_SUFFIX_NONCE"], str)
-            and re.fullmatch(r"[A-Za-z0-9_.-]{0,128}", values["PY_PACKAGE_SUFFIX_NONCE"]),
-            "unexpected selector version or suffix")
-    for name in ("AVAILABLE_TARGET_FAMILIES", "LINUX_TARGET_FAMILIES", "WINDOWS_TARGET_FAMILIES"):
-        value = values[name]
-        require(isinstance(value, list) and len(value) <= 128
-                and all(isinstance(v, str) and TARGET_FAMILY.fullmatch(v) for v in value)
-                and len(value) == len(set(value)), "invalid selector target list")
-    available = values["AVAILABLE_TARGET_FAMILIES"]
-    require(values["DEFAULT_TARGET_FAMILY"] in available and "gfx1030" in available,
+def generated_dist_info(raw):
+    """Authenticate every template byte and parse only upstream's literal trailer.
+
+    The base template is independently reviewed. No arbitrary AST statement,
+    changed template byte, shell expression, or other generated code is allowed.
+    """
+    base = raw[:DIST_INFO_TEMPLATE_BYTES]
+    require(stage1.git_blob(base) == DIST_INFO_TEMPLATE_BLOB,
+            "distribution template identity mismatch")
+    trailer = raw[DIST_INFO_TEMPLATE_BYTES:].decode("ascii")
+    require(0 < len(trailer) <= 32768 and trailer.endswith("\n"),
+            "generated trailer size or termination")
+    lines = trailer.splitlines()
+    require(3 <= len(lines) <= 400, "generated trailer line budget")
+
+    def value(line, prefix):
+        require(line.startswith(prefix), "unexpected generated field order")
+        literal = line[len(prefix):]
+        result = ast.literal_eval(literal)
+        require(isinstance(result, str) and repr(result) == literal,
+                "noncanonical generated string literal")
+        return result
+
+    require(value(lines[0], "__version__ = ") == "10.1.0",
+            "unexpected generated selector version")
+    nonce = value(lines[1], "PY_PACKAGE_SUFFIX_NONCE = ")
+    require(re.fullmatch(r"[A-Za-z0-9_.-]{0,128}", nonce) is not None,
+            "invalid generated suffix")
+    pos = 2
+    split = lines[pos] == LIBRARIES_OVERRIDE
+    if split:
+        pos += 1
+    require(pos < len(lines), "missing default target")
+    default = value(lines[pos], "DEFAULT_TARGET_FAMILY = ")
+    pos += 1
+    targets = {}
+    for field in TARGET_LISTS:
+        result = []
+        prefix = field + ".append("
+        while pos < len(lines) and lines[pos].startswith(prefix):
+            require(lines[pos].endswith(")"), "invalid target append")
+            item = value(lines[pos][:-1], prefix)
+            require(TARGET_FAMILY.fullmatch(item) is not None and item not in result,
+                    "invalid or duplicate generated target")
+            result.append(item)
+            pos += 1
+        require(len(result) <= 128, "target list over budget")
+        targets[field] = result
+    require(pos == len(lines), "unexpected generated trailer statement")
+    available = set(targets["AVAILABLE_TARGET_FAMILIES"])
+    linux = set(targets["LINUX_TARGET_FAMILIES"])
+    windows = set(targets["WINDOWS_TARGET_FAMILIES"])
+    require(default in available and "gfx1030" in available,
             "explicit gfx1030 target unavailable")
-    # Reject semicolon tricks or comments outside the one generated assignment.
-    for start, end, replacement in replacements:
-        fragment = "".join(lines[start:end])
-        parsed = ast.parse(fragment)
-        require(len(parsed.body) == 1 and parsed.body[0].end_lineno == len(fragment.splitlines()),
-                "unexpected generated statement contents")
-    for start, end, replacement in sorted(replacements, reverse=True):
-        lines[start:end] = [replacement]
-    return "".join(lines).encode(), {
-        "gfx1030_available": True, "available_target_count": len(available),
-        "linux_target_count": len(values["LINUX_TARGET_FAMILIES"]),
-        "windows_target_count": len(values["WINDOWS_TARGET_FAMILIES"])}
+    require(not (linux or windows) or linux | windows == available,
+            "generated platform target inventory mismatch")
+    require(not linux or "gfx1030" in linux, "gfx1030 unavailable on Linux")
+    # This selector's frozen SDK uses an architecture-neutral libraries wheel.
+    require(split, "unexpected architecture-specific libraries template")
+    return {"normalized_dist_info_git_blob": stage1.git_blob(base),
+            "generated_trailer_sha256": hashlib.sha256(raw[len(base):]).hexdigest(),
+            "gfx1030_available": True, "available_target_count": len(available),
+            "linux_target_count": len(linux), "windows_target_count": len(windows),
+            "arch_neutral_libraries": split}
 
 
 def template_observations(files):
@@ -605,9 +610,7 @@ def selector_sources(path, row):
         record["reason"] = "UNEXPECTED_PYTHON_SOURCE_INVENTORY"
         return record, None
     try:
-        normalized, targets = normalized_dist_info(files[DIST_INFO])
-        record.update(targets)
-        record["normalized_dist_info_git_blob"] = stage1.git_blob(normalized)
+        record.update(generated_dist_info(files[DIST_INFO]))
     except ERRORS:
         record["reason"] = "GENERATED_TARGET_FIELDS_REQUIRE_REVIEW"
         return record, None
