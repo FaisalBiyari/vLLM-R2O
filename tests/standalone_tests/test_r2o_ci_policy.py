@@ -208,6 +208,7 @@ class PolicyTests(unittest.TestCase):
             ("workflow_dispatch:", "pull_request:"),
             ("python3-packaging python3-pip", "python3-packaging python3-pip curl"),
             ("${{ runner.temp }}/r2o-dependency-supplemental.json", "${{ runner.temp }}/"),
+            ("${{ runner.temp }}/r2o-dependency-screen.json", "${{ runner.temp }}/"),
         ):
             with self.subTest(old=old):
                 self.assertIn(old, DEPENDENCY_WORKFLOW)

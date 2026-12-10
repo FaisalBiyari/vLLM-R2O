@@ -19,6 +19,7 @@ OFFLINE = (
                    "tests/standalone_tests/test_r2o_hosted_audit.py",
                    "tests/standalone_tests/test_r2o_dependency_inventory.py",
                    "tests/standalone_tests/test_r2o_dependency_closure.py",
+                   "tests/standalone_tests/test_r2o_dependency_screen.py",
                    "tests/standalone_tests/test_r2o_release_preflight.py",
                    "tests/standalone_tests/test_r2o_source_catalog.py"), ""),
     ("installer", ("tests/standalone_tests/test_r2o_install_security.py",), ""),
@@ -326,6 +327,7 @@ on:
       - 'tools/r2o_dependency_inventory.py'
       - 'tools/r2o_install_lock.py'
       - 'tools/r2o_dependency_closure.py'
+      - 'tools/r2o_dependency_screen.py'
       - 'tools/r2o_check_environment.py'
       - 'requirements/rocm.txt'
       - 'requirements/common.txt'
@@ -363,6 +365,9 @@ jobs:
       - name: Resolve research-only dependency metadata without installation
         run: |
           /usr/bin/python3 -I -B tools/r2o_dependency_closure.py --base "$RUNNER_TEMP/r2o-dependency-inventory.json" --supplemental "$RUNNER_TEMP/r2o-dependency-supplemental.json" --source "$GITHUB_WORKSPACE" --revision "$GITHUB_SHA" --output "$RUNNER_TEMP/r2o-dependency-closure.json"
+      - name: Compare unapproved graphs and screen public package identities
+        run: |
+          /usr/bin/python3 -I -B tools/r2o_dependency_screen.py --base "$RUNNER_TEMP/r2o-dependency-inventory.json" --supplemental "$RUNNER_TEMP/r2o-dependency-supplemental.json" --closure "$RUNNER_TEMP/r2o-dependency-closure.json" --revision "$GITHUB_SHA" --output "$RUNNER_TEMP/r2o-dependency-screen.json"
       - name: Upload unapproved publisher inventory
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -371,6 +376,7 @@ jobs:
             ${{ runner.temp }}/r2o-dependency-inventory.json
             ${{ runner.temp }}/r2o-dependency-supplemental.json
             ${{ runner.temp }}/r2o-dependency-closure.json
+            ${{ runner.temp }}/r2o-dependency-screen.json
           if-no-files-found: error
           retention-days: 30
           include-hidden-files: false

@@ -138,3 +138,28 @@ not in the installation lock schema and must never be renamed into a lock.
 The complete actual wheelhouse, supplier approval, selector build,
 target-host marker/tag validation, full dependency closure and A/B GPU
 qualification remain mandatory.
+
+
+## 5. Candidate graph comparison and advisory screening
+
+The hosted workflow now emits r2o-dependency-screen.json. It validates the
+research report identities and compares the two resolved inventories by
+exact artifact, version, metadata and selected extras. Only if both
+complete graphs differ solely at Triton is the graph-level A/B comparison
+isolated to that package. Native runtime equivalence still requires
+physical qualification. If either graph is blocked, the report explicitly
+marks the comparison blocked.
+
+The report also queries the OSV querybatch API for public publisher
+package/version identities (including the fixed observed publisher subset
+when either graph is unresolved). Local vendor versions are queried
+exactly and with a separately identified public-version comparator.
+Do not interpret the latter as a verdict on vendor-patched binaries.
+Requests contain no repository IDs, paths, hashes or private packages;
+the reviewed public publisher graph is the input. The scanner bounds
+requests and response size, handles pagination, reports advisory IDs and
+flags incomplete responses. Review advisories individually, including
+aliases, withdrawn records, vendor applicability and remediation; no
+match is not proof of safety. No automatic pin change, exception or
+approval is produced. Complete approved-lock, native/OS and release
+artifact vulnerability audits remain mandatory.
