@@ -446,3 +446,19 @@ def test_stage1_native_elf_inventory_reports_nested_archives(tmp_path):
     assert result["nested_archive_count"] == 1
     assert not result["nested_archive_contents_inspected"]
     assert not result["native_vulnerability_coverage_complete"]
+
+
+def test_stage1_native_pair_requires_same_wheel_and_toolchain():
+    import copy
+    candidate = {"artifact_sha256": "a" * 64, "library_sha256": "b" * 64,
+                 "metadata": {"requires_dist": []}, "build_identity_matched": True}
+    first = {"status": "NATIVE_RESEARCH_WHEEL_BUILT_NOT_APPROVED",
+             "candidate": candidate, "toolchain": {"compiler_sha256": "c" * 64}}
+    second = copy.deepcopy(first)
+    assert stage1_followup.native_reproducible(first, second)
+    second["candidate"]["artifact_sha256"] = "d" * 64
+    assert not stage1_followup.native_reproducible(first, second)
+    second = copy.deepcopy(first)
+    second["toolchain"]["compiler_sha256"] = "e" * 64
+    assert not stage1_followup.native_reproducible(first, second)
+    assert not stage1_followup.native_reproducible(first, {"status": "FAILED"})

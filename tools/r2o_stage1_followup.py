@@ -445,6 +445,9 @@ def safe_build_error(exc):
         "native build archive identity changed", "native build archive expansion limit",
         "native build expansion budget", "native output directory invalid",
         "native output inventory invalid", "native source identity absent",
+        "native output build manifest mismatch", "native compiler or input manifest identity mismatch",
+        "native ELF dependency declaration differs", "unexpected native HIP version",
+        "native identity schema mismatch", "invalid native build digest",
     }
     return str(exc) if str(exc) in allowed else "OTHER_BUILD_REVIEW_ERROR"
 
@@ -761,11 +764,42 @@ def _native_compile_trial(manifest, recipe_report, selector, work, inputs, writa
     (inputs / "native-manifest.json").write_text(json.dumps(manifest, sort_keys=True) + "\n")
     (inputs / "native-requirements.txt").write_text("\n".join(lines) + "\n")
     (inputs / "launch.py").write_text(NATIVE_LAUNCH)
-    run, evidence = cpu.isolated_runner(inputs, writable, profile="native")
-    report = {**evidence, "approval": "NOT_APPROVED", "verified_input_count": len(rows),
+    common = {"approval": "NOT_APPROVED", "verified_input_count": len(rows),
               "manifest_sha256": archives.sha(inputs / "native-manifest.json"),
               "native_abi_qualified": False, "expanded_bytes": expanded,
               "elf_inventory": elf_inventory}
+    first, row = native_build_attempt(inputs, writable, work, plan, recipe_report, common)
+    if row is None:
+        return {**common, **first, "builds": [first], "reproducible": False}, None
+    # Only proceed after a strict first output. Fresh venv and build directory,
+    # identical guest paths, read-only inputs and immutable image. The first
+    # writable tree can be deleted before the second to preserve disk budget.
+    shutil.rmtree(writable)
+    writable.mkdir(mode=0o700)
+    for name in ("tmp", "home"):
+        (writable / name).mkdir()
+    second, repeat = native_build_attempt(inputs, writable, work, plan, recipe_report, common)
+    same = native_reproducible(first, second) and row == repeat
+    return {**common, "status": "PAIRED_NATIVE_WHEEL_REPRODUCED_NOT_APPROVED" if same
+            else "NATIVE_REPRODUCIBILITY_REVIEW_REQUIRED",
+            "builds": [first, second], "reproducible": same,
+            "candidate": first["candidate"] if same else None}, row if same else None
+
+
+def native_reproducible(first, second):
+    if not all(x.get("status") == "NATIVE_RESEARCH_WHEEL_BUILT_NOT_APPROVED"
+               for x in (first, second)):
+        return False
+    a, b = first["candidate"], second["candidate"]
+    return (a["artifact_sha256"] == b["artifact_sha256"] and
+            a["metadata"] == b["metadata"] and a["library_sha256"] == b["library_sha256"] and
+            a["build_identity_matched"] and b["build_identity_matched"] and
+            first["toolchain"] == second["toolchain"])
+
+
+def native_build_attempt(inputs, writable, work, plan, recipe_report, common):
+    run, evidence = cpu.isolated_runner(inputs, writable, profile="native")
+    report = {**evidence, "approval": "NOT_APPROVED"}
     if run is None:
         return report, None
     try:
@@ -778,17 +812,20 @@ def _native_compile_trial(manifest, recipe_report, selector, work, inputs, writa
         entries = list(out.iterdir())
         require(len(entries) == 1 and entries[0].is_file() and not entries[0].is_symlink(),
                 "native output inventory invalid")
+        identity = report.get("toolchain", {})
+        require(identity.get("manifest_sha256") == common["manifest_sha256"] and
+                identity.get("source_plan_sha256") == recipe_report["source_plan_sha256"],
+                "native output build manifest mismatch")
         result = native.verify_candidate(entries[0], work, json.loads(plan.read_text()),
-                                         recipe_report["source_plan_sha256"])
-        require(result["source_plan_matched"], "native source identity absent")
-        # Only actual strict-verified native metadata may replace the rejected
-        # publisher artifact; no local version is sent to a public advisory API.
+                                         recipe_report["source_plan_sha256"], identity)
+        require(result["source_plan_matched"] and result["build_identity_matched"],
+                "native source identity absent")
         row = {**result["metadata"], "name": stage1.EXT, "version": result["version"],
                "file": result["file"], "size": result["size"],
                "artifact_sha256": result["artifact_sha256"], "selected_extras": [],
-               "metadata_basis": "source_derived_native_research"}
+               "metadata_basis": "paired_source_derived_native_research"}
         return {**report, "status": "NATIVE_RESEARCH_WHEEL_BUILT_NOT_APPROVED",
-                "candidate": result, "reproducible": False}, row
+                "candidate": result}, row
     except ERRORS as exc:
         return {**report, **native_diagnostic(writable), "status": "NATIVE_BUILD_REVIEW_BLOCKED",
                 "error_kind": type(exc).__name__, "reason": safe_build_error(exc)}, None

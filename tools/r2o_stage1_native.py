@@ -434,7 +434,7 @@ def hosted_prepare(catalog, work):
         sdist.unlink(missing_ok=True)
 
 
-def verify_candidate(path, work, plan=None, plan_sha=None):
+def verify_candidate(path, work, plan=None, plan_sha=None, build_identity=None):
     """Independent inert validation of a built derivative, not authorization."""
     require(path.stat().st_size <= 64 * 1024**2, "native research wheel too large")
     details = inventory.inspect_wheel(path, stage1.EXT, VERSION)
@@ -453,6 +453,21 @@ def verify_candidate(path, work, plan=None, plan_sha=None):
         require(lib in files and identity in files and files[identity].file_size <= 65536
                 and files[lib].file_size <= 32 * 1024**2, "native identity missing")
         manifest = json.loads(z.read(files[identity]), object_pairs_hook=lock.unique_object)
+        require(isinstance(manifest, dict) and set(manifest) == {
+            "torch_version", "hip_version", "cxx11abi", "compiler_sha256",
+            "source_plan_sha256", "build_input_manifest_sha256", "generator_sha256",
+            "library_sha256", "needed", "status"}, "native identity schema mismatch")
+        require(all(isinstance(manifest[k], str) and lock.SHA.fullmatch(manifest[k])
+                    for k in ("compiler_sha256", "source_plan_sha256",
+                              "build_input_manifest_sha256", "generator_sha256",
+                              "library_sha256")), "invalid native build digest")
+        require(isinstance(manifest["hip_version"], str) and
+                re.fullmatch(r"10\.1(?:\.[A-Za-z0-9.+_-]+)?", manifest["hip_version"]),
+                "unexpected native HIP version")
+        if build_identity is not None:
+            require(manifest["compiler_sha256"] == build_identity["compiler_sha256"] and
+                    manifest["build_input_manifest_sha256"] == build_identity["manifest_sha256"],
+                    "native compiler or input manifest identity mismatch")
         with z.open(files[lib]) as stream:
             header = stream.read(64)
         import struct
@@ -480,6 +495,8 @@ def verify_candidate(path, work, plan=None, plan_sha=None):
                 hashlib.sha256(z.read(files[lib])).hexdigest() == manifest["library_sha256"],
                 "native identity mismatch")
     native = stage1.native_links(path, work)
+    require(isinstance(manifest["needed"], list) and manifest["needed"] == native["needed"],
+            "native ELF dependency declaration differs")
     require(native["elf_count"] == 1 and not native["cuda_needed"] and any(re.match(
         r"lib(?:torch_hip|c10_hip|amdhip64)(?:[_.-]|$)", n) for n in native["needed"]),
         "ROCm linkage review blocked")
@@ -488,7 +505,11 @@ def verify_candidate(path, work, plan=None, plan_sha=None):
             "artifact_sha256": archives.sha(path), "size": path.stat().st_size,
             "metadata": {k: details[k] for k in archives.FIELDS},
             "native_links": native, "source_plan_matched": plan is not None,
-            "native_abi_qualified": False}
+            "build_identity_matched": build_identity is not None,
+            "compiler_sha256": manifest["compiler_sha256"],
+            "build_input_manifest_sha256": manifest["build_input_manifest_sha256"],
+            "hip_version": manifest["hip_version"], "cxx11abi": manifest["cxx11abi"],
+            "library_sha256": manifest["library_sha256"], "native_abi_qualified": False}
 
 
 def main():
@@ -501,6 +522,8 @@ def main():
     p.add_argument("--wheel", type=Path, required=True)
     p.add_argument("--plan", type=Path, required=True)
     p.add_argument("--plan-sha256", required=True)
+    p.add_argument("--build-input-manifest-sha256", required=True)
+    p.add_argument("--compiler-sha256", required=True)
     args = parser.parse_args()
     os.umask(0o077)
     if args.command == "prepare":
@@ -511,7 +534,11 @@ def main():
             require(args.plan.stat().st_size <= 1024**2 and archives.sha(args.plan) ==
                     args.plan_sha256, "source plan digest mismatch")
             plan = json.loads(args.plan.read_text(), object_pairs_hook=lock.unique_object)
-            result = verify_candidate(args.wheel, Path(temp), plan, args.plan_sha256)
+            require(lock.SHA.fullmatch(args.build_input_manifest_sha256) and
+                    lock.SHA.fullmatch(args.compiler_sha256), "invalid expected build digest")
+            result = verify_candidate(args.wheel, Path(temp), plan, args.plan_sha256,
+                                      {"compiler_sha256": args.compiler_sha256,
+                                       "manifest_sha256": args.build_input_manifest_sha256})
     print(json.dumps(result, sort_keys=True))
 
 

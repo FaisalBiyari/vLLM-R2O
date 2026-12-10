@@ -64,7 +64,9 @@ physical qualification still require later testing.
    python3 tools/r2o_stage1_native.py verify \
        --wheel "$BUILT_WHEEL" \
        --plan "$NEW_RECIPE/r2o-source-plan.json" \
-       --plan-sha256 "$SOURCE_PLAN_SHA"
+       --plan-sha256 "$SOURCE_PLAN_SHA" \
+       --build-input-manifest-sha256 "$INPUT_MANIFEST_SHA" \
+       --compiler-sha256 "$CXX_SHA"
    ```
 
    Privately retain verified wheel, manifests, source plan and complete
