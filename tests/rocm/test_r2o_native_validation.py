@@ -296,3 +296,60 @@ def test_wvsplitk_cross_device(device):
     b = torch.ones((2, 128), dtype=a.dtype, device="cuda:1")
     with pytest.raises(RuntimeError, match="same CUDA/HIP device"):
         torch.ops._rocm_C.wvSplitK(a, b, None, 4)
+
+
+@pytest.mark.parametrize("case,match", [
+    ("mismatched_k", "matching 2D"),
+    ("zero_k", "invalid shape"),
+    ("k_tail", "invalid shape"),
+    ("m_tail", "invalid shape"),
+    ("batch", "invalid shape"),
+    ("tile", "invalid shape"),
+    ("large_k", "invalid shape"),
+    ("weight_alignment", "unaligned"),
+    ("activation_alignment", "unaligned"),
+    ("noncontiguous", "unaligned"),
+    ("dtype", "matching fp16/bf16"),
+    ("cpu", "same CUDA/HIP device"),
+])
+def test_llmm1_raw_boundary(device, case, match):
+    a = torch.ones((64, 128), dtype=torch.float16, device=device)
+    b = torch.ones((1, 128), dtype=a.dtype, device=device)
+    tile = 4
+    if case == "mismatched_k":
+        b = b[:, :64].contiguous()
+    elif case == "zero_k":
+        a, b = a[:, :0], b[:, :0]
+    elif case == "k_tail":
+        a, b = a[:, :127].contiguous(), b[:, :127].contiguous()
+    elif case == "m_tail":
+        a = a[:63]
+    elif case == "batch":
+        b = b.expand(2, 128).contiguous()
+    elif case == "tile":
+        tile = 3
+    elif case == "large_k":
+        a = torch.ones((64, 8200), dtype=a.dtype, device=device)
+        b = torch.ones((1, 8200), dtype=a.dtype, device=device)
+    elif case == "weight_alignment":
+        a = torch.ones(a.numel()+1, dtype=a.dtype, device=device)[1:].view_as(a)
+    elif case == "activation_alignment":
+        b = torch.ones(b.numel()+1, dtype=b.dtype, device=device)[1:].view_as(b)
+    elif case == "noncontiguous":
+        a = a.t().contiguous().t()
+    elif case == "dtype":
+        b = b.float()
+    elif case == "cpu":
+        a = a.cpu()
+    with pytest.raises(RuntimeError, match=match):
+        torch.ops._rocm_C.LLMM1(a, b, tile)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("k,tile", [(8, 2), (128, 16), (8192, 4)])
+def test_llmm1_raw_boundary_known_answer(device, dtype, k, tile):
+    a = torch.ones((32, k), dtype=dtype, device=device)
+    b = torch.ones((1, k), dtype=dtype, device=device)
+    out = torch.ops._rocm_C.LLMM1(a, b, tile)
+    torch.cuda.synchronize(device)
+    torch.testing.assert_close(out, torch.full_like(out, k), atol=0, rtol=0)

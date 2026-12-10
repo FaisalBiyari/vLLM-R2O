@@ -345,3 +345,32 @@ def test_skinny_vector_load_guards(xptr, wptr, contig, elems, alignment, expecte
     w = SimpleNamespace(is_contiguous=lambda: True, data_ptr=lambda: wptr,
                         numel=lambda: 100)
     assert ns["_skinny_vector_layout_permits"](x, w, alignment) is expected
+
+
+def test_native_skinny_shape_arithmetic_without_gpu(tmp_path):
+    compiler = shutil.which("g++")
+    assert compiler is not None
+    src = tmp_path / "shape.cpp"
+    src.write_text(
+        '#include "csrc/rocm/r2o_skinny_shape.h"\n'
+        'using namespace vllm::rocm;\n'
+        'int main() {\n'
+        '  if (!llmm1_shape_valid(64,8192,1,4)) return 1;\n'
+        '  if (llmm1_shape_valid(63,128,1,4) || llmm1_shape_valid(64,0,1,4) ||\n'
+        '      llmm1_shape_valid(64,129,1,4) || llmm1_shape_valid(64,8200,1,4) ||\n'
+        '      llmm1_shape_valid(64,128,2,4) || llmm1_shape_valid(64,128,1,0) ||\n'
+        '      llmm1_shape_valid(2147483644LL,8192,1,4)) return 2;\n'
+        '  if (!wvsplitkrc_shape_valid(16,64,1024,4,110)) return 3;\n'
+        '  if (wvsplitkrc_shape_valid(1,64,1024,4,110) ||\n'
+        '      wvsplitkrc_shape_valid(129,64,1024,4,110) ||\n'
+        '      wvsplitkrc_shape_valid(16,65,1024,4,110) ||\n'
+        '      wvsplitkrc_shape_valid(16,64,1023,4,110) ||\n'
+        '      wvsplitkrc_shape_valid(16,64,1024,0,110) ||\n'
+        '      wvsplitkrc_shape_valid(16,64,1024,111,110) ||\n'
+        '      wvsplitkrc_shape_valid(16,2147483632LL,1024,4,110)) return 4;\n'
+        '  return 0; }\n'
+    )
+    binary = tmp_path / "shape"
+    subprocess.run([compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                    "-I", str(ROOT), str(src), "-o", str(binary)], check=True)
+    subprocess.run([str(binary)], check=True)
