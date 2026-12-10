@@ -36,6 +36,8 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - name: Scan local reachable history and exact tracked blobs
+        env:
+          R2O_PRIVATE_REPOSITORY: ${{ github.event.repository.private }}
         run: |
           test "$(id -u)" != 0
           /usr/bin/python3 -I -B tools/r2o_hosted_source_audit.py --repo "$GITHUB_WORKSPACE" --revision "$GITHUB_SHA" --scanner "$RUNNER_TEMP/r2o-scanner/gitleaks" --output "$RUNNER_TEMP/r2o-source-audit.json"

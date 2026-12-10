@@ -90,3 +90,41 @@ def test_origin_classification_counts_only(tmp_path):
     assert audit.history_origins(commits, {"a"}, {"a", "b"}) == {
         "reachable_from_upstream_base": 1, "outside_upstream_base_history": 2,
         "unclassified": 2}
+
+
+def test_private_locator_allowlist_and_history_exact_path(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    env = audit.isolated_env(tmp_path)
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(repo), *args], env=env)
+    git("init", "-q")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "fixture@example.invalid")
+    (repo / "fixture.py").write_text("synthetic example\n")
+    git("add", ".")
+    git("commit", "-qm", "fixture")
+    rev = git("rev-parse", "HEAD").decode().strip()
+    blob = git("rev-parse", "HEAD:fixture.py").decode().strip()
+    row = {"File": "fixture.py", "Commit": rev, "RuleID": "generic-api-key",
+           "StartLine": 1, "EndLine": 1, "Secret": "fixture-data",
+           "Match": "private example", "Author": "fixture"}
+    candidate = {"fixture.py": ("100644", blob)}
+    loc = audit.private_locators(repo, env, rev, tmp_path / "source", [row], [row],
+                                 {}, candidate, set(), {rev})
+    expected = {"commit": rev, "blob": blob, "rule": "generic-api-key",
+                "first_line": 1, "last_line": 1}
+    assert loc == {"current": [expected], "history": [expected],
+                   "current_unlocated": 0, "history_unlocated": 0}
+    assert "fixture" not in json.dumps(loc)
+    for change in ({"RuleID": "bad\nvalue"}, {"StartLine": True},
+                   {"EndLine": 0}, {"File": "../fixture.py"},
+                   {"File": ":(glob)*"}):
+        bad = {**row, **change}
+        loc = audit.private_locators(repo, env, rev, tmp_path / "source", [bad], [bad],
+                                     {}, candidate, set(), {rev})
+        assert loc == {"current": [], "history": [],
+                       "current_unlocated": 1, "history_unlocated": 1}
+    assert audit.private_locators(repo, env, rev, tmp_path / "source", [row], [row],
+                                  candidate, candidate, {rev}, {rev}) == {
+        "current": [], "history": [], "current_unlocated": 0, "history_unlocated": 0}

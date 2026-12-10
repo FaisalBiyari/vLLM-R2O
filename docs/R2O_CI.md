@@ -71,7 +71,11 @@ upstream-base blob identity (current tree) or commit reachability (history).
 Changed/new paths and commits outside the base history require private review;
 these categories do not establish who introduced a finding, whether it is
 real or whether it is safe. Raw matches, filenames, refs, scanner logs
-and file inventory are not uploaded. A successful workflow can report
+and file inventory are not uploaded. While GitHub reports the repository
+as private, the report additionally includes restricted review locators
+(commit/blob IDs, scanner rule and numeric line ranges) for fork-difference
+findings only. Never publish that private locator artifact. For public
+repositories or a missing privacy flag, only counts/digests are emitted. A successful workflow can report
 TRIAGE_REQUIRED; NO_MATCHES_OBSERVED is not proof of no secrets.
 The report explicitly sets release_qualification to NOT_ESTABLISHED.
 

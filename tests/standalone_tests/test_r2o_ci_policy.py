@@ -181,6 +181,7 @@ class PolicyTests(unittest.TestCase):
             ("contents: read", "contents: write"),
             ("ubuntu-24.04", "self-hosted"),
             ("fetch-depth: 0", "fetch-depth: 1"),
+            ("R2O_PRIVATE_REPOSITORY: ${{ github.event.repository.private }}", "R2O_PRIVATE_REPOSITORY: true"),
             ("persist-credentials: false", "persist-credentials: true"),
             ("sha256sum --check --status", "true"),
             ("workflow_dispatch:", "pull_request:"),

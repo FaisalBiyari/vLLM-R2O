@@ -126,32 +126,91 @@ def history_origins(findings, base_commits, reachable_commits):
     return result
 
 
+def source_path(row, candidate, source):
+    value = row.get("File")
+    if not isinstance(value, str) or not value or "\x00" in value:
+        return None
+    path = Path(value)
+    candidates = set()
+    if not path.is_absolute() and ".." not in path.parts:
+        candidates.add(path.as_posix())
+        if path.parts and path.parts[0] == source.name:
+            candidates.add(Path(*path.parts[1:]).as_posix())
+    elif path.is_absolute() and ".." not in path.parts and path.is_relative_to(source):
+        candidates.add(path.relative_to(source).as_posix())
+    matched = candidates.intersection(candidate)
+    return matched.pop() if len(matched) == 1 else None
+
+
 def source_origins(findings, base, candidate, source):
     result = {"unchanged_at_upstream_base": 0,
               "different_or_new_path": 0, "unclassified": 0}
     for row in findings:
-        value = row.get("File")
-        if not isinstance(value, str) or not value or "\x00" in value:
+        name = source_path(row, candidate, source)
+        if name is None:
             result["unclassified"] += 1
-            continue
-        path = Path(value)
-        candidates = set()
-        if not path.is_absolute() and ".." not in path.parts:
-            candidates.add(path.as_posix())
-            # Gitleaks may return a path relative to its working directory.
-            if path.parts and path.parts[0] == source.name:
-                candidates.add(Path(*path.parts[1:]).as_posix())
-        elif path.is_absolute() and ".." not in path.parts and path.is_relative_to(source):
-            candidates.add(path.relative_to(source).as_posix())
-        matched = candidates.intersection(candidate)
-        if len(matched) != 1:
-            result["unclassified"] += 1
-            continue
-        name = matched.pop()
-        if candidate[name] == base.get(name):
+        elif candidate[name] == base.get(name):
             result["unchanged_at_upstream_base"] += 1
         else:
             result["different_or_new_path"] += 1
+    return result
+
+
+def safe_locator(row, commit, blob):
+    """Allowlist scanner-generated rule IDs, Git IDs and line numbers only."""
+    rule = row.get("RuleID")
+    first, last = row.get("StartLine"), row.get("EndLine")
+    if not (isinstance(rule, str) and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,79}", rule)
+            and isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit)
+            and isinstance(blob, str) and re.fullmatch(r"[0-9a-f]{40}", blob)
+            and type(first) is int and type(last) is int
+            and 1 <= first <= last <= 100_000_000):
+        return None
+    return {"commit": commit, "blob": blob, "rule": rule,
+            "first_line": first, "last_line": last}
+
+
+def historical_blob(repo, env, commit, row):
+    name = row.get("File")
+    if (not isinstance(name, str) or not name or "\x00" in name
+            or name.startswith("/") or any(p in ("", ".", "..", ".git") for p in name.split("/"))):
+        return None
+    raw = git(repo, env, "ls-tree", "-r", "-z", commit, "--", ":(literal)" + name)
+    entries = raw.split(b"\0")
+    if len(entries) != 2 or not entries[0]:
+        return None
+    meta, path = entries[0].split(b"\t", 1)
+    mode, kind, oid = meta.decode("ascii").split()
+    if kind != "blob" or os.fsdecode(path) != name:
+        return None
+    return oid
+
+
+def private_locators(repo, env, revision, source, current_rows, history_rows,
+                     base, candidate, base_commits, reachable):
+    """Prioritize fork differences, without exporting names or secret material."""
+    result = {"current": [], "history": [], "current_unlocated": 0,
+              "history_unlocated": 0}
+    for row in current_rows:
+        name = source_path(row, candidate, source)
+        if name is not None and candidate[name] == base.get(name):
+            continue
+        locator = safe_locator(row, revision, candidate[name][1]) if name is not None else None
+        if locator is None:
+            result["current_unlocated"] += 1
+        else:
+            result["current"].append(locator)
+    for row in history_rows:
+        commit = row.get("Commit")
+        if isinstance(commit, str) and commit in base_commits:
+            continue
+        blob = (historical_blob(repo, env, commit, row)
+                if isinstance(commit, str) and commit in reachable else None)
+        locator = safe_locator(row, commit, blob)
+        if locator is None:
+            result["history_unlocated"] += 1
+        else:
+            result["history"].append(locator)
     return result
 
 
@@ -206,7 +265,7 @@ def run(repo, revision, scanner, output, work):
     require(refs == git(repo, env, "for-each-ref", "--format=%(refname) %(objectname)"),
             "refs changed during audit")
     payload = {
-        "schema": 2, "upstream_base": BASE,
+        "schema": 3, "upstream_base": BASE,
         "scope": "hosted_checkout_reachable_history_and_candidate_tree",
         "revision": revision, "tree": tree, "scanner": "gitleaks",
         "scanner_version": VERSION,
@@ -225,6 +284,12 @@ def run(repo, revision, scanner, output, work):
         "scan_status": "TRIAGE_REQUIRED" if history or source else "NO_MATCHES_OBSERVED",
         "release_qualification": "NOT_ESTABLISHED",
     }
+    # Never emit locators in a public repository. The workflow sets this
+    # from GitHub's repository privacy flag; missing/unknown means disabled.
+    if os.environ.get("R2O_PRIVATE_REPOSITORY") == "true":
+        payload["private_review_locators"] = private_locators(
+            repo, env, revision, work / "source", source, history,
+            upstream_files, candidate_files, upstream, reachable)
     with output.open("x") as handle:
         json.dump(payload, handle, indent=2, sort_keys=True)
         handle.write("\n")
