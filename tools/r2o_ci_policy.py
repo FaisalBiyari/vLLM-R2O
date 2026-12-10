@@ -531,6 +531,8 @@ on:
       - 'tools/r2o_setuptools_research.py'
       - 'tools/r2o_stage1_research.py'
       - 'tools/r2o_stage1_cpu.py'
+      - 'tools/r2o_stage1_native.py'
+      - 'tools/r2o_stage1_followup.py'
 
 permissions:
   contents: read
@@ -587,6 +589,7 @@ jobs:
             ${{ runner.temp }}/r2o-research-archives/setuptools-research.json
             ${{ runner.temp }}/r2o-research-archives/stage1-remediation.json
             ${{ runner.temp }}/r2o-research-archives/stage1-cpu.json
+            ${{ runner.temp }}/r2o-research-archives/stage1-followup.json
           if-no-files-found: error
           retention-days: 30
           include-hidden-files: false

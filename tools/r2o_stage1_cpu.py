@@ -10,6 +10,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -312,27 +313,30 @@ def sandbox_command(inputs, writable):
             "PIP_CONFIG_FILE", "/dev/null", "--setenv", "PIP_DISABLE_PIP_VERSION_CHECK", "1"]
 
 
-def docker_command(prefix, inputs, writable, name):
+def docker_command(prefix, inputs, writable, name, profile="cpu"):
     """No privileged mode, host namespace, credentials or daemon socket in guest."""
     require(inputs.is_absolute() and writable.is_absolute() and
             "," not in str(inputs) and "," not in str(writable) and
             not inputs.is_symlink() and not writable.is_symlink(),
             "invalid research mount")
+    require(profile in ("cpu", "metadata"), "unknown sandbox resource profile")
+    memory, pids = ("4g", "192") if profile == "metadata" else ("768m", "96")
     return [*prefix, "run", "--rm", "--name", name, "--pull=never",
             "--platform=linux/amd64", "--network=none", "--read-only",
             "--user", f"{os.getuid()}:{os.getgid()}", "--cap-drop=ALL",
-            "--security-opt=no-new-privileges", "--pids-limit=96",
-            "--memory=768m", "--cpus=2", "--ipc=none",
+            "--security-opt=no-new-privileges", "--pids-limit=" + pids,
+            "--memory=" + memory, "--cpus=2", "--ipc=none",
             "--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=64m",
             "--mount", f"type=bind,src={inputs},dst=/inputs,readonly",
             "--mount", f"type=bind,src={writable},dst=/work",
             "--workdir=/work", "--env=HOME=/work/home", "--env=LC_ALL=C.UTF-8",
             "--env=SOURCE_DATE_EPOCH=1700000000", "--env=PIP_CONFIG_FILE=/dev/null",
             "--env=PIP_DISABLE_PIP_VERSION_CHECK=1",
+            *(["--env=TMPDIR=/work/tmp"] if profile == "metadata" else []),
             "--entrypoint=/usr/local/bin/python3", DOCKER_IMAGE]
 
 
-def isolated_runner(inputs, writable):
+def isolated_runner(inputs, writable, profile="cpu"):
     """Try namespaces first, then a separately pinned restricted OCI container.
 
     Failure of either isolation preflight never authorizes host execution.
@@ -360,7 +364,7 @@ def isolated_runner(inputs, writable):
         return call([*sandbox_command(inputs, writable), "/usr/bin/python3", *args], timeout)
 
     try:
-        code = bwrap_run(preflight, 20)
+        code = bwrap_run(preflight, 20) if profile == "cpu" else None
         if code == 0:
             return bwrap_run, {"sandbox": "bubblewrap", "network_isolated": True}
     except (OSError, subprocess.SubprocessError):
@@ -390,7 +394,7 @@ def isolated_runner(inputs, writable):
         def docker_run(args, timeout):
             name = "r2o-cpu-" + uuid.uuid4().hex
             try:
-                return call([*docker_command(prefix, inputs, writable, name), *args], timeout)
+                return call([*docker_command(prefix, inputs, writable, name, profile), *args], timeout)
             except subprocess.TimeoutExpired:
                 # A killed CLI does not guarantee the daemon stopped the
                 # container. Remove only our unpredictable invocation name.
@@ -692,7 +696,7 @@ build_meta.build_wheel("/work/out")
 '''
 
 
-def selector_research(graphs, source, catalog, env, work):
+def selector_research(graphs, source, catalog, env, work, retain=None):
     row = graphs["torch_matched"]["rocm"]
     path = work / row["file"]
     try:
@@ -772,6 +776,13 @@ def selector_research(graphs, source, catalog, env, work):
         b["status"] == "SELECTOR_RESEARCH_WHEEL_BUILT" for b in builds)
         and builds[0]["wheel_sha256"] == builds[1]["wheel_sha256"]
         and all(all(b["fixed_graph_metadata_checks"].values()) for b in builds))
+    if reproducible and retain is not None:
+        retain.mkdir(mode=0o700)
+        candidate = work / "selector-build-0" / "out" / builds[0]["filename"]
+        target = retain / candidate.name
+        require(archives.sha(candidate) == builds[0]["wheel_sha256"], "selector output changed")
+        shutil.copyfile(candidate, target)
+        require(archives.sha(target) == builds[0]["wheel_sha256"], "retained selector changed")
     return {"status": "REPRODUCIBLE_RESEARCH_WHEEL_NOT_APPROVED" if reproducible
             else "SELECTOR_BUILD_REVIEW_REQUIRED", "source_review": review, "builds": builds,
             "build_input_sha256": {n: r["artifact_sha256"] for n, r in sorted(subset.items())},
@@ -803,9 +814,28 @@ def main():
         except ERRORS:
             cpu = [{"status": "CPU_RESEARCH_BLOCKED"}]
         try:
-            selector = selector_research(graphs, args.source, catalog, env, work)
+            selector = selector_research(graphs, args.source, catalog, env, work,
+                                         retain=work / "retained-selector")
         except ERRORS:
             selector = {"status": "SELECTOR_RESEARCH_BLOCKED"}
+        from r2o_stage1_followup import run_followup
+        try:
+            retained = work / "retained-selector" / "rocm-10.1.0-py3-none-any.whl"
+            followup = run_followup(graphs, args.source, args.revision,
+                                    closure.Catalog(work, env, list(sys_tags())), env, work,
+                                    retained if retained.is_file() else None)
+        except ERRORS as exc:
+            followup = {"approval": "NOT_APPROVED", "status": "FOLLOWUP_RESEARCH_BLOCKED",
+                        "error_kind": type(exc).__name__}
+        with (args.output.parent / "stage1-followup.json").open("x") as stream:
+            json.dump(followup, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+        print(json.dumps({"stage1_followup": {**{k: v for k, v in followup.items()
+                                                if k not in ("closures", "advisories")},
+                          "closures": {scope: {k: v for k, v in data.items()
+                                               if k not in ("artifacts", "research_root_requirements")}
+                                       for scope, data in followup.get("closures", {}).items()}}},
+                         sort_keys=True))
         report = {"schema": 1, "revision": args.revision, "approval": "NOT_APPROVED",
                   "frozen_closure_sha256": csha, "ffi": matrix, "setuptools_cpu": cpu,
                   "selector_build": selector,

@@ -262,3 +262,44 @@ def test_stage1_generated_diagnostic_is_inert_and_bounded():
     assert report["template_prefix_git_blob"] == stage1.git_blob(base)
     assert base64.b64decode(report["public_trailer_base64"]) == trailer
     assert "::error::" not in report["public_trailer_base64"]
+
+
+import r2o_stage1_followup as stage1_followup
+
+
+def test_stage1_research_replacement_roots_are_narrow():
+    roots = [Requirement("setuptools" + cap) for cap in sorted(mod.ROOT_CAPS)]
+    roots += [Requirement("apache-tvm-ffi==0.1.11"), Requirement("tilelang==0.1.10")]
+    updated = stage1_followup.patched_roots(roots, mod.closure.default_environment())
+    assert [str(r) for r in updated] == ["setuptools==84.1.0"] * 3 + [
+        "apache-tvm-ffi==0.1.16", "tilelang==0.1.10"]
+    with pytest.raises(ValueError, match="unexpected setuptools"):
+        stage1_followup.patched_roots(roots + [Requirement("setuptools<85")],
+                                       mod.closure.default_environment())
+
+
+def test_stage1_metadata_probe_does_not_waive_compiler_edge():
+    roots = stage1_followup.metadata_build_roots("84.1.0")
+    assert any(str(r) == "triton==" + mod.closure.MATCHED for r in roots)
+    assert any(str(r) == "setuptools==84.1.0" for r in roots)
+    assert "prepare_metadata_for_build_wheel" in stage1_followup.METADATA_PROBE
+    assert "build_meta.build_wheel" not in stage1_followup.METADATA_PROBE
+    compile(stage1_followup.METADATA_PROBE, "metadata-probe.py", "exec")
+
+
+def test_stage1_metadata_probe_requires_actual_selector(tmp_path):
+    result = stage1_followup.vllm_metadata_probe(
+        {}, {}, None, tmp_path, "a" * 40, {}, tmp_path)
+    assert result == {"status": "BLOCKED_SELECTOR_WHEEL_REQUIRED",
+                      "actual_setup_executed": False}
+
+
+def test_stage1_metadata_container_has_bounded_resources(tmp_path):
+    cmd = stage1_cpu.docker_command(["docker"], tmp_path / "inputs",
+                                    tmp_path / "work", "fixture", "metadata")
+    assert "--memory=4g" in cmd and "--pids-limit=192" in cmd
+    assert "--env=TMPDIR=/work/tmp" in cmd
+    assert "--network=none" in cmd and "--read-only" in cmd
+    with pytest.raises(ValueError, match="unknown sandbox"):
+        stage1_cpu.docker_command(["docker"], tmp_path / "inputs",
+                                  tmp_path / "work", "fixture", "unbounded")
