@@ -258,3 +258,20 @@ Review again after every source/ref/asset change and run on the final
 immutable candidate; passing a previous commit is not publication approval.
 Do not make the repository public or release anything until the owner has
 accepted all Correction 12–15 gates.
+
+### Targeted preliminary review (Phase 18)
+
+The private hosted scan of 5707a50917499559eda5357869bc8852fa752752
+reported 55 current-tree and 121 history matches. Six findings in
+modified/new current-tree paths were reviewed against exact upstream
+lines; all six were noncredential Buildkite step identifiers. All 38
+history findings outside the pinned base were in one imported root
+snapshot; targeted review identified CI step identifiers, test fixtures,
+code expressions and a documented local authentication example. No
+R2O-specific credential was identified in that targeted review. These
+observations are not a complete secret or privacy disposition: review
+the inherited findings, complete mirror/ref and historical-asset scan,
+private infrastructure details and actual candidate anew. No scanner
+rules or findings were suppressed. Private locator-containing logs and
+artifacts must be retained privately or removed from hosted history
+before any public visibility change, subject to the owner's review.

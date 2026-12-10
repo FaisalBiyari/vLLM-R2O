@@ -334,7 +334,7 @@ jobs:
   inventory:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 35
     steps:
       - name: Install trusted metadata parser from signed Ubuntu repository
         run: |
@@ -345,11 +345,11 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 1
-      - name: Observe exact publisher pins without package installation
+      - name: Observe and inspect bounded publisher artifacts without package installation
         run: |
           test "$(id -u)" != 0
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          /usr/bin/python3 -I -B tools/r2o_dependency_inventory.py --revision "$GITHUB_SHA" --output "$RUNNER_TEMP/r2o-dependency-inventory.json"
+          /usr/bin/python3 -I -B tools/r2o_dependency_inventory.py --probe --revision "$GITHUB_SHA" --output "$RUNNER_TEMP/r2o-dependency-inventory.json"
       - name: Upload unapproved publisher inventory
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:

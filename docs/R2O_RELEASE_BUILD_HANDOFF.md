@@ -66,12 +66,21 @@ generated wheel and hash. No sdist is accepted by the end-user installer.
 The read-only [dependency inventory workflow](../.github/workflows/r2o-dependency-inventory.yml)
 observes the fixed historical pins on separate official AMD core/framework
 and PyPI indexes, including the core/libraries/devel/gfx1030 SDK packages.
-No package is downloaded, installed, built, imported or approved. The
+The inventory-only mode downloads no package. The optional bounded
+artifact probe downloads unambiguous candidates privately, checks the
+publisher digest when available, computes observed SHA-256, validates
+wheel identity/WHEEL/RECORD and reads dependency metadata without
+installing, importing or executing any package. The selector tarball
+is inspected as inert data; its source and build-file digests are
+recorded, not a built wheel. The probe has explicit per-artifact and
+total byte caps; oversized or unavailable packages remain unresolved.
+Observed digests from HTTPS without publisher hashes are not independent
+supplier authorization. No probe result can approve the lock. The
 report records exact matching CPython 3.12 Linux x86_64 candidates,
 index-provided hashes when present and index-document digests. Network or
 metadata rejection is distinct from an absent exact pin. A selector sdist
 is explicitly not an installation wheel. It does not resolve transitive
-dependencies, verify bytes, attest publisher identity or approve any
+dependencies, verify a complete wheelhouse, attest publisher identity or approve any
 substitution. The output is NOT_APPROVED and must not be renamed as the
 release lock. Review actual artifact bytes and complete the steps below.
 

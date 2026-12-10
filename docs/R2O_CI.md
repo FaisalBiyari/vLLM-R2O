@@ -86,6 +86,18 @@ maintainer's fresh mirror and complete privacy/license/SBOM review.
 Follow [the release audit](R2O_PUBLIC_RELEASE_AUDIT.md) for the mandatory
 final gate.
 
+### Publisher inventory and bounded read-only probe (Phase 19)
+
+The main-only [dependency inventory workflow](../.github/workflows/r2o-dependency-inventory.yml)
+observes the exact requested pins for the approved-profile candidate on
+separate official publisher indexes, not a package-index resolver. Its
+optional bounded artifact inspection computes observed hashes, validates
+wheel RECORD and metadata, and inspects the selector sdist without
+building it. No downloaded artifact is installed, executed, uploaded,
+or approved. See [release build handoff](R2O_RELEASE_BUILD_HANDOFF.md)
+for the scope and remaining independent supplier, dependency closure
+and build gates.
+
 ## Run the dependency-light CPU gate
 
 Use a clean checkout on the exact reviewed commit, an unprivileged Linux

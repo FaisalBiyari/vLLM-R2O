@@ -76,3 +76,61 @@ def test_only_approved_pin_publishers_and_explicit_unavailable_status():
     assert not report["artifact_bytes_verified"] and not report["dependency_closure_verified"]
     assert set(r["name"] for r in report["packages"]) == set(module.PINS) | set(module.SDK_PACKAGES)
     assert all(r["status"] == "INDEX_UNAVAILABLE_OR_REJECTED" for r in report["packages"])
+
+
+def test_metadata_requirements_rejects_direct_urls_and_records_normalized():
+    from email.parser import BytesParser
+    message = BytesParser().parsebytes(
+        b"Requires-Dist: torch==2.13.0+rocm10.1.0\n"
+        b"Requires-Dist: packaging>=24; python_version >= '3.12'\n\n")
+    rows = module.metadata_requirements(message)
+    assert [row["name"] for row in rows] == ["packaging", "torch"]
+    assert rows[1]["specifier"] == "==2.13.0+rocm10.1.0"
+    bad = BytesParser().parsebytes(b"Requires-Dist: pkg @ https://example.invalid/a.whl\n\n")
+    with pytest.raises(ValueError, match="direct URL"):
+        module.metadata_requirements(bad)
+
+
+def test_selector_inspects_only_regular_members_and_never_builds(tmp_path):
+    import io
+    import tarfile
+    path = tmp_path / "rocm-10.1.0.tar.gz"
+    files = {"rocm-10.1.0/PKG-INFO": b"Metadata-Version: 2.4\nName: rocm\nVersion: 10.1.0\n\n",
+             "rocm-10.1.0/setup.py": b"raise RuntimeError('must not execute')\n"}
+    def write(extra=None):
+        with tarfile.open(path, "w:gz") as archive:
+            for name, data in files.items():
+                member = tarfile.TarInfo(name)
+                member.size = len(data)
+                archive.addfile(member, io.BytesIO(data))
+            if extra is not None:
+                archive.addfile(extra)
+    write()
+    result = module.selector_review(path)
+    assert result["status"] == "SELECTOR_INSPECTED_NOT_BUILT"
+    assert result["member_count"] == 2
+    assert "setup.py" in result["build_file_sha256"]
+    symlink = tarfile.TarInfo("rocm-10.1.0/link")
+    symlink.type = tarfile.SYMTYPE
+    symlink.linkname = "/outside"
+    for extra in (symlink, tarfile.TarInfo("../outside"), tarfile.TarInfo("rocm-10.1.0/setup.py")):
+        write(extra)
+        with pytest.raises(ValueError):
+            module.selector_review(path)
+
+
+def test_probe_never_fabricates_approval_or_reuses_ambiguous_candidates(tmp_path):
+    with patch.object(module.sys, "version_info", (3, 12)), \
+            patch.object(module.platform, "machine", return_value="x86_64"), \
+            patch.object(module, "sys_tags", return_value=TAGS), \
+            patch.object(module, "read_index", side_effect=OSError):
+        result = module.inventory("a" * 40)
+    row = next(row for row in result["packages"] if row["name"] == "wheel")
+    row["candidates"] = [{"file": "wheel-fixture.whl", "kind": "wheel"}]
+    with patch.object(module, "download_artifact", side_effect=module.ProbeLimit) as download:
+        module.probe(result, tmp_path)
+    assert download.call_count == 1
+    assert row["probe"]["status"] == "SIZE_LIMIT"
+    assert result["probe_approval"] == "NOT_APPROVED"
+    assert all(row["probe"]["status"] != "WHEEL_RECORD_VERIFIED_NOT_APPROVED"
+               for row in result["packages"])
