@@ -863,7 +863,8 @@ def main():
             json.dump(followup, stream, indent=2, sort_keys=True)
             stream.write("\n")
         print(json.dumps({"stage1_followup": {**{k: v for k, v in followup.items()
-                                                if k not in ("closures", "advisories", "native_build_inputs", "os_advisory_screen", "native_compile")},
+                                                if k not in ("closures", "advisories", "native_build_inputs", "full_vllm_build_inputs", "os_advisory_screen", "native_compile")},
+                          "full_vllm_build_input_count": len(followup.get("full_vllm_build_inputs", {}).get("artifacts", [])),
                           "native_compile": {**{k: v for k, v in followup.get("native_compile", {}).items()
                                                   if k != "elf_inventory"},
                                              "elf_inventory": {k: v for k, v in followup.get("native_compile", {}).get("elf_inventory", {}).items()

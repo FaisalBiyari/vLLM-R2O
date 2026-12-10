@@ -462,3 +462,20 @@ def test_stage1_native_pair_requires_same_wheel_and_toolchain():
     second["toolchain"]["compiler_sha256"] = "e" * 64
     assert not stage1_followup.native_reproducible(first, second)
     assert not stage1_followup.native_reproducible(first, {"status": "FAILED"})
+
+
+def test_stage1_native_addon_scope_keeps_sdk_without_unneeded_frameworks():
+    roots = {mod.closure.identifier(r)[0]: r for r in stage1_followup.native_addon_roots()}
+    assert str(roots["torch"]) == "torch==2.13.0+rocm10.1.0"
+    assert str(roots["rocm"]) == "rocm[devel,device-gfx1030,libraries]==10.1.0"
+    assert str(roots["triton"]) == "triton==" + mod.closure.MATCHED
+    assert "torchvision" not in roots and "torchaudio" not in roots
+    assert "apache-tvm-ffi" in roots and "setuptools" in roots
+
+
+def test_stage1_disk_budget_uses_one_arm_and_measured_sdk_scratch():
+    gib = 1024**3
+    assert stage1_followup.disk_requirement(4 * gib, 2 * gib) == 7 * gib
+    assert stage1_followup.disk_requirement(4 * gib, 2 * gib, 3 * gib) == 8 * gib
+    with pytest.raises(ValueError, match="invalid storage budget"):
+        stage1_followup.disk_requirement(1, 2)

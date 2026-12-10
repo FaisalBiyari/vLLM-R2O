@@ -322,6 +322,40 @@ def read_metadata_output(writable):
             "raw_metadata_sha256": hashlib.sha256(raw).hexdigest()}
 
 
+def disk_requirement(expanded, largest, sdk_expansion=0):
+    """Sequential arms share immutable inputs and never coexist on disk.
+
+    Wheel archives are already on disk at the check. Allow the entire
+    installed closure, worst single-wheel/SDK scratch, and a GiB reserve.
+    The private tmp and final site directories are on the same filesystem.
+    """
+    require(0 <= largest <= expanded <= MAX_EXPANDED and
+            0 <= sdk_expansion <= 8 * 1024**3, "invalid storage budget")
+    return expanded + max(largest, sdk_expansion) + 1024**3
+
+
+def sdk_expansion_bytes(wheel):
+    """Measure the exact nested development archive without extracting it."""
+    with zipfile.ZipFile(wheel) as z:
+        _, files = closure.lock.archive_inventory(z)
+        nested = [m for name, m in files.items()
+                  if re.fullmatch(r"rocm_sdk_devel/_devel\.tar(?:\.xz|\.gz)?", name)]
+        require(len(nested) <= 1, "ambiguous ROCm SDK development archive")
+        if not nested:
+            return 0
+        total, count = 0, 0
+        with z.open(nested[0]) as stream, tarfile.open(fileobj=stream, mode="r|*") as archive:
+            for member in archive:
+                count += 1
+                require(count <= archives.MAX_MEMBERS and
+                        (member.isfile() or member.isdir() or member.issym() or member.islnk()) and
+                        0 <= member.size <= 8 * 1024**3 - total,
+                        "ROCm SDK development expansion limit")
+                if member.isfile():
+                    total += member.size
+        return total
+
+
 def vllm_metadata_probe(graph, patched, selector, source, revision, env, work):
     if selector is None:
         return {"status": "BLOCKED_SELECTOR_WHEEL_REQUIRED", "actual_setup_executed": False}
@@ -332,6 +366,7 @@ def vllm_metadata_probe(graph, patched, selector, source, revision, env, work):
     (inputs / "metadata_probe.py").write_text(METADATA_PROBE)
     selected = {}
     expanded = 0
+    sizes = {}
     cases = []
     for version, choice in ((graph["setuptools"]["version"], graph["setuptools"]),
                             (cpu.PATCHED, patched)):
@@ -357,10 +392,18 @@ def vllm_metadata_probe(graph, patched, selector, source, revision, env, work):
             require(len(members) <= archives.MAX_MEMBERS and size <= archives.MAX_UNPACKED,
                     "metadata build input expansion limit")
             expanded += size
+            sizes[name] = size
         cpu.verify_wheel(row, path)
-    if expanded > MAX_EXPANDED or shutil.disk_usage(work).free < 2 * expanded + 1024**3:
+    per_arm = [[sizes[r["file"]] for r in rows.values()] for _, rows in cases]
+    installed_peak = max(sum(values) for values in per_arm)
+    largest = max(max(values) for values in per_arm)
+    free = shutil.disk_usage(work).free
+    required = disk_requirement(installed_peak, largest) if installed_peak <= MAX_EXPANDED else None
+    if required is None or free < required:
         return {"status": "HOST_DISK_BUDGET_BLOCKED", "verified_build_wheels": len(selected),
-                "expanded_bytes": expanded, "actual_setup_executed": False}
+                "expanded_bytes": expanded, "per_arm_installed_bytes": installed_peak,
+                "largest_wheel_expanded_bytes": largest, "required_free_bytes": required,
+                "observed_free_bytes": free, "actual_setup_executed": False}
     results = []
     for version, rows in cases:
         writable = work / ("vllm-metadata-" + version)
@@ -414,15 +457,30 @@ def vllm_metadata_probe(graph, patched, selector, source, revision, env, work):
             "explicit_target_before_import": "gfx1030"}
 
 
-def native_build_manifest(graph, env, selector_available):
-    roots = metadata_build_roots(cpu.PATCHED) + [
+def native_addon_roots():
+    # Host-side DLPack compilation does not build vLLM, torchvision or
+    # torchaudio, or execute device kernels. Preserve exact ROCm SDK target
+    # headers/libraries and the real Torch-matched compiler dependency.
+    return [Requirement(raw) for raw in (
+        "setuptools==" + cpu.PATCHED, "wheel==0.48.0", "packaging>=24.2",
+        "torch==" + native.TORCH, "triton==" + closure.MATCHED,
+        "rocm[libraries,devel,device-gfx1030]==10.1.0",
+        "rocm-bootstrap==" + closure.RESEARCH_BOOTSTRAP,
+        "apache-tvm-ffi==" + native.FFI, "pip")]
+
+
+def native_build_manifest(graph, env, selector_available, full=False):
+    roots = (metadata_build_roots(cpu.PATCHED) + [
         Requirement("apache-tvm-ffi==" + native.FFI), Requirement("pip")]
+        if full else native_addon_roots())
     rows = build_input_rows(graph, roots, env)
     unresolved = [] if selector_available else ["rocm"]
     return {"schema": 1, "approval": "NOT_APPROVED",
             "status": "NATIVE_BUILD_INPUT_IDENTITIES_RESEARCH_ONLY" if not unresolved
             else "NATIVE_BUILD_INPUTS_BLOCKED_SELECTOR_REQUIRED",
             "unresolved": unresolved, "compiler_arm": "torch_matched",
+            "scope": "full_vllm_build" if full else "host_dlpack_addon_only",
+            "roots": [str(r) for r in roots],
             "artifacts": [row for name, row in sorted(rows.items()) if name not in unresolved],
             "metadata_closure_validated": True, "native_abi_qualified": False}
 
@@ -732,6 +790,8 @@ def _native_compile_trial(manifest, recipe_report, selector, work, inputs, writa
     require(0 < len(rows) <= 100 and sum(r["size"] for r in rows) <= MAX_INPUT_BYTES,
             "native build input budget")
     expanded = 0
+    largest = 0
+    sdk_expansion = 0
     lines = []
     for row in rows:
         path = wheels / row["file"]
@@ -747,7 +807,10 @@ def _native_compile_trial(manifest, recipe_report, selector, work, inputs, writa
             require(len(members) <= archives.MAX_MEMBERS and size <= archives.MAX_UNPACKED,
                     "native build archive expansion limit")
             expanded += size
+            largest = max(largest, size)
         cpu.verify_wheel(row, path)
+        if row["name"] == "rocm-sdk-devel":
+            sdk_expansion = sdk_expansion_bytes(path)
         extras = "[" + ",".join(row["selected_extras"]) + "]" if row["selected_extras"] else ""
         lines.append(row["name"] + extras + "==" + row["version"] +
                      " --hash=sha256:" + row["artifact_sha256"])
@@ -757,17 +820,20 @@ def _native_compile_trial(manifest, recipe_report, selector, work, inputs, writa
     except ERRORS as exc:
         elf_inventory = {"status": "NATIVE_ELF_INVENTORY_BLOCKED",
                          "error_kind": type(exc).__name__}
-    if shutil.disk_usage(work).free < expanded * 2 + 1024**3:
+    required = disk_requirement(expanded, largest, sdk_expansion)
+    free = shutil.disk_usage(work).free
+    storage = {"expanded_bytes": expanded, "largest_wheel_expanded_bytes": largest,
+               "sdk_nested_expansion_bytes": sdk_expansion,
+               "required_free_bytes": required, "observed_free_bytes": free}
+    if free < required:
         return {"status": "NATIVE_BUILD_DISK_BUDGET_BLOCKED", "verified_input_count": len(rows),
-                "expanded_bytes": expanded, "approval": "NOT_APPROVED",
-                "elf_inventory": elf_inventory}, None
+                **storage, "approval": "NOT_APPROVED", "elf_inventory": elf_inventory}, None
     (inputs / "native-manifest.json").write_text(json.dumps(manifest, sort_keys=True) + "\n")
     (inputs / "native-requirements.txt").write_text("\n".join(lines) + "\n")
     (inputs / "launch.py").write_text(NATIVE_LAUNCH)
     common = {"approval": "NOT_APPROVED", "verified_input_count": len(rows),
               "manifest_sha256": archives.sha(inputs / "native-manifest.json"),
-              "native_abi_qualified": False, "expanded_bytes": expanded,
-              "elf_inventory": elf_inventory}
+              "native_abi_qualified": False, **storage, "elf_inventory": elf_inventory}
     first, row = native_build_attempt(inputs, writable, work, plan, recipe_report, common)
     if row is None:
         return {**common, **first, "builds": [first], "reproducible": False}, None
@@ -934,6 +1000,8 @@ def run_followup(graphs, source, revision, catalog, env, work, selector_path=Non
                                         {"setuptools": patched, stage1.FFI: ffi}, built)
     result["closures"] = reports
     try:
+        result["full_vllm_build_inputs"] = native_build_manifest(
+            selected["torch_matched"], env, built is not None, full=True)
         result["native_build_inputs"] = native_build_manifest(
             selected["torch_matched"], env, built is not None)
     except ERRORS as exc:
