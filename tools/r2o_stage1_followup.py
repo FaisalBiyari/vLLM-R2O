@@ -351,6 +351,19 @@ def vllm_metadata_probe(graph, patched, selector, source, revision, env, work):
             "source_snapshot_sha256": archives.sha(inputs / "source.tar")}
 
 
+def native_build_manifest(graph, env, selector_available):
+    roots = metadata_build_roots(cpu.PATCHED) + [
+        Requirement("apache-tvm-ffi==" + native.FFI), Requirement("pip")]
+    rows = build_input_rows(graph, roots, env)
+    unresolved = [] if selector_available else ["rocm"]
+    return {"schema": 1, "approval": "NOT_APPROVED",
+            "status": "NATIVE_BUILD_INPUT_IDENTITIES_RESEARCH_ONLY" if not unresolved
+            else "NATIVE_BUILD_INPUTS_BLOCKED_SELECTOR_REQUIRED",
+            "unresolved": unresolved, "compiler_arm": "torch_matched",
+            "artifacts": [row for name, row in sorted(rows.items()) if name not in unresolved],
+            "metadata_closure_validated": True, "native_abi_qualified": False}
+
+
 def run_followup(graphs, source, revision, catalog, env, work, selector_path=None):
     # A separate catalog budget for this stage is supplied by the caller.
     result = {"approval": "NOT_APPROVED", "production_pins_changed": False,
@@ -366,8 +379,14 @@ def run_followup(graphs, source, revision, catalog, env, work, selector_path=Non
     selected, reports = research_graphs(graphs, source, env,
                                         {"setuptools": patched, stage1.FFI: ffi}, built)
     result["closures"] = reports
+    result["native_build_inputs"] = native_build_manifest(selected["torch_matched"], env,
+                                                          built is not None)
     result["graph_comparison"] = screen.compare_graphs(
         selected["torch_matched"], selected["historical_simulated_exception"])
+    result["graph_comparison"]["both_metadata_comparators_present"] = True
+    result["graph_comparison"]["both_graphs_resolved"] = not any(
+        r["unresolved"] for r in reports.values())
+    result["graph_comparison"]["both_artifact_graphs_complete"] = result["graph_comparison"]["both_graphs_resolved"]
     # Only public upstream identities are sent. The rejected original DLPack
     # version is a comparator, not a selected or approved binary artifact.
     queries = screen.query_inventory({"packages": []}, {"packages": []}, selected)

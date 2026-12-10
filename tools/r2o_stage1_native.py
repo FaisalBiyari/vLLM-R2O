@@ -225,7 +225,10 @@ def main():
     parser.add_argument("--compiler", type=Path, required=True)
     parser.add_argument("--compiler-sha256", required=True)
     parser.add_argument("--rocm-home", type=Path, required=True)
+    parser.add_argument("--build-input-manifest", type=Path, required=True)
     parser.add_argument("--build-input-manifest-sha256", required=True)
+    parser.add_argument("--source-plan-sha256", required=True)
+    parser.add_argument("--wheelhouse", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     require(sys.platform == "linux" and platform.machine() == "x86_64"
@@ -239,7 +242,8 @@ def main():
     require(not any("TOKEN" in k or k.startswith("GITHUB_") for k in os.environ),
             "credentials present in build environment")
     require(all(re.fullmatch(r"[0-9a-f]{64}", value) for value in (
-        args.compiler_sha256, args.build_input_manifest_sha256)), "invalid build digest")
+        args.compiler_sha256, args.build_input_manifest_sha256, args.source_plan_sha256)),
+        "invalid build digest")
     require(args.compiler.is_absolute() and args.rocm_home.is_absolute() and
             args.output.is_absolute(), "explicit absolute build paths required")
     compiler = args.compiler.resolve(strict=True)
@@ -253,6 +257,58 @@ def main():
                 "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "LD_PRELOAD",
                 "TVM_FFI_JIT_EXTRA_CFLAGS", "TVM_FFI_JIT_EXTRA_LDFLAGS"):
         require(key not in os.environ, "unreviewed compiler/environment override")
+    plan_path = ROOT / "r2o-source-plan.json"
+    require(plan_path.is_file() and not plan_path.is_symlink()
+            and plan_path.stat().st_size <= 1024**2
+            and sha(plan_path) == args.source_plan_sha256, "source plan identity mismatch")
+    plan = json.loads(plan_path.read_text())
+    require(plan["status"] == "PREPARED_SOURCE_NOT_BUILT" and
+            plan["approval"] == "NOT_APPROVED" and
+            plan["version"] == "0.1.5+r2o.rocm101.torch213", "invalid research source plan")
+    for relative, digest in plan["source_files_sha256"].items():
+        require(not relative.startswith("/") and "\\" not in relative
+                and all(p not in ("", ".", "..") for p in relative.split("/")),
+                "invalid prepared source path")
+        path = ROOT / relative
+        require(path.is_file() and not path.is_symlink() and path.resolve().is_relative_to(ROOT)
+                and sha(path) == digest, "prepared source identity changed")
+    manifest_path = args.build_input_manifest
+    require(manifest_path.is_file() and not manifest_path.is_symlink()
+            and manifest_path.stat().st_size <= 16 * 1024**2
+            and sha(manifest_path) == args.build_input_manifest_sha256,
+            "build input manifest digest mismatch")
+    manifest = json.loads(manifest_path.read_text())
+    require(manifest["schema"] == 1 and manifest["approval"] == "NOT_APPROVED"
+            and manifest["status"] == "NATIVE_BUILD_INPUT_IDENTITIES_RESEARCH_ONLY"
+            and not manifest["unresolved"], "incomplete research build manifest")
+    wheelhouse = args.wheelhouse.resolve(strict=True)
+    require(wheelhouse.is_dir() and not args.wheelhouse.is_symlink(),
+            "invalid offline wheelhouse")
+    expected, filenames = {}, set()
+    rows = manifest["artifacts"]
+    require(0 < len(rows) <= 100, "build input count")
+    for row in rows:
+        name, version, file = row["name"], row["version"], row["file"]
+        require(re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name)
+                and name not in expected and name not in ("vllm", "alu-attn", "torch-c-dlpack-ext")
+                and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+!-]*\.whl", file)
+                and file not in filenames and re.fullmatch(r"[0-9a-f]{64}", row["artifact_sha256"]),
+                "invalid or duplicate build input")
+        path = wheelhouse / file
+        require(path.is_file() and not path.is_symlink() and path.stat().st_size == row["size"]
+                and sha(path) == row["artifact_sha256"], "offline wheel identity mismatch")
+        expected[name] = version
+        filenames.add(file)
+    require({p.name for p in wheelhouse.iterdir()} == filenames,
+            "unreviewed wheelhouse contents")
+    observed = {}
+    for dist in md.distributions():
+        name = re.sub(r"[-_.]+", "-", dist.metadata["Name"]).lower()
+        require(name not in observed, "duplicate installed build distribution")
+        observed[name] = dist.version
+    require(observed == expected, "installed build environment differs from exact manifest")
+    require(expected["triton"] == "3.8.0+git669b31ac.rocm10.1.0",
+            "native build requires metadata-compatible Triton")
     os.environ["ROCM_HOME"] = str(rocm)
     os.environ["ROCM_PATH"] = str(rocm)
     os.environ["ROCM_SDK_TARGET_FAMILY"] = "gfx1030"
@@ -268,15 +324,15 @@ def main():
     ffi = md.distribution("apache-tvm-ffi")
     installed = Path(ffi.locate_file("tvm_ffi/utils/_build_optional_torch_c_dlpack.py"))
     generator = ROOT / "upstream_generator.py"
-    plan = json.loads((ROOT / "r2o-source-plan.json").read_text())
-    for relative, digest in plan["source_files_sha256"].items():
-        path = ROOT / relative
-        require(path.is_file() and not path.is_symlink() and sha(path) == digest,
-                "prepared source identity changed")
     require(sha(installed) == sha(generator), "installed FFI generator differs")
     # Do not infer backend from GPU visibility; no GPU is needed to compile
     # the host-side DLPack addon against the reviewed ROCm headers/libraries.
-    env = {**os.environ, "CXX": str(compiler)}
+    torch_lib = Path(torch.__file__).resolve().parent / "lib"
+    require(all((torch_lib / name).is_file() for name in ("libtorch_hip.so", "libc10_hip.so")),
+            "review exact Torch ROCm shared library layout")
+    env = {**os.environ, "CXX": str(compiler),
+           "TVM_FFI_JIT_EXTRA_LDFLAGS":
+               "-Wl,--no-as-needed -ltorch_hip -lc10_hip -Wl,--as-needed"}
     build = ROOT / "native-build"
     build.mkdir()
     subprocess.run([sys.executable, "-I", str(generator), "--build-with-rocm",
@@ -297,6 +353,7 @@ def main():
     identity = {"torch_version": torch.__version__, "hip_version": torch.version.hip,
                 "cxx11abi": bool(torch.compiled_with_cxx11_abi()),
                 "compiler_sha256": args.compiler_sha256,
+                "source_plan_sha256": args.source_plan_sha256,
                 "build_input_manifest_sha256": args.build_input_manifest_sha256,
                 "generator_sha256": sha(generator), "library_sha256": sha(LIBRARY),
                 "needed": sorted(set(needed)), "status": "RESEARCH_ONLY"}
@@ -354,7 +411,7 @@ def prepare(sdist, ffi_wheel, licenses, output):
     with (output / "r2o-source-plan.json").open("x") as stream:
         json.dump(plan, stream, indent=2, sort_keys=True)
         stream.write("\n")
-    return plan
+    return {**plan, "source_plan_sha256": archives.sha(output / "r2o-source-plan.json")}
 
 
 def hosted_prepare(catalog, work):
@@ -377,10 +434,15 @@ def hosted_prepare(catalog, work):
         sdist.unlink(missing_ok=True)
 
 
-def verify_candidate(path, work):
+def verify_candidate(path, work, plan=None, plan_sha=None):
     """Independent inert validation of a built derivative, not authorization."""
     require(path.stat().st_size <= 64 * 1024**2, "native research wheel too large")
     details = inventory.inspect_wheel(path, stage1.EXT, VERSION)
+    from packaging.specifiers import SpecifierSet
+    require(path.name == "torch_c_dlpack_ext-" + VERSION + "-cp312-cp312-linux_x86_64.whl"
+            and [str(closure.as_requirement(r)) for r in details["requires_dist"]] == ["torch==" + TORCH]
+            and not details["provides_extra"] and SpecifierSet(details["requires_python"]) ==
+            SpecifierSet(">=3.12,<3.13"), "unexpected native wheel dependency or tags")
     with zipfile.ZipFile(path) as z:
         _, files = lock.archive_inventory(z)
         wheel = [n for n in files if re.fullmatch(r"[^/]+\.dist-info/WHEEL", n)]
@@ -391,20 +453,42 @@ def verify_candidate(path, work):
         require(lib in files and identity in files and files[identity].file_size <= 65536
                 and files[lib].file_size <= 32 * 1024**2, "native identity missing")
         manifest = json.loads(z.read(files[identity]), object_pairs_hook=lock.unique_object)
+        with z.open(files[lib]) as stream:
+            header = stream.read(64)
+        import struct
+        require(header[:7] == b"\x7fELF\x02\x01\x01" and len(header) >= 64
+                and struct.unpack_from("<HHI", header, 16) == (3, 62, 1),
+                "expected Linux x86_64 shared object")
+        if plan is not None:
+            require(plan_sha is not None and manifest["source_plan_sha256"] == plan_sha
+                    and plan["status"] == "PREPARED_SOURCE_NOT_BUILT"
+                    and plan["version"] == VERSION, "native source plan mismatch")
+            for name in ("torch_c_dlpack_ext/__init__.py", "torch_c_dlpack_ext/core.py"):
+                require(name in files and hashlib.sha256(z.read(files[name])).hexdigest() ==
+                        plan["source_files_sha256"][name], "native loader source mismatch")
+            require(manifest["generator_sha256"] == plan["source_files_sha256"]["upstream_generator.py"],
+                    "native generator source mismatch")
+            for name in ("LICENSE", "NOTICE", *FFI_LICENSES):
+                expected = plan["source_files_sha256"][name]
+                matches = [n for n in files if ".dist-info/licenses/" in n and
+                           n.endswith("/" + name)]
+                require(len(matches) == 1 and hashlib.sha256(z.read(files[matches[0]])).hexdigest()
+                        == expected, "native wheel license identity mismatch")
         require(manifest["torch_version"] == TORCH and
                 manifest["status"] == "RESEARCH_ONLY" and
                 type(manifest["cxx11abi"]) is bool and
                 hashlib.sha256(z.read(files[lib])).hexdigest() == manifest["library_sha256"],
                 "native identity mismatch")
     native = stage1.native_links(path, work)
-    require(not native["cuda_needed"] and any(re.match(
+    require(native["elf_count"] == 1 and not native["cuda_needed"] and any(re.match(
         r"lib(?:torch_hip|c10_hip|amdhip64)(?:[_.-]|$)", n) for n in native["needed"]),
         "ROCm linkage review blocked")
     return {"status": "NATIVE_WHEEL_RESEARCH_ONLY", "approval": "NOT_APPROVED",
             "name": stage1.EXT, "version": VERSION, "file": path.name,
             "artifact_sha256": archives.sha(path), "size": path.stat().st_size,
             "metadata": {k: details[k] for k in archives.FIELDS},
-            "native_links": native, "native_abi_qualified": False}
+            "native_links": native, "source_plan_matched": plan is not None,
+            "native_abi_qualified": False}
 
 
 def main():
@@ -415,6 +499,8 @@ def main():
         p.add_argument("--" + arg, type=Path, required=True)
     p = sub.add_parser("verify")
     p.add_argument("--wheel", type=Path, required=True)
+    p.add_argument("--plan", type=Path, required=True)
+    p.add_argument("--plan-sha256", required=True)
     args = parser.parse_args()
     os.umask(0o077)
     if args.command == "prepare":
@@ -422,7 +508,10 @@ def main():
         result = prepare(args.sdist, args.ffi_wheel, licenses, args.output)
     else:
         with tempfile.TemporaryDirectory(prefix="r2o-dlpack-verify-") as temp:
-            result = verify_candidate(args.wheel, Path(temp))
+            require(args.plan.stat().st_size <= 1024**2 and archives.sha(args.plan) ==
+                    args.plan_sha256, "source plan digest mismatch")
+            plan = json.loads(args.plan.read_text(), object_pairs_hook=lock.unique_object)
+            result = verify_candidate(args.wheel, Path(temp), plan, args.plan_sha256)
     print(json.dumps(result, sort_keys=True))
 
 

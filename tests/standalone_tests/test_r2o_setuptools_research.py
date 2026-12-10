@@ -307,3 +307,13 @@ def test_stage1_metadata_container_has_bounded_resources(tmp_path):
     with pytest.raises(ValueError, match="unknown sandbox"):
         stage1_cpu.docker_command(["docker"], tmp_path / "inputs",
                                   tmp_path / "work", "fixture", "unbounded")
+
+
+def test_stage1_native_builder_requires_exact_offline_inputs_and_plan():
+    assert "--source-plan-sha256" in native_research.BUILD
+    assert "--build-input-manifest" in native_research.BUILD
+    assert "--wheelhouse" in native_research.BUILD
+    assert "observed == expected" in native_research.BUILD
+    assert "NATIVE_BUILD_INPUT_IDENTITIES_RESEARCH_ONLY" in native_research.BUILD
+    assert "libtorch_hip.so" in native_research.BUILD
+    compile(native_research.BUILD, "native-build.py", "exec")
