@@ -234,3 +234,65 @@ def test_rdna2_decode_never_dumps_tensor_data_or_pointers(monkeypatch):
     ns["open"].assert_not_called()
     assert x.method_calls == [call for _ in range(4)
                               for call in (unittest_call.size(0), unittest_call.size(1))]
+
+
+@pytest.mark.parametrize(
+    "rocm,arch,wide,head,q_len,gqa,use_3d,expected_wide,expected_waves",
+    [
+        (True, "gfx1030", True, 256, 512, 6, False, True, False),
+        (True, "gfx1030", False, 256, 512, 6, False, False, False),
+        (True, "gfx1030", True, 256, 511, 6, False, False, False),
+        (True, "gfx1030", True, 256, 1, 6, True, False, True),
+        (True, "gfx1030", True, 128, 512, 6, True, False, False),
+        (True, "gfx1030", True, 256, 512, 17, True, False, False),
+        (True, "gfx1032", True, 256, 512, 6, True, False, False),
+        (True, "gfx90a", True, 256, 512, 6, True, False, False),
+        (True, "gfx942", True, 256, 512, 6, True, False, False),
+        (True, "gfx1100", True, 256, 512, 6, True, False, False),
+        (True, "", True, 256, 512, 6, True, False, False),
+        (False, "gfx1030", True, 256, 512, 6, True, False, False),
+    ],
+)
+def test_unified_attention_local_tuning_uses_query_device(
+    monkeypatch, rocm, arch, wide, head, q_len, gqa, use_3d,
+    expected_wide, expected_waves,
+):
+    """Execute real dispatch predicates without importing GPU modules."""
+    import ast
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    path = ROOT / "vllm/v1/attention/ops/triton_unified_attention.py"
+    tree = ast.parse(path.read_text())
+    helper = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
+                  and n.name == "_is_gfx1030_attention_device")
+    dispatch = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
+                    and n.name == "unified_attention")
+    selected = [n for n in dispatch.body if isinstance(n, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id in
+                        ("is_gfx1030", "tuned_gfx1030_long_prefill")
+                        for t in n.targets)]
+    assert len(selected) == 2
+    waves = [n for n in dispatch.body if isinstance(n, ast.If)
+             and any(isinstance(t, ast.Constant) and t.value == "waves_per_eu"
+                     for t in ast.walk(n))]
+    assert len(waves) == 1
+    device = object()
+    # Deliberately return True for an unspecified/default device to catch
+    # regressions to device-zero/current-device selection.
+    check = Mock(side_effect=lambda d=None: True if d is None else arch == "gfx1030")
+    monkeypatch.setitem(sys.modules, "vllm.platforms.rocm",
+                        SimpleNamespace(on_gfx1030=check))
+    ns = {"current_platform": SimpleNamespace(is_rocm=lambda: rocm),
+          "envs": SimpleNamespace(VLLM_ROCM_GFX1030_WIDE_UA=wide),
+          "q": SimpleNamespace(device=device), "head_size": head,
+          "max_seqlen_q": q_len, "num_queries_per_kv": gqa,
+          "use_3d": use_3d, "launch_kwargs": {}}
+    exec(compile(ast.Module(body=[helper, *selected, *waves], type_ignores=[]),
+                 str(path), "exec"), ns)
+    assert ns["tuned_gfx1030_long_prefill"] is expected_wide
+    assert ns["launch_kwargs"] == ({"waves_per_eu": 4} if expected_waves else {})
+    if rocm:
+        check.assert_called_once_with(device)
+    else:
+        check.assert_not_called()

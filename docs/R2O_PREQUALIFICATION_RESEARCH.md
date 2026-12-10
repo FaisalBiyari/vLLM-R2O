@@ -163,3 +163,35 @@ aliases, withdrawn records, vendor applicability and remediation; no
 match is not proof of safety. No automatic pin change, exception or
 approval is produced. Complete approved-lock, native/OS and release
 artifact vulnerability audits remain mandatory.
+
+
+## 6. Static optimization review: candidate opportunities, not speed claims
+
+The exact RDNA2 wide-prefill and segmented-decode launch tunings previously
+had broader device predicates than intended: the prefill gate checked only
+ROCm, and the decode gate used capability 103 on the default device.
+The local predicates now use the exact effective gfx1030 architecture of
+the query tensor's device. Existing launch values, the large-head ROCm
+LDS safety clamp and native arithmetic are unchanged. Do not count this
+scope correction as a performance improvement until physically measured.
+
+Prioritized experiments after clean installation, baseline numerical
+qualification and the paired Triton A/B comparison:
+
+| Area | Source observation and experiment | Required safeguard |
+| --- | --- | --- |
+| GPTQ decode/prefill | rdna2_w4a16 dispatch uses fixed M/K/N cutovers (M=32/256, K=4096, N=3072); sweep rank-local shapes immediately around cutovers and group sizes, compare both native paths and ExLlama | Keep FP16 GPTQv1/ABI2 eligibility, compare FP32 references, no widening of graph support |
+| Skinny GEMM / MTP | LLMM1 rereads weights for each stacked row; wvSplitK shares loads but larger batches can spill or require extra concatenation. Sweep M=1-25 and boundary shapes, record bandwidth, launch count, and occupancy | Measure actual rank-local weight layouts; preserve FP32 accumulation and existing enable gates; verify CU count is selected for the actual tensor device rather than assuming device zero |
+| Unified attention | Sweep wide-prefill query blocks, head size, GQA and sequence lengths; segmented decode waves-per-EU=4 applies only to the existing narrow gfx1030 case | Verify selected kernel, causal/window/batch cases, no architecture override or weakening of LDS limits |
+| Split-KV scratch | Optional intermediate buffers allow reuse, but default allocation is per call. FP32 intermediate storage alone is roughly 4*B*H*S*(D+1) bytes for batch B, query heads H, splits S, dimension D | Test per-runner and per-stream/capture ownership, concurrent requests, overlapping graph replay and lifetime; no global shared scratch |
+| GDN/Triton | Measure first-compilation time versus warm dispatch, selector hit/eviction rate, packed versus dense cases, and actual launch configuration under both compilers | Keep bounded cache, exact compiler identity, first valid compile and no retry after a real launch |
+| Collectives | Measure rank-local contiguous/alignment copies and out-of-place RCCL buffers separately from fabric latency; sweep message size and TP on physically verified topology | QR only in already-qualified scope, no gfx90a QR, no in-place mutation or unsafe collective re-enable; preserve deterministic ordering |
+
+Use actual rank-local tensor shapes from model traces, not assumed global
+model sizes. Record device ordinal/architecture, GPU clocks, thermal and
+power state, graph/eager mode, kernel names, allocation counts, peak VRAM,
+TTFT, ITL, throughput, and at least five paired repetitions. Separate
+gfx1030 and gfx90a results; do not attribute MI250 speed to RDNA2 kernels.
+Do not change tuning cutovers, scratch ownership or routing merely on the
+basis of this static analysis. The earlier numerical/performance gate
+and independent artifact identity requirements remain mandatory.

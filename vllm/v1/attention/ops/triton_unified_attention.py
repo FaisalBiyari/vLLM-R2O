@@ -945,6 +945,15 @@ def _get_tile_size(
     return 16 if element_size >= 2 else 32
 
 
+def _is_gfx1030_attention_device(device) -> bool:
+    """Restrict local tuning to the actual query tensor's ROCm device."""
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx1030
+
+    return on_gfx1030(device)
+
+
 def unified_attention(
     q,
     k,
@@ -1089,9 +1098,10 @@ def unified_attention(
     #
     # Port of the historically validated RDNA2 launch geometry.
     # Keep decode and short-prefill behavior unchanged.
+    is_gfx1030 = _is_gfx1030_attention_device(q.device)
     tuned_gfx1030_long_prefill = (
         envs.VLLM_ROCM_GFX1030_WIDE_UA
-        and current_platform.is_rocm()
+        and is_gfx1030
         and head_size == 256
         and max_seqlen_q >= 512
         and num_queries_per_kv <= 16
@@ -1452,11 +1462,8 @@ def unified_attention(
     # Keep this restricted to the exact tested decode shape so unrelated
     # ROCm architectures, prefill, and other GQA layouts retain upstream
     # Triton launch behavior.
-    device_capability = current_platform.get_device_capability()
     if (
-        current_platform.is_rocm()
-        and device_capability is not None
-        and device_capability.to_int() == 103
+        is_gfx1030
         and use_3d
         and head_size == 256
         and num_queries_per_kv == 6
