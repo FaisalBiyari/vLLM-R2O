@@ -197,10 +197,18 @@ Activate the qualified ROCm environment/library paths first. The runner
 checks the full Git SHA, clean checkout, recorded install revision and
 selected installed Python source hashes. For a reviewed equivalent manual
 build, an explicit --runtime-record may point to its independently verified
-record directory containing source-commit.txt and INSTALL_COMPLETE;
-do not manufacture these records to bypass the gate. This is a consistency
-check, not cryptographic proof that every native object came from that source.
-Retain wheel hashes, lock, build logs and independent ABI evidence.
+record directory containing source-commit.txt, source-tree.txt, the
+approved dependency-lock.json and dependency-lock.sha256, wheels/ with
+the exact retained wheel and a reviewed ABI record, plus INSTALL_COMPLETE
+bound to those actual hashes. RDNA uses the installer's wheel-audit.json
+and native-abi.json. CDNA requires qualification-runtime.json as defined
+in [R2O_FINAL_QUALIFICATION.md](R2O_FINAL_QUALIFICATION.md).
+The runner compares every installed vllm package member to its retained
+wheel and rejects unexpected Python/native files, checks the selected
+native ABI and companion identity, and records wheel/lock/ABI/native
+hashes. This does not prove that every native object was built from the
+source or that the manually reviewed evidence is authentic. Do not create
+records merely to bypass checks.
 
 The runner archives committed tests and pyproject.toml into a temporary
 directory without the source vllm package; imports should resolve to the

@@ -103,9 +103,18 @@ def check_profile(report, row, revision, tree):
             and report["status"] == "PASS" and report["profile"] == row["profile"],
             "profile identity or verdict mismatch")
     runtime = report["runtime"]
-    require(runtime["source_commit"] == revision
+    require(runtime["source_commit"] == revision and runtime["source_tree"] == tree
+            and runtime["architecture"] == row["arch"]
             and runtime["devices"] == [row["arch"]] * row["devices"],
             "runtime architecture/count/source mismatch")
+    require(all(hexid(runtime.get(key), 64) for key in ("wheel_sha256", "lock_sha256",
+            "abi_record_sha256", "native_sha256", "installed_package_sha256"))
+            and isinstance(runtime.get("version"), str) and runtime["version"]
+            and (runtime.get("companion_sha256") == "none"
+                 or hexid(runtime.get("companion_sha256"), 64)),
+            "runtime artifact identities absent")
+    if row["profile"] == "gfx1030-alu":
+        require(hexid(runtime.get("companion_sha256"), 64), "ALU artifact identity absent")
     if "tp" in row:
         require(type(runtime.get("tp")) is int and runtime["tp"] == row["tp"],
                 "runtime TP mismatch")

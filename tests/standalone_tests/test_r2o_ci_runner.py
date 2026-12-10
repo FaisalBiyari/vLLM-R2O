@@ -131,6 +131,54 @@ def test_third(): raise AssertionError("not executed")
             with self.subTest(tp=tp, devices=devices), self.assertRaisesRegex(ValueError, "TP1 or TP2"):
                 runner.architecture_model_tp(tp, devices)
 
+    def test_runtime_identity_binds_manual_cdna_record_to_installed_bytes(self):
+        import zipfile
+        record = self.root / "record"
+        record.mkdir()
+        (record / "wheels").mkdir()
+        package = self.root / "installed" / "vllm"
+        package.mkdir(parents=True)
+        rev, tree = "a" * 40, "b" * 40
+        version = f"{runner.UPSTREAM_VERSION}+r2o.{runner.R2O_CANDIDATE}.cdna.gfx90a.g{rev[:12]}"
+        wheel = record / "wheels" / f"vllm-{version}-cp312-cp312-linux_x86_64.whl"
+        files = {"__init__.py": b"fixture\n", "_rocm_C.abi3.so": b"native fixture"}
+        with zipfile.ZipFile(wheel, "w") as archive:
+            for name, content in files.items():
+                archive.writestr("vllm/" + name, content)
+                (package / name).write_bytes(content)
+        (record / "source-commit.txt").write_text(rev + "\n")
+        (record / "source-tree.txt").write_text(tree + "\n")
+        lock = record / "dependency-lock.json"
+        lock.write_text("{}")
+        lock_hash = runner.file_sha(lock)
+        (record / "dependency-lock.sha256").write_text(lock_hash + "\n")
+        wheel_hash = runner.file_sha(wheel)
+        native = runner.file_sha(package / "_rocm_C.abi3.so")
+        report = {"schema": 1, "status": "CDNA_BUILD_REVIEWED", "arch": "gfx90a",
+                  "reviewer": "fixture", "revision": rev, "tree": tree, "version": version,
+                  "lock_sha256": lock_hash, "wheel": wheel.name, "wheel_sha256": wheel_hash,
+                  "native_sha256": native}
+        abi = record / "qualification-runtime.json"
+        abi.write_text(json.dumps(report))
+        marker = record / "INSTALL_COMPLETE"
+        marker.write_text(f"source={rev}\nlock={lock_hash}\nalu=none\nwheel={wheel_hash}\n"
+                          f"native_abi={runner.file_sha(abi)}\n")
+        def verify():
+            return runner.runtime_record_identity(record, rev, tree, "gfx90a", package, version)
+        self.assertEqual(verify()["wheel_sha256"], wheel_hash)
+        self.assertEqual(verify()["native_sha256"], native)
+        (package / "_rocm_C.abi3.so").write_bytes(b"altered")
+        with self.assertRaisesRegex(ValueError, "differs from retained wheel"):
+            verify()
+        (package / "_rocm_C.abi3.so").write_bytes(files["_rocm_C.abi3.so"])
+        (package / "injected.py").write_text("not part of wheel")
+        with self.assertRaisesRegex(ValueError, "unexpected installed"):
+            verify()
+        (package / "injected.py").unlink()
+        marker.write_text("not the actual marker")
+        with self.assertRaisesRegex(ValueError, "completion marker"):
+            verify()
+
     def test_gpu_architecture_spoof_is_rejected_before_probe(self):
         record = self.root / "record"
         record.mkdir()
@@ -167,13 +215,19 @@ class QualificationEvidenceTests(unittest.TestCase):
         row = q.matrix([])["mi250-model-tp2"]
         report = {"revision": "a" * 40, "tree": "b" * 40, "status": "PASS",
                   "profile": "architecture-model",
-                  "runtime": {"source_commit": "a" * 40, "tp": 2, "devices": ["gfx90a"] * 2},
+                  "runtime": {"source_commit": "a" * 40, "source_tree": "b" * 40,
+                              "architecture": "gfx90a", "tp": 2, "devices": ["gfx90a"] * 2,
+                              "version": "fixture", "companion_sha256": "none",
+                              **dict.fromkeys(("wheel_sha256", "lock_sha256", "abi_record_sha256",
+                                  "native_sha256", "installed_package_sha256"), "c" * 64)},
                   "suites": [{"suite": name, "files": list(files), "selection": selection,
                               "passed": 1, "expected_skips": 0, "selected": 1,
                               "passed_subtests": 0}
                              for name, files, selection in q.PROFILES["architecture-model"]]}
         q.check_profile(report, row, "a" * 40, "b" * 40)
-        for patch_value in ({"tp": 1}, {"devices": ["gfx1030"] * 2}, {"source_commit": "c" * 40}):
+        for patch_value in ({"tp": 1}, {"devices": ["gfx1030"] * 2}, {"source_commit": "c" * 40},
+                            {"source_tree": "c" * 40}, {"wheel_sha256": ""},
+                            {"architecture": "gfx1030"}):
             bad = {**report, "runtime": {**report["runtime"], **patch_value}}
             with self.assertRaises(ValueError):
                 q.check_profile(bad, row, "a" * 40, "b" * 40)

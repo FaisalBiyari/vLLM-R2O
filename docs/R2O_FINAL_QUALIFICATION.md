@@ -171,7 +171,8 @@ the upstream source build mechanism with explicit target, for example:
 
 ```bash
 # Set ARCH to the actual approved target (gfx90a, gfx942 or gfx950).
-# CDNA_VERSION is an independently reviewed distinct candidate local version.
+# CDNA_VERSION uses the distinct version below for the exact reviewed source.
+CDNA_VERSION="0.34.1.dev0+r2o.0.12.1.rc1.cdna.$ARCH.g${REVIEWED_R2O_COMMIT:0:12}"
 # PY_BUILD is the approved target-specific build venv Python.
 # OUT is a new private output directory outside the disposable checkout.
 env VLLM_TARGET_DEVICE=rocm VLLM_USE_PRECOMPILED=0 VLLM_VERSION_OVERRIDE="$CDNA_VERSION" VLLM_ROCM_GFX1030_WVSPLITK=0 PYTORCH_ROCM_ARCH="$ARCH" CMAKE_ARGS="-DFETCHCONTENT_FULLY_DISCONNECTED=ON -DVLLM_GPU_ARCHES=$ARCH" "$PY_BUILD" -s setup.py bdist_wheel -d "$OUT"
@@ -185,9 +186,18 @@ origin/RECORD/license and native dependency SBOM. Install only the audited
 wheel and approved dependencies in a new target-specific venv (no editable
 or source-shadowed install), with network denied during build/install.
 Record the independent runtime build and install evidence, including
-source-commit.txt and INSTALL_COMPLETE only after actual verification,
-for --runtime-record as documented in R2O_CI.md; never create these
-records merely to bypass checks. Record source-tree.txt too. A CDNA
+source-commit.txt, source-tree.txt, dependency-lock.json, its lowercase
+SHA-256 in dependency-lock.sha256, the exact wheel under wheels/, and
+qualification-runtime.json. The last JSON must contain schema: 1,
+status: CDNA_BUILD_REVIEWED, reviewer (authorized reviewer), arch,
+revision, tree, lock_sha256, version, wheel (basename), wheel_sha256,
+native_sha256 (actual installed vllm/_rocm_C.abi3.so SHA-256).
+Only after actual independent build/ABI/RECORD review, write the
+INSTALL_COMPLETE marker exactly as five lines, in order:
+source=<revision>, lock=<lock SHA-256>, alu=none, wheel=<wheel SHA-256>,
+native_abi=<qualification-runtime.json SHA-256>. Each is a separate
+key=value line with no surrounding spaces. Use --runtime-record as
+documented in R2O_CI.md; never create records merely to bypass checks. A CDNA
 qualification wheel is lab evidence only; no distribution through the
 gfx1030 manifest without a separately reviewed CDNA release profile.
 
@@ -424,7 +434,7 @@ example scope as above, adjust to the actual approved scope):
 ```
 
 EVIDENCE_COMPLETENESS_PASS checks candidate/scope binding, gate set,
-report digests, runtime architecture/count/TP, suite selection and
+report digests, runtime architecture/count/TP and exact artifact identity fields, suite selection and
 raw JUnit/subtest evidence, typed paired benchmarks and manual attestation
 presence. It is **not** proof of authenticity, actual physical hardware,
 supply-chain trust, correctness of manual evidence, signatures or owner
