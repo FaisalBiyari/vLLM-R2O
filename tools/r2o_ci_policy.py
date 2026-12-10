@@ -18,6 +18,7 @@ OFFLINE = (
                    "tests/standalone_tests/test_r2o_release.py",
                    "tests/standalone_tests/test_r2o_hosted_audit.py",
                    "tests/standalone_tests/test_r2o_dependency_inventory.py",
+                   "tests/standalone_tests/test_r2o_dependency_closure.py",
                    "tests/standalone_tests/test_r2o_release_preflight.py"), ""),
     ("installer", ("tests/standalone_tests/test_r2o_install_security.py",), ""),
     ("serving", ("tests/standalone_tests/test_r2o_serving_security.py",), ""),

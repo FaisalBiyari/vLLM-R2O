@@ -294,7 +294,10 @@ def selector_review(path):
             "member_count": len(inventory), "unpacked_bytes": total,
             "source_inventory_sha256": hashlib.sha256(json.dumps(
                 inventory, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
-            "build_file_sha256": build, "requires_dist": metadata_requirements(metadata)}
+            "build_file_sha256": build, "requires_dist": metadata_requirements(metadata),
+            "provides_extra": sorted(canonicalize_name(extra)
+                                     for extra in metadata.get_all("Provides-Extra", [])),
+            "requires_python": metadata.get("Requires-Python")}
 
 
 def inspect_wheel(path, name, version):
@@ -323,6 +326,7 @@ def inspect_wheel(path, name, version):
     return {"status": "WHEEL_RECORD_VERIFIED_NOT_APPROVED",
             "code_record_comparison": comparison,
             "requires_dist": metadata_requirements(message),
+            "requires_python": message.get("Requires-Python"),
             "provides_extra": sorted(canonicalize_name(extra)
                                      for extra in message.get_all("Provides-Extra", []))}
 

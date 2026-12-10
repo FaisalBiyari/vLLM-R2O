@@ -1,0 +1,106 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""No network, package installation or execution in closure fixtures."""
+
+import importlib.util
+from pathlib import Path
+
+import pytest
+from packaging.markers import default_environment
+from packaging.requirements import Requirement
+from packaging.tags import Tag
+
+ROOT = Path(__file__).resolve().parents[2]
+spec = importlib.util.spec_from_file_location("r2o_dependency_closure",
+                                            ROOT / "tools/r2o_dependency_closure.py")
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+
+def req(name, specifier="", extras=(), marker=None):
+    return {"name": name, "specifier": specifier, "extras": list(extras), "marker": marker}
+
+
+def item(name, version, requires=(), extras=()):
+    return {"name": name, "version": version, "file": name + "-" + version + ".whl",
+            "metadata": {"requires_dist": list(requires), "provides_extra": list(extras),
+                         "requires_python": None}}
+
+
+class FakeCatalog:
+    env = default_environment()
+
+    def __init__(self, records):
+        self.records = records
+
+    def candidates(self, name):
+        return self.records.get(name, [])
+
+    def details(self, row):
+        return row["metadata"]
+
+
+def test_transitive_extras_and_backtracking_with_single_version():
+    roots = [Requirement("alpha[image]"), Requirement("beta<2")]
+    records = {
+        "alpha": [item("alpha", "2", [req("beta", ">=2", marker='extra == "image"')], ["image"]),
+                  item("alpha", "1", [req("beta", "<2", marker='extra == "image"'),
+                                      req("gamma", "==1")], ["image"])],
+        "beta": [item("beta", "2"), item("beta", "1")],
+        "gamma": [item("gamma", "1")],
+    }
+    result = module.resolve(FakeCatalog(records), {}, roots, False)
+    assert result["status"] == "RESEARCH_METADATA_CLOSURE_ONLY"
+    assert {r["name"]: r["version"] for r in result["artifacts"]} == {
+        "alpha": "1", "beta": "1", "gamma": "1"}
+    assert result["artifacts"][0]["selected_extras"] == ["image"]
+
+
+def test_historical_exact_exception_is_only_a_simulation():
+    fixed = {"torch": item("torch", "2.13", [req("triton", "==" + module.MATCHED)]),
+             "triton": item("triton", module.HISTORICAL)}
+    roots = [Requirement("torch"), Requirement("triton==" + module.HISTORICAL)]
+    strict = module.resolve(FakeCatalog({}), fixed, roots, False)
+    assert strict["status"] == "NO_SOLUTION_WITHIN_RESEARCH_CATALOG"
+    simulated = module.resolve(FakeCatalog({}), fixed, roots, True)
+    assert simulated["status"] == "RESEARCH_METADATA_CLOSURE_ONLY"
+    assert simulated["simulated_torch_edge"] == module.OBSERVED_EDGE
+    assert fixed["torch"]["metadata"]["requires_dist"][0]["specifier"] == "==" + module.MATCHED
+    fixed["other"] = item("other", "1", [req("triton", "==" + module.MATCHED)])
+    failed = module.resolve(FakeCatalog({}), fixed, [*roots, Requirement("other")], True)
+    assert failed["status"] == "NO_SOLUTION_WITHIN_RESEARCH_CATALOG"
+
+
+def test_missing_extra_or_foreign_direct_url_is_not_a_pass():
+    records = {"alpha": [item("alpha", "1")]}
+    result = module.resolve(FakeCatalog(records), {}, [Requirement("alpha[image]")], False)
+    assert result["status"] == "NO_SOLUTION_WITHIN_RESEARCH_CATALOG"
+    with pytest.raises(module.ResearchBlocked, match="DIRECT_URL_ROOT"):
+        module.resolve(FakeCatalog(records), {}, [
+            Requirement("alpha @ https://example.invalid/alpha.whl")], False)
+
+
+def test_pypi_wheel_candidates_are_exact_target_and_not_yanked():
+    def file(version, tag, yanked=False, host="files.pythonhosted.org"):
+        name = f"fixture-{version}-{tag}.whl"
+        return {"filename": name, "url": "https://" + host + "/a/" + name,
+                "hashes": {"sha256": "a" * 64}, "core-metadata": {"sha256": "b" * 64},
+                "requires-python": ">=3.12", "yanked": yanked, "size": 10}
+    rows = [file("4", "cp313-cp313-linux_x86_64"), file("3", "py3-none-any", True),
+            file("2", "py3-none-any"), file("1", "py3-none-any")]
+    data = {"name": "fixture", "files": rows}
+    candidates = module.parse_pypi("fixture", data, [Tag("py3", "none", "any")], "3.12.0")
+    assert [row["version"] for row in candidates] == ["2", "1"]
+    assert candidates[0]["artifact_hash_basis"] == "publisher_index_not_downloaded"
+    with pytest.raises(ValueError):
+        module.parse_pypi("fixture", {"name": "fixture", "files": [
+            file("2", "py3-none-any", host="example.invalid")]},
+            [Tag("py3", "none", "any")], "3.12.0")
+
+
+def test_pypi_never_supplies_missing_amd_vendor_wheels(tmp_path):
+    catalog = module.Catalog(tmp_path, default_environment(), [])
+    for name in ("torch", "triton", "rocm-bootstrap", "amd-torch-device-gfx1030",
+                 "vllm", "alu-attn"):
+        with pytest.raises(module.ResearchBlocked, match="VENDOR_FALLBACK_FORBIDDEN"):
+            catalog.candidates(name)
