@@ -94,3 +94,13 @@ def test_stage1_git_blob_identity():
 def test_stage1_source_pin_not_same_as_runtime_artifact():
     assert stage1.EXT_SOURCE_SHA != stage1.FFI_LOADER_BLOB
     assert len(stage1.EXT_SOURCE_BLOBS) == 3
+
+
+def test_vendor_observation_preserves_shared_scanner_status(monkeypatch, tmp_path):
+    monkeypatch.setattr(mod, "legacy_refs", lambda path: {
+        "status": "STATIC_TRIAGE_COMPLETE", "python_files_with_token": 0})
+    report = mod.vendor_observation({"name": "torch", "version": "2.13.0"},
+                                    tmp_path / "fixture.whl")
+    assert report["status"] == "STATIC_TRIAGE_COMPLETE"
+    assert report["name"] == "torch"
+    assert report["python_files_with_token"] == 0

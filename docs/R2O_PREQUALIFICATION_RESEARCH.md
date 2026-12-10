@@ -351,3 +351,89 @@ The 213-wheel results and setuptools evidence refer to the frozen
 dependency graph, not to final source revision qualification. The
 additional native source review and upstream candidate plan is in
 [R2O_UPSTREAM_PERFORMANCE_REVIEW.md](R2O_UPSTREAM_PERFORMANCE_REVIEW.md).
+
+
+## 11. Stage 1 continuation: dependency remediation (10 December 2026)
+
+Research run 48541325160 (commit daecd70328323ed9bcba677d671c2bc9ec170065)
+inspected exact PyPI archive identities of torch-c-dlpack-ext 0.1.0 through
+0.1.5. All six passed RECORD checks, but none passed strict wheel policy.
+Direct ELF DT_NEEDED entries in 0.1.2 through 0.1.5 include libc10_cuda.so
+and libtorch_cuda.so. Neither entry was observed in 0.1.0 or 0.1.1;
+this does not establish compatibility with ROCm or Torch 2.13.
+TileLang 0.1.9 through 0.1.16 each still require the extension on the
+target Python 3.12 Linux environment. These are counterfactual metadata
+checks with the frozen rejected extension, not approval of those graphs.
+The 14 alternative public package/version OSV queries returned no matches
+at that time. Native/OS advisories remain outside that result.
+Artifact 16404090967, SHA-256
+2ee278b1dd82bb9cc9ed1ebc6356eae767509dd2a75a439fe8afe785bc24f80b,
+contains the original successful research evidence.
+
+### Extension source and FFI compatibility
+
+Review the publisher's 0.1.5 sdist (SHA-256
+d06f0357d575d22a168cc77acb9020fc4bae30968ceb6718a055dcbe92bacabe)
+against publishing commit dcd07cfe27465287ee5b203b742e85dcfb99606a
+in apache/tvm-ffi. The source AOT matrix targets Torch 2.4-2.9, not
+our exact Torch 2.13 ROCm 10.1 build. Its extension loader selects a
+CUDA filename if torch.cuda.is_available() is true, including on ROCm.
+Its build backend can choose ROCm when hardware is visible, but may
+select CPU or skip building when it sees a built-in Torch exchange API.
+Do not treat an unchanged CPU-only sdist build as ROCm-qualified.
+See https://github.com/apache/tvm-ffi/tree/dcd07cfe27465287ee5b203b742e85dcfb99606a/addons/torch_c_dlpack_ext .
+
+The pinned FFI 0.1.11 upstream source has a ROCm JIT fallback, but
+the cache filename includes only Torch major/minor and device family,
+not the full Torch/ROCm/compiler/source ABI identity. Its disable flag
+also disables a Torch stream protocol patch; do not use it as an
+unqualified workaround. FFI 0.1.13 upstream adds full Torch version
+and C++ ABI hashing; it is a research comparator only. Some newer
+TileLang releases constrain FFI below 0.1.13. Verify exact wheel metadata
+and compare the actual source before considering any pin changes.
+See https://github.com/apache/tvm-ffi/blob/3c35034fd1026011736e19a4e0e1ed0f22058c42/python/tvm_ffi/_optional_torch_c_dlpack.py .
+Do not remove TileLang blindly: vLLM's mHC paths use it.
+
+Evaluate two legitimate research approaches: an explicitly ROCm-targeted
+source-built extension with a reviewed loader, distinct artifact identity
+and validated metadata, or a source-derived ROCm TileLang wheel with
+an explicit reviewed dependency policy and qualified FFI fallback.
+Neither permits --no-deps installation bypass, publisher wheel editing,
+CUDA shim libraries, or relaxed strict wheel checks. Review licensing,
+source, compiler, runtime ABI, cache isolation, numerical correctness and
+actual performance before approving either.
+
+### Setuptools 84.1.0 migration
+
+Run 48542060140 successfully finished the archive step: 213/213 exact
+hashes and metadata hashes, 212 strict passes, and 226/227 distinct wheel
+identities completed the bounded lexical/AST scan. The rejected DLPack
+wheel was deliberately excluded. Direct pkg_resources imports occur in
+pytest 9.2.0, semantic-version 2.10.0, sentry-sdk 3.0.2, supervisor 4.3.0
+(one file each), and setuptools 79.0.1 (20 files). No literal dynamic
+imports were detected. These are source observations, not proof of
+unconditional runtime usage; review guarded imports and exercise the
+relevant paths before replacing setuptools. The later reporting step
+failed on a duplicate status keyword introduced by the shared scanner.
+Preserve this distinction: archive scan evidence is available in the job
+log, but the full workflow failed and did not publish a completed report.
+The reporting fix retains the scanner's own verdict and adds a regression.
+
+### ROCm selector
+
+Run 48541325160 examined the exact 10.1.0 selector sdist, SHA-256
+e6616e62ebd1324031681e6e59349d46ee4f143a8d8f4f901a91c35c993041fc.
+It contains 12 Python files, uses setuptools.build_meta without
+backend-path, and requires setuptools>=70.2.0. The explicit
+ROCM_SDK_TARGET_FAMILY selection is present. Source inspection also
+identified subprocess/ctypes usage: do not execute unreviewed build code.
+A CPU-only isolated build must use explicit gfx1030 target selection,
+exact approved build dependencies and a restricted environment; verify
+two independent outputs, WHEEL, RECORD and dependency metadata.
+No selector wheel has yet been built or qualified.
+
+The Stage 1 changes remain research-only. No production requirements,
+installer checks or compiler pins were changed. No package installation,
+source build, native execution or GPU test was performed. Stage 1 remains
+open pending complete source/provenance results, migration path review,
+approved builds, refreshed closure and native/OS advisory screening.

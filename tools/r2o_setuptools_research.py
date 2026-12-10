@@ -42,6 +42,11 @@ def require(condition, message):
 legacy_refs = archives.legacy_refs
 
 
+def vendor_observation(observation, path):
+    """Keep the shared scanner verdict without duplicate status arguments."""
+    return {**observation, **legacy_refs(path)}
+
+
 def get_archive(row, work):
     path = work / row["file"]
     size, digest = inventory.download_artifact(
@@ -221,7 +226,7 @@ def main():
             try:
                 require(row["size"] <= archives.MAX_ARCHIVE, "vendor scan budget exceeded")
                 get_archive(row, work)
-                observation.update(status="STATIC_TOKEN_TRIAGE", **legacy_refs(path))
+                observation = vendor_observation(observation, path)
             except (ValueError, OSError, RuntimeError, zipfile.BadZipFile):
                 observation["status"] = "VENDOR_TRIAGE_BLOCKED"
             finally:
