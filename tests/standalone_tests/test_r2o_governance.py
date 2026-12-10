@@ -24,7 +24,7 @@ def test_owner_only_write_and_candidate_identity():
         if "/collaborators?" in path:
             return [{"login": "fixture", "permissions": dict.fromkeys(
                 ("admin", "maintain", "push", "triage", "pull"), True)},
-                {"login": "external", "permissions": {"admin": False, "maintain": False,
+                {"login": "fixture-unapproved-identity", "permissions": {"admin": False, "maintain": False,
                    "push": True, "triage": False, "pull": True}}]
         if path.endswith("/branches/main"):
             return {"protected": False, "commit": {"sha": "a" * 40,
@@ -38,4 +38,4 @@ def test_owner_only_write_and_candidate_identity():
     for name in ("owner_only_write_access", "main_protected", "actions_token_readonly"):
         assert report["checks"][name] == "FAIL"
     assert report["status"] == "BLOCKED"
-    assert "external" not in str(report)
+    assert "fixture-unapproved-identity" not in str(report)
