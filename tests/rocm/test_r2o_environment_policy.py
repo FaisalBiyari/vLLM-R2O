@@ -296,3 +296,52 @@ def test_unified_attention_local_tuning_uses_query_device(
         check.assert_called_once_with(device)
     else:
         check.assert_not_called()
+
+
+@pytest.mark.parametrize("index,current,expected", [(0, 1, 0), (1, 0, 1), (None, 1, 1)])
+def test_skinny_gemm_cu_and_arch_use_same_owning_ordinal(monkeypatch, index, current, expected):
+    import ast
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    path = ROOT / "vllm/model_executor/layers/utils.py"
+    tree = ast.parse(path.read_text())
+    helper = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
+                  and n.name == "_rocm_skinny_device_info")
+    arch = Mock(side_effect=lambda i: ("gfx1030", "gfx90a")[i])
+    cu = Mock(side_effect=lambda i: (60, 110)[i])
+    monkeypatch.setitem(sys.modules, "vllm.platforms.rocm_arch",
+                        SimpleNamespace(get_gcn_arch=arch))
+    ns = {"torch": SimpleNamespace(device=object,
+             cuda=SimpleNamespace(current_device=lambda: current)),
+          "num_compute_units": cu}
+    exec(compile(ast.Module(body=[helper], type_ignores=[]), str(path), "exec"), ns)
+    assert ns["_rocm_skinny_device_info"](SimpleNamespace(index=index)) == (
+        ("gfx1030", "gfx90a")[expected], (60, 110)[expected])
+    arch.assert_called_once_with(expected)
+    cu.assert_called_once_with(expected)
+
+
+@pytest.mark.parametrize("xptr,wptr,contig,elems,alignment,expected", [
+    (16, 32, True, 100, 16, True),
+    (20, 32, True, 100, 16, False),
+    (20, 32, True, 100, 4, True),
+    (16, 34, True, 100, 4, False),
+    (16, 32, False, 100, 16, False),
+    (16, 32, True, 2**31, 16, False),
+])
+def test_skinny_vector_load_guards(xptr, wptr, contig, elems, alignment, expected):
+    import ast
+    from types import SimpleNamespace
+
+    path = ROOT / "vllm/model_executor/layers/utils.py"
+    tree = ast.parse(path.read_text())
+    helper = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
+                  and n.name == "_skinny_vector_layout_permits")
+    ns = {}
+    exec(compile(ast.Module(body=[helper], type_ignores=[]), str(path), "exec"), ns)
+    x = SimpleNamespace(is_contiguous=lambda: contig, data_ptr=lambda: xptr,
+                        numel=lambda: elems)
+    w = SimpleNamespace(is_contiguous=lambda: True, data_ptr=lambda: wptr,
+                        numel=lambda: 100)
+    assert ns["_skinny_vector_layout_permits"](x, w, alignment) is expected

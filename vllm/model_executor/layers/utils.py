@@ -453,6 +453,28 @@ def lmhead_skinny_guard_permits(weight: torch.Tensor, n: int) -> bool:
     return False
 
 
+def _rocm_skinny_device_info(device: torch.device) -> tuple[str, int]:
+    """Resolve the owning device, never implicit visible device zero."""
+    from vllm.platforms.rocm_arch import get_gcn_arch
+
+    index = device.index
+    if index is None:
+        index = torch.cuda.current_device()
+    return get_gcn_arch(index), num_compute_units(index)
+
+
+def _skinny_vector_layout_permits(x_view, weight, alignment=16) -> bool:
+    """Contiguity alone does not guarantee vector-load alignment."""
+    return (
+        x_view.is_contiguous()
+        and weight.is_contiguous()
+        and x_view.data_ptr() % alignment == 0
+        and weight.data_ptr() % 16 == 0
+        and x_view.numel() <= 2**31 - 1
+        and weight.numel() <= 2**31 - 1
+    )
+
+
 def rocm_unquantized_gemm_impl(
     x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
 ) -> torch.Tensor:
@@ -463,15 +485,11 @@ def rocm_unquantized_gemm_impl(
 
         return linear_batch_invariant(x, weight, bias)
 
-    from vllm.platforms.rocm import on_gfx1x, on_gfx9, on_gfx11, on_gfx950
-    from vllm.platforms.rocm import on_gfx1030
-
     n = x.numel() // x.size(-1)
     m = weight.shape[0]
     k = weight.shape[1]
 
-    cu_count = num_compute_units()
-
+    arch, cu_count = _rocm_skinny_device_info(x.device)
     _, fits_wvsplitkrc = wvsplitkrc_dispatch(n, k, m, cu_count)
 
     skinny_operands_compatible = weight.is_contiguous() and (
@@ -480,7 +498,7 @@ def rocm_unquantized_gemm_impl(
 
     use_skinny_reduce_counting = (
         envs.VLLM_ROCM_USE_SKINNY_GEMM
-        and on_gfx950()
+        and arch == "gfx950"
         and x.dtype in [torch.float16, torch.bfloat16]
         and x.dim() == 2
         and (
@@ -495,6 +513,8 @@ def rocm_unquantized_gemm_impl(
 
     if use_skinny_reduce_counting:
         x_view = x.reshape(-1, x.size(-1)).contiguous()
+        if not _skinny_vector_layout_permits(x_view, weight):
+            return torch.nn.functional.linear(x, weight, bias)
         return ops.wvSplitKrc(x_view, weight, cu_count, bias)
 
     # gfx1030 / RDNA2: split known rocBLAS N-cliff gate/up GEMMs.
@@ -502,7 +522,7 @@ def rocm_unquantized_gemm_impl(
     # Row slices preserve the original contiguous [N,K] weight layout.
     if (
         envs.VLLM_ROCM_USE_SKINNY_GEMM
-        and on_gfx1030()
+        and arch == "gfx1030"
         and x.dtype in [torch.float16, torch.bfloat16]
         and n >= 128
         and (m, k) in {(8704, 5120), (10240, 5120)}
@@ -519,7 +539,7 @@ def rocm_unquantized_gemm_impl(
     # Do not widen the general use_skinny / wvSplitK route to gfx1030.
     if (
         envs.VLLM_ROCM_USE_SKINNY_GEMM
-        and on_gfx1030()
+        and arch == "gfx1030"
         and x.dtype in [torch.float16, torch.bfloat16]
         and k % 8 == 0
         and weight.is_contiguous()
@@ -529,6 +549,8 @@ def rocm_unquantized_gemm_impl(
         and bias is None
     ):
         x_view = x.reshape(-1, x.size(-1)).contiguous()
+        if not _skinny_vector_layout_permits(x_view, weight, alignment=4):
+            return torch.nn.functional.linear(x, weight, bias)
         out = ops.LLMM1(weight, x_view, 4)
         return out.reshape(*x.shape[:-1], weight.shape[0])
 
@@ -541,7 +563,7 @@ def rocm_unquantized_gemm_impl(
     if (
         envs.VLLM_ROCM_USE_SKINNY_GEMM
         and envs.VLLM_ROCM_GFX1030_WVSPLITK
-        and on_gfx1030()
+        and arch == "gfx1030"
         and x.dtype in [torch.float16, torch.bfloat16]
         and k % 8 == 0
         and weight.is_contiguous()
@@ -564,7 +586,8 @@ def rocm_unquantized_gemm_impl(
                     "call#%d", n, m, k, _d["n"],
                 )
         x_view = x.reshape(-1, x.size(-1)).contiguous()
-        cu_count = num_compute_units()
+        if not _skinny_vector_layout_permits(x_view, weight):
+            return torch.nn.functional.linear(x, weight, bias)
         # opt-1c (0.9.3, 2026-10-09) hybrid dispatch. The C++ wvSplitK has cases
         # 6..25 (batch-generic, weight-read-once). The 2026-10-09 roofline sweep
         # shows the single-launch kernel is bandwidth-flat for n up to ~23 but
@@ -609,7 +632,7 @@ def rocm_unquantized_gemm_impl(
     # follow-on, requires a .so rebuild).
     if (
         envs.VLLM_ROCM_USE_SKINNY_GEMM
-        and on_gfx1030()
+        and arch == "gfx1030"
         and x.dtype in [torch.float16, torch.bfloat16]
         and k % 8 == 0
         and weight.is_contiguous()
@@ -619,6 +642,8 @@ def rocm_unquantized_gemm_impl(
         and bias is None
     ):
         x_view = x.reshape(-1, x.size(-1)).contiguous()
+        if not _skinny_vector_layout_permits(x_view, weight, alignment=4):
+            return torch.nn.functional.linear(x, weight, bias)
         out = torch.empty(n, m, device=x.device, dtype=x.dtype)
         for i in range(n):
             out[i] = ops.LLMM1(weight, x_view[i : i + 1], 4)
@@ -631,7 +656,8 @@ def rocm_unquantized_gemm_impl(
 
     skinny_gemm_enabled = (
         envs.VLLM_ROCM_USE_SKINNY_GEMM
-        and (on_gfx9() or on_gfx1x())
+        and (arch in ("gfx90a", "gfx942", "gfx950")
+             or (arch.startswith(("gfx11", "gfx12")) and arch != "gfx1250"))
         # build (gfx9/gfx11 ISA); fall back to torch GEMM there.
         # TODO GFX1250: Include once skinny GEMM is supported on gfx1250
         and x.dtype in [torch.float16, torch.bfloat16]
@@ -640,7 +666,7 @@ def rocm_unquantized_gemm_impl(
 
     # wvSplitK allows row strides. Perf impact is only validated on gfx11.
     weight_ok_for_wvsplitk = weight.is_contiguous() or (
-        on_gfx11() and weight.stride(1) == 1
+        arch.startswith("gfx11") and weight.stride(1) == 1
     )
 
     use_wvsplitk = (
@@ -671,6 +697,8 @@ def rocm_unquantized_gemm_impl(
 
     if use_llmm1:
         x_view = x.reshape(-1, x.size(-1)).contiguous()
+        if not _skinny_vector_layout_permits(x_view, weight, alignment=4):
+            return torch.nn.functional.linear(x, weight, bias)
         out = ops.LLMM1(weight, x_view, 4)
         return out.reshape(*x.shape[:-1], weight.shape[0])
 
@@ -813,14 +841,13 @@ def warmup_rocm_skinny_gemm_workspaces(device: torch.device) -> None:
     inside a cudagraph capture, where it would be taken from the graph's private
     pool and its zero-fill would become a replayed graph node.
     """
-    from vllm.platforms.rocm import on_gfx950
-
-    if not on_gfx950():
-        return
     try:
+        arch, cu_count = _rocm_skinny_device_info(device)
+        if arch != "gfx950":
+            return
         x = torch.zeros(16, 1024, dtype=torch.bfloat16, device=device)
         weight = torch.zeros(32, 1024, dtype=torch.bfloat16, device=device)
-        ops.wvSplitKrc(x, weight, num_compute_units())
+        ops.wvSplitKrc(x, weight, cu_count)
     except Exception:
         logger.debug("wvSplitKrc workspace warmup failed", exc_info=True)
 

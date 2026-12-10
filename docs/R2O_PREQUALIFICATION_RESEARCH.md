@@ -291,3 +291,23 @@ The rejected torch-c-dlpack-ext 0.1.5 wheel is diagnosed independently
 against its exact recorded hash. The report distinguishes actual WHEEL
 header values, compatibility tags and RECORD integrity from the strict
 policy verdict. No silent repair or publisher metadata modification.
+
+
+## 10. Native dispatch audit: device and layout identity
+
+Skinny GEMM previously called num_compute_units() with its default
+visible ordinal zero even when the owning activation was on another
+GPU. Some local predicates also inspected the current device. The
+dispatcher now resolves the activation's explicit ordinal for both
+effective architecture and cached CU count, with the same architecture
+sets and tuning cutovers; gfx950 workspace warmup uses its requested
+device. RDNA2 native routes and LLMM1 also check the actual contiguous
+view's pointer alignment and int32 element extent before vector loads.
+Unsupported offset/layout cases use ordinary linear rather than a
+native launch. No HSA override is introduced and no tuning threshold
+changes. CPU tests exercise mixed-device metadata and offset layouts;
+GPU execution/benchmark qualification remains outstanding.
+
+The inherited MI300-class L3-cache heuristic still consults the first
+AMD SMI handle, so its identity and memory-side-cache cap need separate
+PCI/UUID mapping review before mixed-device performance claims.
