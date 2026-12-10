@@ -223,3 +223,32 @@ def test_stage1_selector_uses_single_matching_upstream_revision():
     assert stage1_cpu.SELECTOR_BLOBS["src/rocm_sdk/_devel.py"] == "3af83986aca88186c6290fcc58a5102e14acee4f"
     assert stage1_cpu.SELECTOR_BLOBS["src/rocm_sdk/tests/core_test.py"] == "6fbd29b3073e11a596553b74547aa920188de63c"
     assert stage1_cpu.DIST_INFO_TEMPLATE_BLOB == "7c7b6fb53a48170bde825a42e637dafb6b8db0b2"
+
+
+import r2o_stage1_native as native_research
+
+
+def test_stage1_native_source_recipe_is_separately_identified():
+    import tomllib
+    project = tomllib.loads(native_research.PROJECT)
+    assert project["project"]["version"] == native_research.VERSION
+    assert "+" in native_research.VERSION
+    assert project["project"]["dependencies"] == ["torch==2.13.0+rocm10.1.0"]
+    assert "torch-c-dlpack-ext" not in project["build-system"]["requires"]
+    assert "--build-with-rocm" in native_research.BUILD
+    assert "--build-with-cuda" not in native_research.BUILD
+    assert "has_ext_modules" in native_research.SETUP
+    compile(native_research.BUILD, "fixture-build.py", "exec")
+    compile(native_research.SETUP, "fixture-setup.py", "exec")
+
+
+def test_stage1_native_derivation_rejects_unreviewed_loader():
+    with pytest.raises(ValueError, match="unreviewed original loader"):
+        native_research.derive_core(b"print('not the upstream source')\n")
+
+
+def test_stage1_native_source_rejects_wrong_digest(tmp_path):
+    path = tmp_path / "torch_c_dlpack_ext-0.1.5.tar.gz"
+    path.write_bytes(b"not the upstream archive")
+    with pytest.raises(ValueError, match="sdist identity mismatch"):
+        native_research.source_files(path)

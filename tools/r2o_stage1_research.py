@@ -285,7 +285,7 @@ def git_blob(raw):
     return hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
 
 
-def extension_source_review(catalog, work):
+def extension_source_review(catalog, work, retain=None):
     """Exact publisher sdist and the three reviewed upstream source identities."""
     name = EXT
     raw = catalog.request(inventory.PYPI + name + "/", closure.PYPI_HOST,
@@ -339,6 +339,9 @@ def extension_source_review(catalog, work):
         cfg = tomllib.loads(files["pyproject.toml"].decode())
         require(canonicalize_name(cfg["project"]["name"]) == EXT and
                 cfg["project"]["version"] == "0.1.5", "sdist project identity mismatch")
+        if retain is not None:
+            with retain.open("xb") as stream:
+                stream.write(path.read_bytes())
         return {"status": "EXACT_SOURCE_BYTES_MATCH_NOT_APPROVED",
                 "sha256": digest, "publisher_commit": EXT_SOURCE_COMMIT,
                 "build_file_git_blobs": identities,
