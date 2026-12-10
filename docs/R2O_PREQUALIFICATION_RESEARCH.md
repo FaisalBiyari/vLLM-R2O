@@ -520,3 +520,74 @@ reproduction on that revision. These are research observations, not
 release qualification. The source-built ROCm DLPack extension, full
 native build, selector source discrepancies, rebuilt dependency graph,
 native/OS screening and physical qualification remain open.
+
+
+## 13. Stage 1: FFI comparators, reproduced selector, native recipe and closure
+
+On 10 December 2026, CPU run 48556102102 (414 regressions) and
+research run 48556102269 on 0eba9283bc7a4753fa0aef45175a583d221e415e
+completed. The four candidate FFI versions (0.1.13.post3, 0.1.14.post1,
+0.1.15.post2, 0.1.16) all passed strict wheel verification, with no
+reported OSV advisory IDs. Each accepted the fixed TileLang 0.1.10
+graph and rejected the TileLang 0.1.12 and 0.1.16 alternatives.
+Select 0.1.16 for research, not production: exact loader and generator
+match e2179b2e82d39be91076da07d840720b6e706359, with full Torch/ABI and
+generator cache identity and Torch 2.13 C++20 support.
+
+### Selector source reconciliation and paired build
+
+Both previous mismatched templates match TheRock revision
+50dc7263a723e19ebc4a30f41fa9a845857c3869. All twelve static Python
+template identities now match. The generated distribution-info file
+preserves the exact upstream template and appends reviewed assignments
+and target lists, including the meta-package identity assignments from
+the pinned packaging generator. It is not an arbitrary editable
+normalization. Source archive SHA-256:
+e6616e62ebd1324031681e6e59349d46ee4f143a8d8f4f901a91c35c993041fc.
+Generated trailer SHA-256:
+c3d92bdc8d5063d71e1f9fd0caf7a433f46ec58173fcea9d1be7acf93183e6f4.
+
+Research run 48655925125 on 39d5656b22ef75caa61b7c3ff225949850762492
+produced two identical strict-verified wheels under the digest-pinned
+offline OCI fixture, with setuptools 84.1.0 and explicit gfx1030 selection:
+rocm-10.1.0-py3-none-any.whl, SHA-256
+d4bd632c4d6f5fda3179dc684e660516de7ecc71eb6b15e986f20e05084ead38.
+Both actual metadata closures passed. The generated wheel metadata differs
+from static sdist PKG-INFO; actual active requirements select core,
+libraries, devel and device-gfx1030 at 10.1.0. Preserve private report
+artifact 16459893944, SHA-256
+70950c706d1f0c5d7b86acd592f13374e888f21fc9fc7f7a74af2195e54c2fcb.
+The report is not a wheelhouse. The selector bytes were temporary;
+the research tool supports explicit private retention on a new run.
+
+### DLPack derivative and provisional graphs
+
+Run 48655384483 prepared the exact licensed source and reviewed
+FFI 0.1.16 generator for 0.1.5+r2o.rocm101.torch213. This is a new
+source-derived native distribution, not a repaired upstream wheel.
+No native compilation or import was performed. The source recipe now
+requires exact source-plan, build-input manifest, wheelhouse, installed
+distribution set and compiler digest identities. The output verifier
+checks real ELF identity, ROCm linkage, WHEEL/RECORD, declared Torch
+dependency and source/license identities. Native runtime remains
+unqualified. See R2O_STAGE1_NATIVE_BUILD.md.
+
+Both remediated graphs have 227 distributions and 226 actual wheel
+identities, with only the DLPack derivative unresolved. The matched
+compiler graph passes the provisional metadata comparison; the
+historical graph passes solely with the explicit simulated Torch/Triton
+exception and fails strict comparison. Both differ only in Triton.
+Fresh OSV screening completed all 234 queries, with no returned IDs.
+This covers public package identities and version comparators, not
+native binaries, operating system dependencies or the private derivative.
+
+The first real vLLM metadata probe reported a ValueError before
+successful metadata generation. The source snapshot validator previously
+excluded directory ancestors of explicitly selected files; it now
+permits only those necessary directory entries. The new probe also
+limits installation to the genuine Torch-matched metadata backend
+closure, rather than full native compiler/device extras. Controlled
+diagnostics distinguish setup, dependency, archive and execution errors.
+The synthetic CPU result is not a substitute for the actual setup.py
+probe. The full C++/HIP/Rust build, runtime ABI, native/OS screening and
+hardware gates remain open. No production requirement was relaxed.

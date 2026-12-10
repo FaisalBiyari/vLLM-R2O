@@ -800,6 +800,8 @@ def main():
     for name in ("input", "source", "output"):
         p.add_argument("--" + name, type=Path, required=True)
     p.add_argument("--revision", required=True)
+    p.add_argument("--retain-selector-dir", type=Path,
+                   help="Private, new directory for the independently reproduced research wheel")
     args = p.parse_args()
     os.umask(0o077)
     require(re.fullmatch(r"[0-9a-f]{40}", args.revision) and
@@ -823,6 +825,20 @@ def main():
                                          retain=work / "retained-selector")
         except ERRORS:
             selector = {"status": "SELECTOR_RESEARCH_BLOCKED"}
+        if args.retain_selector_dir is not None:
+            require(selector.get("status") == "REPRODUCIBLE_RESEARCH_WHEEL_NOT_APPROVED",
+                    "selector retention requires paired verification")
+            destination = args.retain_selector_dir
+            require(not destination.exists() and not destination.is_symlink(),
+                    "selector retention directory must be new")
+            destination.mkdir(mode=0o700)
+            candidate = work / "retained-selector" / "rocm-10.1.0-py3-none-any.whl"
+            target = destination / candidate.name
+            with target.open("xb") as stream:
+                with candidate.open("rb") as source_stream:
+                    shutil.copyfileobj(source_stream, stream)
+            require(archives.sha(target) == selector["builds"][0]["wheel_sha256"],
+                    "retained selector changed")
         from r2o_stage1_followup import run_followup
         try:
             retained = work / "retained-selector" / "rocm-10.1.0-py3-none-any.whl"
@@ -836,7 +852,10 @@ def main():
             json.dump(followup, stream, indent=2, sort_keys=True)
             stream.write("\n")
         print(json.dumps({"stage1_followup": {**{k: v for k, v in followup.items()
-                                                if k not in ("closures", "advisories")},
+                                                if k not in ("closures", "advisories", "native_build_inputs")},
+                          "native_build_inputs": {k: v for k, v in followup.get("native_build_inputs", {}).items()
+                                                  if k != "artifacts"},
+                          "native_build_input_count": len(followup.get("native_build_inputs", {}).get("artifacts", [])),
                           "closures": {scope: {k: v for k, v in data.items()
                                                if k not in ("artifacts", "research_root_requirements")}
                                        for scope, data in followup.get("closures", {}).items()}}},

@@ -1,0 +1,75 @@
+# R2O Stage 1 native source build (private research only)
+
+Do not use this as an installation or release approval. No GPU is needed
+to compile a host-side DLPack addon, but loading, ABI, numerical and
+physical qualification still require later testing.
+
+1. Obtain the private frozen closure evidence and exact repository
+   revision. Run the isolated Stage 1 research tool with its input,
+   source, revision and output parameters, adding
+   `--retain-selector-dir /absolute/private/new-selector-directory`.
+   Require paired selector builds, source provenance, strict wheel
+   verification and identical hashes. Compare the previous selector
+   digest in R2O_PREQUALIFICATION_RESEARCH.md; investigate any change.
+2. Review `stage1-followup.json`. Use only a complete
+   `native_build_inputs` object with status
+   NATIVE_BUILD_INPUT_IDENTITIES_RESEARCH_ONLY and no unresolved rows.
+   Export that exact object as a private JSON file, record its SHA-256,
+   acquire every exact wheel including the retained selector, and
+   independently verify all sizes, hashes, metadata and RECORD. Keep
+   only listed wheels in the wheelhouse. Do not substitute a candidate.
+3. Acquire the exact extension sdist and FFI 0.1.16 wheel plus an
+   independently fetched FFI source checkout at the commit pinned by
+   tools/r2o_stage1_native.py. Prepare without executing source:
+
+   ```bash
+   python3 tools/r2o_stage1_native.py prepare \
+       --sdist "$EXT_SDIST" --ffi-wheel "$FFI_WHEEL" \
+       --ffi-source "$FFI_SOURCE" --output "$NEW_RECIPE"
+   ```
+
+   Review resulting files, licenses and notices. Independently record
+   the source plan hash and preserve the exact recipe.
+4. Create a disposable, non-root Linux x86_64 CPython 3.12 build guest.
+   No network, GPU, credentials, host home, repository or daemon socket.
+   Review and record OS/SDK/toolchain identities and compiler binary
+   hash. Install only exact manifest wheels offline with
+   `--no-index --only-binary=:all: --require-hashes --find-links` and a
+   requirements file containing every manifest version, selected extras
+   and SHA-256. No `--no-deps`, CUDA shim, HSA override, metadata repair,
+   mutable toolchain or unreviewed extra packages. Installed environment
+   must match manifest. Use an immutable read-only wheelhouse and
+   private writable build/output paths. Builder identity checks
+   supplement, not replace, sandbox isolation.
+5. Inside the guest, run the generated build script. Variables must
+   denote reviewed absolute paths or independently recorded SHA-256
+   digests:
+
+   ```bash
+   python3 -I "$NEW_RECIPE/build_rocm.py" \
+       --source-plan-sha256 "$SOURCE_PLAN_SHA" \
+       --build-input-manifest "$INPUT_MANIFEST" \
+       --build-input-manifest-sha256 "$INPUT_MANIFEST_SHA" \
+       --wheelhouse "$WHEELHOUSE" \
+       --compiler "$CXX_PATH" --compiler-sha256 "$CXX_SHA" \
+       --rocm-home "$ROCM_HOME_PATH" --output "$NEW_OUTPUT_DIR"
+   ```
+
+   The builder uses the pinned ROCm generator, checks precise Torch
+   ROCm identity, explicitly links the reviewed HIP Torch libraries and
+   inspects resulting ELF. On error, stop and review.
+6. Independently verify the built wheel without importing it:
+
+   ```bash
+   python3 tools/r2o_stage1_native.py verify \
+       --wheel "$BUILT_WHEEL" \
+       --plan "$NEW_RECIPE/r2o-source-plan.json" \
+       --plan-sha256 "$SOURCE_PLAN_SHA"
+   ```
+
+   Privately retain verified wheel, manifests, source plan and complete
+   toolchain identities. Rebuild from a fresh recipe and investigate
+   differing outputs. This artifact remains research-only until both
+   dependency graphs are rebuilt with actual metadata, advisory/ABI
+   review is complete and physical tests pass. Do not publish this
+   wheel or change production pins based on this procedure.

@@ -160,6 +160,21 @@ def metadata_build_roots(version):
     return roots
 
 
+def actual_metadata_roots(version):
+    """Exact backend/import roots, not a full native SDK build environment."""
+    return [Requirement(raw) for raw in (
+        "setuptools==" + version, "setuptools-scm>=8", "setuptools-rust>=1.9",
+        "packaging>=24.2", "wheel==0.48.0",
+        "torch==" + native.TORCH, "triton==" + closure.MATCHED,
+        "rocm[libraries]==10.1.0",
+        "rocm-bootstrap==" + closure.RESEARCH_BOOTSTRAP)]
+
+
+def allowed_source_member(name, directory, paths):
+    return (any(name == p or name.startswith(p + "/") for p in paths)
+            or (directory and any(p.startswith(name + "/") for p in paths)))
+
+
 def exact_snapshot(source, revision, output):
     """Export only source needed by actual setup.py, never .git or credentials."""
     paths = ["setup.py", "pyproject.toml", "MANIFEST.in", "README.md", "LICENSE",
@@ -178,7 +193,7 @@ def exact_snapshot(source, revision, output):
             require(name not in seen and all(p not in ("", ".", "..") for p in name.split("/"))
                     and "\\" not in name and all(32 <= ord(c) < 127 for c in name)
                     and (member.isfile() or member.isdir())
-                    and any(name == p or name.startswith(p + "/") for p in paths),
+                    and allowed_source_member(name, member.isdir(), paths),
                     "invalid tracked source snapshot")
             seen.add(name)
     require({"setup.py", "pyproject.toml", "tools/build_rust.py", "vllm/envs.py"} <= seen,
@@ -276,7 +291,7 @@ def vllm_metadata_probe(graph, patched, selector, source, revision, env, work):
     for version, choice in ((graph["setuptools"]["version"], graph["setuptools"]),
                             (cpu.PATCHED, patched)):
         rows = build_input_rows({**graph, "setuptools": choice},
-                                metadata_build_roots(version), env)
+                                actual_metadata_roots(version), env)
         cases.append((version, rows))
         for row in rows.values():
             key = row["file"]
@@ -337,7 +352,7 @@ def vllm_metadata_probe(graph, patched, selector, source, revision, env, work):
                                   metadata=read_metadata_output(writable))
         except ERRORS as exc:
             record.update(status="ACTUAL_METADATA_PROBE_BLOCKED", error_kind=type(exc).__name__,
-                          phase=safe_phase(writable))
+                          phase=safe_phase(writable), reason=safe_build_error(exc))
         finally:
             shutil.rmtree(writable)
         results.append(record)
@@ -364,6 +379,24 @@ def native_build_manifest(graph, env, selector_available):
             "metadata_closure_validated": True, "native_abi_qualified": False}
 
 
+def safe_build_error(exc):
+    # Report only a fixed vocabulary; arbitrary exceptions may contain paths
+    # or upstream text.
+    allowed = {
+        "invalid tracked source snapshot", "incomplete actual build source",
+        "source snapshot too large", "invalid source revision",
+        "missing build dependency", "incompatible build dependency",
+        "unexpected build-only package", "build-only input budget exceeded",
+        "conflicting build artifact", "paired metadata input budget",
+        "metadata build input identity changed",
+        "metadata build input expansion limit", "wheel identity mismatch",
+        "strict wheel or sidecar validation failed", "wheel metadata differs from graph",
+        "ambiguous metadata output", "invalid metadata output directory",
+        "invalid build metadata", "unexpected actual metadata identity",
+    }
+    return str(exc) if str(exc) in allowed else "OTHER_BUILD_REVIEW_ERROR"
+
+
 def run_followup(graphs, source, revision, catalog, env, work, selector_path=None):
     # A separate catalog budget for this stage is supplied by the caller.
     result = {"approval": "NOT_APPROVED", "production_pins_changed": False,
@@ -379,8 +412,14 @@ def run_followup(graphs, source, revision, catalog, env, work, selector_path=Non
     selected, reports = research_graphs(graphs, source, env,
                                         {"setuptools": patched, stage1.FFI: ffi}, built)
     result["closures"] = reports
-    result["native_build_inputs"] = native_build_manifest(selected["torch_matched"], env,
-                                                          built is not None)
+    try:
+        result["native_build_inputs"] = native_build_manifest(
+            selected["torch_matched"], env, built is not None)
+    except ERRORS as exc:
+        result["native_build_inputs"] = {
+            "status": "NATIVE_BUILD_INPUT_REVIEW_BLOCKED",
+            "approval": "NOT_APPROVED", "error_kind": type(exc).__name__,
+            "reason": safe_build_error(exc)}
     result["graph_comparison"] = screen.compare_graphs(
         selected["torch_matched"], selected["historical_simulated_exception"])
     result["graph_comparison"]["both_metadata_comparators_present"] = True
@@ -403,5 +442,6 @@ def run_followup(graphs, source, revision, catalog, env, work, selector_path=Non
             base, patched, selector_path, source, revision, env, work)
     except ERRORS as exc:
         result["actual_vllm_metadata"] = {"status": "ACTUAL_METADATA_RESEARCH_BLOCKED",
-                                          "error_kind": type(exc).__name__}
+                                          "error_kind": type(exc).__name__,
+                                          "reason": safe_build_error(exc)}
     return result

@@ -317,3 +317,30 @@ def test_stage1_native_builder_requires_exact_offline_inputs_and_plan():
     assert "NATIVE_BUILD_INPUT_IDENTITIES_RESEARCH_ONLY" in native_research.BUILD
     assert "libtorch_hip.so" in native_research.BUILD
     compile(native_research.BUILD, "native-build.py", "exec")
+
+
+def test_stage1_actual_snapshot_allows_only_directory_ancestors():
+    paths = ["setup.py", "tools/build_rust.py", "vllm"]
+    check = stage1_followup.allowed_source_member
+    assert check("tools", True, paths)
+    assert not check("tools", False, paths)
+    assert check("tools/build_rust.py", False, paths)
+    assert not check("tools/private.py", False, paths)
+    assert check("vllm/envs.py", False, paths)
+    assert not check(".git/config", False, paths)
+
+
+def test_stage1_metadata_only_probe_uses_genuine_torch_without_native_sdk_extras():
+    roots = {mod.closure.identifier(r)[0]: r
+             for r in stage1_followup.actual_metadata_roots("84.1.0")}
+    assert str(roots["torch"]) == "torch==2.13.0+rocm10.1.0"
+    assert str(roots["triton"]) == "triton==" + mod.closure.MATCHED
+    assert str(roots["rocm"]) == "rocm[libraries]==10.1.0"
+    assert "torchvision" not in roots and "torchaudio" not in roots
+    assert "setuptools-rust" in roots and "setuptools-scm" in roots
+    assert str(roots["setuptools"]) == "setuptools==84.1.0"
+
+
+def test_stage1_build_error_diagnostics_never_echo_paths():
+    assert stage1_followup.safe_build_error(ValueError("invalid tracked source snapshot")) == "invalid tracked source snapshot"
+    assert stage1_followup.safe_build_error(ValueError("/private/path secret")) == "OTHER_BUILD_REVIEW_ERROR"
