@@ -275,3 +275,28 @@ private infrastructure details and actual candidate anew. No scanner
 rules or findings were suppressed. Private locator-containing logs and
 artifacts must be retained privately or removed from hosted history
 before any public visibility change, subject to the owner's review.
+
+
+### Hosted preliminary source catalog and privacy triage
+
+The main-only R2O preliminary source catalog workflow downloads the fixed
+Syft 1.57.2 Linux amd64 archive and verifies its pinned publisher SHA-256
+before checkout. It materializes and verifies the exact candidate Git
+blobs as inert data, compares path/mode/blob identities with the pinned
+upstream tree, and catalogs the source with explicit no-enrichment and
+no-unpinned-version-guess settings. Its counts-only summary records the
+CycloneDX catalog digest, component count, observed versions/license fields,
+candidate tree and textual privacy-indicator counts, not raw matches.
+The binary-prefix-skipped count explicitly excludes those files from the
+text scan. The source catalog is not a complete installed dependency graph,
+binary SBOM, history privacy scan, independent supplier attestation or
+license conclusion.
+
+Only while GitHub reports the repository is private does the workflow
+retain the actual preliminary CycloneDX source catalog and changed-path
+review (paths, source identities, SPDX-marker observations and numeric
+privacy locators; no matched text). Keep these artifacts private and
+review/remove them before changing visibility. They are not public
+release assets. Never treat SPDX marker absence or presence alone as a
+license verdict. The final independent license/provenance, full-history,
+historical asset and exact wheelhouse/runtime SBOM gates remain required.

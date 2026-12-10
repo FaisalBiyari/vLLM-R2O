@@ -19,7 +19,8 @@ OFFLINE = (
                    "tests/standalone_tests/test_r2o_hosted_audit.py",
                    "tests/standalone_tests/test_r2o_dependency_inventory.py",
                    "tests/standalone_tests/test_r2o_dependency_closure.py",
-                   "tests/standalone_tests/test_r2o_release_preflight.py"), ""),
+                   "tests/standalone_tests/test_r2o_release_preflight.py",
+                   "tests/standalone_tests/test_r2o_source_catalog.py"), ""),
     ("installer", ("tests/standalone_tests/test_r2o_install_security.py",), ""),
     ("serving", ("tests/standalone_tests/test_r2o_serving_security.py",), ""),
     ("launcher", ("tests/rocm/test_r2o_launch_environment.py",), ""),
@@ -377,6 +378,73 @@ jobs:
 '''
 
 
+SOURCE_CATALOG_CONTRACT = r'''name: R2O preliminary source catalog
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/r2o-source-catalog.yml'
+      - 'tools/r2o_source_catalog.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  source-catalog:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Retrieve pinned Syft scanner before checkout
+        run: |
+          set -eu
+          umask 077
+          mkdir "$RUNNER_TEMP/r2o-syft"
+          cd "$RUNNER_TEMP/r2o-syft"
+          curl -q --globoff --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --silent --show-error --location --max-redirs 5 --connect-timeout 30 --max-time 180 --output syft.tar.gz -- https://github.com/anchore/syft/releases/download/v1.57.2/syft_1.57.2_linux_amd64.tar.gz
+          echo 'ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b  syft.tar.gz' | sha256sum --check --status
+          tar -xOzf syft.tar.gz syft > syft
+          chmod 700 syft
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Catalog exact candidate source blobs and supplemental privacy indicators
+        env:
+          R2O_PRIVATE_REPOSITORY: ${{ github.event.repository.private }}
+        run: |
+          test "$(id -u)" != 0
+          /usr/bin/python3 -I -B tools/r2o_source_catalog.py --repo "$GITHUB_WORKSPACE" --revision "$GITHUB_SHA" --syft "$RUNNER_TEMP/r2o-syft/syft" --output "$RUNNER_TEMP/r2o-source-catalog"
+      - name: Upload counts-only preliminary source catalog summary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: r2o-source-catalog-summary-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/r2o-source-catalog/source-catalog-summary.json
+          if-no-files-found: error
+          retention-days: 30
+          include-hidden-files: false
+          overwrite: false
+      - name: Upload private-only preliminary catalog and changed-path review
+        if: github.event.repository.private == true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: r2o-private-source-catalog-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/r2o-source-catalog/private/source.cdx.json
+            ${{ runner.temp }}/r2o-source-catalog/private/source-review.json
+          if-no-files-found: error
+          retention-days: 30
+          include-hidden-files: false
+          overwrite: false
+'''
+
+
 def validate_workflows(root):
     """Fail closed on changes to the supported hosted CI workflows."""
     import yaml
@@ -396,7 +464,8 @@ def validate_workflows(root):
     active = sorted((root / ".github/workflows").glob("*.y*ml"))
     contracts = {"r2o-cpu.yml": CPU_WORKFLOW_CONTRACT,
                  "r2o-source-audit.yml": AUDIT_WORKFLOW_CONTRACT,
-                 "r2o-dependency-inventory.yml": DEPENDENCY_WORKFLOW_CONTRACT}
+                 "r2o-dependency-inventory.yml": DEPENDENCY_WORKFLOW_CONTRACT,
+                 "r2o-source-catalog.yml": SOURCE_CATALOG_CONTRACT}
     require([p.name for p in active] == sorted(contracts),
             "unreviewed or missing active CI workflow")
     for path in active:

@@ -16,7 +16,9 @@ spec.loader.exec_module(policy)
 WORKFLOW = (ROOT / ".github/workflows/r2o-cpu.yml").read_text()
 AUDIT_WORKFLOW = (ROOT / ".github/workflows/r2o-source-audit.yml").read_text()
 DEPENDENCY_WORKFLOW = (ROOT / ".github/workflows/r2o-dependency-inventory.yml").read_text()
-WORKFLOW_NAMES = ["r2o-cpu.yml", "r2o-dependency-inventory.yml", "r2o-source-audit.yml"]
+SOURCE_CATALOG_WORKFLOW = (ROOT / ".github/workflows/r2o-source-catalog.yml").read_text()
+WORKFLOW_NAMES = ["r2o-cpu.yml", "r2o-dependency-inventory.yml", "r2o-source-audit.yml",
+                  "r2o-source-catalog.yml"]
 
 
 class PolicyTests(unittest.TestCase):
@@ -29,6 +31,7 @@ class PolicyTests(unittest.TestCase):
         self.workflows.mkdir(parents=True)
         (self.workflows / "r2o-source-audit.yml").write_text(AUDIT_WORKFLOW)
         (self.workflows / "r2o-dependency-inventory.yml").write_text(DEPENDENCY_WORKFLOW)
+        (self.workflows / "r2o-source-catalog.yml").write_text(SOURCE_CATALOG_WORKFLOW)
 
     def report(self, cases, profile="offline", suite="installer", summary=""):
         self.xml.write_text(f"<testsuites><testsuite {summary}>{cases}</testsuite></testsuites>")
@@ -209,6 +212,24 @@ class PolicyTests(unittest.TestCase):
             with self.subTest(old=old):
                 self.assertIn(old, DEPENDENCY_WORKFLOW)
                 path.write_text(DEPENDENCY_WORKFLOW.replace(old, new))
+                with self.assertRaises(ValueError):
+                    policy.validate_workflows(self.root)
+
+    def test_source_catalog_private_boundary(self):
+        path = self.workflows / "r2o-source-catalog.yml"
+        for old, new in (
+            ("contents: read", "contents: write"),
+            ("if: github.event.repository.private == true", "if: always()"),
+            ("R2O_PRIVATE_REPOSITORY: ${{ github.event.repository.private }}",
+             "R2O_PRIVATE_REPOSITORY: true"),
+            ("persist-credentials: false", "persist-credentials: true"),
+            ("ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b", "0" * 64),
+            ("path: ${{ runner.temp }}/r2o-source-catalog/source-catalog-summary.json",
+             "path: ${{ runner.temp }}/r2o-source-catalog"),
+        ):
+            with self.subTest(old=old):
+                self.assertIn(old, SOURCE_CATALOG_WORKFLOW)
+                path.write_text(SOURCE_CATALOG_WORKFLOW.replace(old, new))
                 with self.assertRaises(ValueError):
                     policy.validate_workflows(self.root)
 
