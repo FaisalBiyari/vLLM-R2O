@@ -48,3 +48,8 @@ def test_inert_indicators_and_format_detection():
     assert mod.magic(b"\x7fELF") == "ELF"
     assert mod.indicators(b"\0/home/fixture/file\0http://fixture.local/test") == {
         "local_dns_name": 1, "user_home_path": 1}
+
+
+def test_manifest_requires_exact_assets_not_empty_directory(tmp_path):
+    with pytest.raises(ValueError, match="inventory"):
+        mod.inspect_sum_manifest(tmp_path)

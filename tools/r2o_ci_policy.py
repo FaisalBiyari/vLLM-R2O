@@ -481,12 +481,16 @@ jobs:
         run: |
           set -eu
           umask 077
-          mkdir "$RUNNER_TEMP/r2o-historical-assets"
-          cd "$RUNNER_TEMP/r2o-historical-assets"
-          gh api --method GET -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/837496540" > alu_attn-0.13.1-cp312-cp312-linux_x86_64.whl
-          gh api --method GET -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/837496571" > vllm-0.12.0+rocm101-cp312-cp312-linux_x86_64.whl
-          gh api --method GET -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/837496583" > SHA256SUMS.txt
+          mkdir -p "$RUNNER_TEMP/r2o-historical-assets/files"
+          cd "$RUNNER_TEMP/r2o-historical-assets/files"
+          if ! gh api --method GET -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/837496540" > alu_attn-0.13.1-cp312-cp312-linux_x86_64.whl ||
+             ! gh api --method GET -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/837496571" > vllm-0.12.0+rocm101-cp312-cp312-linux_x86_64.whl ||
+             ! gh api --method GET -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/837496583" > SHA256SUMS.txt; then
+            echo 'HISTORICAL_ASSET_DOWNLOAD_BLOCKED; continue tracked-binary triage only.'
+            exit 0
+          fi
           printf '%s\n' 'b9718e855e63f11aeaf7d87fa8384c48ef6353eb369d311550203ea07a0e4e02  alu_attn-0.13.1-cp312-cp312-linux_x86_64.whl' 'e678b4559ff071a89bc9a34741a4ff7e00d48c4bd5d998d122bd4aa5a0afb3bb  vllm-0.12.0+rocm101-cp312-cp312-linux_x86_64.whl' '72eb8f38c3418a4159009c284ed452727cf0bcb19d7c3851e07431ac65d1fd39  SHA256SUMS.txt' | sha256sum --check --status
+          touch ../DOWNLOAD_COMPLETE
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false

@@ -171,17 +171,28 @@ def main():
         require(re.fullmatch(r"[0-9a-f]{40}", args.revision)
                 and os.environ.get("R2O_PRIVATE_REPOSITORY") == "true",
                 "private review required")
-        sums = inspect_sum_manifest(args.assets)
+        # Absence of the exact read-only download success marker is a
+        # blocker, not an empty historical asset inventory or a pass.
+        sums = None
+        historical_status = "HISTORICAL_ASSET_DOWNLOAD_BLOCKED"
+        if (args.assets / "DOWNLOAD_COMPLETE").is_file():
+            try:
+                sums = inspect_sum_manifest(args.assets / "files")
+                historical_status = "HISTORICAL_ARCHIVE_TRIAGE_ONLY"
+            except (OSError, ValueError):
+                historical_status = "HISTORICAL_ASSET_IDENTITY_REJECTED"
         with tempfile.TemporaryDirectory(prefix="r2o-historical-review-") as temp:
             work = Path(temp)
             rows, tracked = inspect_tracked(args.repo, args.revision, work)
-            results = [inspect_wheel(args.assets / name, work) for name in sorted(sums)]
+            results = [inspect_wheel(args.assets / "files" / name, work)
+                       for name in sorted(sums or {})]
             tree = git(args.repo, isolated_env(work), "rev-parse",
                        args.revision + "^{tree}").decode().strip()
             args.output.mkdir(mode=0o700)
             summary = {"schema": 1, "revision": args.revision, "tree": tree,
-                       "historical_tag": "v0.12.0", "archive_digests_match": True,
-                       "manifest_matches": True, "tracked_binary_triage": tracked,
+                       "historical_tag": "v0.12.0", "historical_status": historical_status,
+                       "archive_digests_match": sums is not None,
+                       "manifest_matches": sums is not None, "tracked_binary_triage": tracked,
                        "wheels": [r[0] for r in results],
                        "release_qualification": "NOT_ESTABLISHED"}
             for name, data in (("summary.json", summary), ("private-binary-review.json",

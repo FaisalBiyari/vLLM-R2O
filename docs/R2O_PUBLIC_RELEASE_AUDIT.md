@@ -353,3 +353,11 @@ No raw strings or ELF dynamic table contents are printed; path/member
 review data are retained privately for seven days. This is not complete
 format-specific metadata, recursive archive, native dependency, license,
 ABI or privacy qualification. Never publish the private review artifact.
+
+
+Hosted run 48503703997 returned HTTP 403 during the read-only download
+of draft assets. The workflow now records that condition as
+HISTORICAL_ASSET_DOWNLOAD_BLOCKED while completing tracked binary triage.
+A successful tracked-binary report is not a successful draft-asset audit.
+The owner must obtain the exact approved archive copies with their own
+authorized access, without expanding the Actions token or publishing the draft.
