@@ -29,9 +29,11 @@ Dependabot is limited to proposed GitHub Actions updates for manual review.
 All eight issue forms route fork-specific reports to R2O and require
 sanitized evidence, not unpinned diagnostic downloads or raw logs.
 The active workflow definitions are the reviewed CPU, source audit,
-source catalog, dependency inventory and private historical artifact review
-workflows. All use GitHub-hosted runners, full action SHA pins and read-only
-contents permissions. External
+source catalog, dependency inventory, private historical artifact review,
+and frozen research archive verification workflows. All use GitHub-hosted
+runners, full action SHA pins and read-only contents permissions. The
+frozen archive workflow also has read-only actions permission to retrieve
+the exact digest-verified prior research artifact before source checkout. External
 integrations must still be independently checked and disabled/restricted
 where not needed (including Mergify, autoscaling, Buildkite, coverage,
 webhooks and any deployment integrations).

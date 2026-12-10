@@ -311,3 +311,43 @@ GPU execution/benchmark qualification remains outstanding.
 The inherited MI300-class L3-cache heuristic still consults the first
 AMD SMI handle, so its identity and memory-side-cache cap need separate
 PCI/UUID mapping review before mixed-device performance claims.
+
+
+## 2026-12-10: frozen archive verification and setuptools remediation
+
+The original dependency closure artifact 16382421032 was verified by
+SHA-256 before use. Hosted runs 48508581259 and 48509192089 downloaded all
+213 previously sidecar-only archives (600868222 bytes) and matched every
+archive and embedded METADATA hash. Strict verification accepted 212.
+The remaining torch-c-dlpack-ext 0.1.5 archive has contradictory
+Root-Is-Purelib headers ("true" and "False"), despite verified RECORD
+and matching tags. Do not repair publisher bytes or relax the wheel
+validator; investigate a compatible publisher-corrected distribution.
+Tilelang 0.1.10 depends on this package for Python versions below 3.14.
+
+Both acquisition manifests have 227 entries (226 wheels and one source
+selector). Their artifact lists differ only at Triton. 225/226 wheels
+in each graph now have strict archive evidence; selector wheel remains
+unbuilt. The temporary archive cache was not persisted. Download the
+exact reviewed artifact bundle 16384703439 (SHA-256
+124f1da3689650e8149009398a84db5c9c6b0084b6efd937276790743f90faf8)
+before expiry. Treat the JSON acquisition manifests as research inputs,
+not install locks or authorization.
+
+Exact candidate setuptools wheels 83.0.0 and 84.1.0 both passed archive
+validation. Fresh OSV returned one advisory ID for 83.0.0 and none for
+84.1.0. The currently selected 79.0.1 retains three advisory identifiers.
+The three known active ROCm root constraints reject both alternatives.
+Replacing precisely those constraints in a counterfactual closure check
+leaves both graphs otherwise unchanged; four active transitive parents
+accept both candidates. The separate generic pyproject build constraint
+also needs review. Static scans found no pkg_resources token in non-vendored
+vLLM runtime files, the 2372 Python files of the selected Torch wheel,
+or the 140 Python files in each Triton wheel. This is not complete
+transitive/runtime/build compatibility proof. Prefer 84.1.0 as a future
+isolated research arm, without modifying existing production pins.
+
+The 213-wheel results and setuptools evidence refer to the frozen
+dependency graph, not to final source revision qualification. The
+additional native source review and upstream candidate plan is in
+[R2O_UPSTREAM_PERFORMANCE_REVIEW.md](R2O_UPSTREAM_PERFORMANCE_REVIEW.md).
