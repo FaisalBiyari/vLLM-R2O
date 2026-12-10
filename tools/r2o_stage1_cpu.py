@@ -39,6 +39,14 @@ PATCHED = "84.1.0"
 PATCHED_SHA = "5231689c6ac8156cd155cfb98c3fd6fb252c3e7e9bd3d78b64d3c55f132624c9"
 # Official linux/amd64 Python 3.12.16 slim-trixie manifest; research only.
 DOCKER_IMAGE = "docker.io/library/python@sha256:4a68d3169325c47e1bafbb86425220f03fbdff6f079a419e8d39407183288217"
+# Official Python 3.12.16-trixie linux/amd64 manifest observed on Docker Hub.
+# Research compiler fixture only, never deployment.
+BUILD_IMAGE = "docker.io/library/python@sha256:631acd64e92a5dab57dd4e3bfcb2357b5483647f4eb54bd6a1472a49254214c4"
+
+
+def sandbox_image(profile):
+    require(profile in ("cpu", "metadata", "native"), "unknown sandbox resource profile")
+    return DOCKER_IMAGE if profile == "cpu" else BUILD_IMAGE
 FFI_UPSTREAM = {
     "0.1.11": ("3c35034fd1026011736e19a4e0e1ed0f22058c42",
                "7012108478edc584cbca0e1b1f9ac769d9eca6ab",
@@ -319,8 +327,9 @@ def docker_command(prefix, inputs, writable, name, profile="cpu"):
             "," not in str(inputs) and "," not in str(writable) and
             not inputs.is_symlink() and not writable.is_symlink(),
             "invalid research mount")
-    require(profile in ("cpu", "metadata"), "unknown sandbox resource profile")
-    memory, pids = ("4g", "192") if profile == "metadata" else ("768m", "96")
+    image = sandbox_image(profile)
+    memory, pids = (("5g", "192") if profile == "native" else
+                    ("4g", "192") if profile == "metadata" else ("768m", "96"))
     return [*prefix, "run", "--rm", "--name", name, "--pull=never",
             "--platform=linux/amd64", "--network=none", "--read-only",
             "--user", f"{os.getuid()}:{os.getgid()}", "--cap-drop=ALL",
@@ -332,8 +341,9 @@ def docker_command(prefix, inputs, writable, name, profile="cpu"):
             "--workdir=/work", "--env=HOME=/work/home", "--env=LC_ALL=C.UTF-8",
             "--env=SOURCE_DATE_EPOCH=1700000000", "--env=PIP_CONFIG_FILE=/dev/null",
             "--env=PIP_DISABLE_PIP_VERSION_CHECK=1",
-            *(["--env=TMPDIR=/work/tmp"] if profile == "metadata" else []),
-            "--entrypoint=/usr/local/bin/python3", DOCKER_IMAGE]
+            *(["--env=TMPDIR=/work/tmp", "--env=ROCM_SDK_TARGET_FAMILY=gfx1030"]
+              if profile in ("metadata", "native") else []),
+            "--entrypoint=/usr/local/bin/python3", image]
 
 
 def isolated_runner(inputs, writable, profile="cpu"):
@@ -342,6 +352,7 @@ def isolated_runner(inputs, writable, profile="cpu"):
     Failure of either isolation preflight never authorizes host execution.
     The OCI image is only a research fixture, not a production base image.
     """
+    image = sandbox_image(profile)
     env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
     netns = os.readlink("/proc/self/ns/net")
     preflight = ["-I", "-S", "-c",
@@ -377,17 +388,17 @@ def isolated_runner(inputs, writable, profile="cpu"):
         require(config.is_dir() and not config.is_symlink(), "invalid Docker config")
         prefix = ["/usr/bin/docker", "--host=unix:///var/run/docker.sock",
                   "--config", str(config)]
-        if call([*prefix, "pull", "--platform=linux/amd64", DOCKER_IMAGE], 120):
+        if call([*prefix, "pull", "--platform=linux/amd64", image], 240):
             return None, {**report, "oci_status": "PINNED_IMAGE_PULL_BLOCKED"}
         inspect = subprocess.run([*prefix, "image", "inspect", "--format",
                                   "{{.Os}}/{{.Architecture}} {{json .RepoDigests}}",
-                                  DOCKER_IMAGE], env=env, capture_output=True,
+                                  image], env=env, capture_output=True,
                                  timeout=20, check=False)
         require(inspect.returncode == 0 and len(inspect.stdout) <= 8192,
                 "OCI image inspection failed")
         osarch, _, digests = inspect.stdout.decode().strip().partition(" ")
         require(osarch == "linux/amd64" and any(
-            d.split("@")[-1] == DOCKER_IMAGE.split("@")[-1]
+            d.split("@")[-1] == image.split("@")[-1]
             and d.split("@")[0] in ("python", "library/python", "docker.io/library/python")
             for d in json.loads(digests)), "OCI manifest identity mismatch")
 
@@ -413,7 +424,7 @@ def isolated_runner(inputs, writable, profile="cpu"):
         if rc:
             return None, {**report, "oci_status": "OCI_PREFLIGHT_BLOCKED", "oci_exit": rc}
         return docker_run, {"sandbox": "restricted_oci", "network_isolated": True,
-                            "oci_image": DOCKER_IMAGE,
+                            "oci_image": image,
                             "bubblewrap_preflight_exit": code}
     except ERRORS:
         return None, {**report, "oci_status": "OCI_UNAVAILABLE_OR_IDENTITY_BLOCKED"}

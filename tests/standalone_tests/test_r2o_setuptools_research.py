@@ -344,3 +344,24 @@ def test_stage1_metadata_only_probe_uses_genuine_torch_without_native_sdk_extras
 def test_stage1_build_error_diagnostics_never_echo_paths():
     assert stage1_followup.safe_build_error(ValueError("invalid tracked source snapshot")) == "invalid tracked source snapshot"
     assert stage1_followup.safe_build_error(ValueError("/private/path secret")) == "OTHER_BUILD_REVIEW_ERROR"
+
+
+def test_stage1_metadata_and_native_use_pinned_full_image(tmp_path):
+    for profile in ("metadata", "native"):
+        cmd = stage1_cpu.docker_command(["docker"], tmp_path / "inputs",
+                                        tmp_path / "work", "fixture", profile)
+        assert cmd[-1] == stage1_cpu.BUILD_IMAGE
+        assert "--network=none" in cmd and "--read-only" in cmd
+        assert "--env=ROCM_SDK_TARGET_FAMILY=gfx1030" in cmd
+    assert stage1_cpu.BUILD_IMAGE != stage1_cpu.DOCKER_IMAGE
+
+
+def test_stage1_import_diagnostic_rejects_uncontrolled_strings(tmp_path):
+    import json
+    (tmp_path / "diagnostic.json").write_text(json.dumps({
+        "kind": "ImportError", "module": "torch._C",
+        "libraries": ["libnuma.so.1"], "missing_shared_object": True,
+        "private": "/secret/path"}))
+    assert stage1_followup.read_import_diagnostic(tmp_path) == {
+        "kind": "ImportError", "module": "torch._C",
+        "libraries": ["libnuma.so.1"], "missing_shared_object": True}

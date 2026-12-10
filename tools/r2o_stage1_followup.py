@@ -204,16 +204,21 @@ def exact_snapshot(source, revision, output):
 # backend. It does not compile C++/HIP/Rust or install the generated metadata.
 METADATA_PROBE = r'''
 import importlib.metadata as md
+import re
+import site
 import json
 import os
 import sys
 import tarfile
 from pathlib import Path
 
-sys.path.insert(0, "/work/site")
 assert os.getuid() != 0
 assert os.readlink("/proc/self/ns/net") != sys.argv[2]
 assert not Path("/dev/kfd").exists() and not Path("/dev/dri").exists()
+os.environ["ROCM_SDK_TARGET_FAMILY"] = "gfx1030"
+# Process the exact independently verified wheels' ordinary site hooks only
+# inside the restricted guest. -I -S otherwise bypasses .pth initialization.
+site.addsitedir("/work/site")
 assert md.version("setuptools") == sys.argv[1]
 assert md.version("torch") == "2.13.0+rocm10.1.0"
 assert md.version("triton") == "3.8.0+git669b31ac.rocm10.1.0"
@@ -221,9 +226,22 @@ assert md.version("rocm") == "10.1.0"
 def phase(value):
     Path("/work/phase.json").write_text(json.dumps({"phase": value}))
 phase("IMPORT_TORCH")
-import torch
-assert torch.__version__ == "2.13.0+rocm10.1.0"
-assert torch.version.hip is not None and torch.version.cuda is None
+try:
+    import torch
+    assert torch.__version__ == "2.13.0+rocm10.1.0"
+    assert torch.version.hip is not None and torch.version.cuda is None
+except Exception as exc:
+    diagnostic = {"kind": type(exc).__name__}
+    module = getattr(exc, "name", None)
+    if isinstance(module, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]{0,127}", module):
+        diagnostic["module"] = module
+    text = str(exc)
+    sonames = re.findall(r"\b(lib[A-Za-z0-9_.+-]{1,120}\.so(?:\.[0-9]+)*)(?=[:\s,\x27\x22]|$)", text)
+    diagnostic["libraries"] = sorted(set(sonames))[:16]
+    diagnostic["missing_shared_object"] = "cannot open shared object file" in text
+    diagnostic["undefined_symbol"] = "undefined symbol" in text
+    Path("/work/diagnostic.json").write_text(json.dumps(diagnostic))
+    raise
 phase("IMPORT_BUILD_BACKEND")
 from setuptools import build_meta
 root = Path("/work/source")
@@ -254,6 +272,33 @@ def safe_phase(writable):
         except (ValueError, KeyError, TypeError, OSError):
             pass
     return "UNOBSERVED"
+
+
+def read_import_diagnostic(writable):
+    path = writable / "diagnostic.json"
+    if not path.is_file() or path.is_symlink() or path.stat().st_size > 4096:
+        return {}
+    try:
+        data = json.loads(path.read_text(), object_pairs_hook=closure.lock.unique_object)
+        result = {}
+        if data.get("kind") in ("ImportError", "ModuleNotFoundError", "OSError",
+                                "FileNotFoundError", "RuntimeError", "AssertionError",
+                                "AttributeError", "ValueError"):
+            result["kind"] = data["kind"]
+        if isinstance(data.get("module"), str) and re.fullmatch(
+                r"[A-Za-z_][A-Za-z0-9_.]{0,127}", data["module"]):
+            result["module"] = data["module"]
+        libraries = data.get("libraries")
+        if isinstance(libraries, list) and len(libraries) <= 16 and all(
+                isinstance(x, str) and re.fullmatch(r"lib[A-Za-z0-9_.+-]{1,120}\.so(?:\.[0-9]+)*", x)
+                for x in libraries):
+            result["libraries"] = libraries
+        for flag in ("missing_shared_object", "undefined_symbol"):
+            if type(data.get(flag)) is bool:
+                result[flag] = data[flag]
+        return result
+    except (ValueError, TypeError, OSError):
+        return {}
 
 
 def read_metadata_output(writable):
@@ -346,7 +391,8 @@ def vllm_metadata_probe(graph, patched, selector, source, revision, env, work):
                           os.readlink("/proc/self/ns/net")], 240)
                 if rc:
                     record.update(status="ACTUAL_METADATA_PROBE_FAILED", exit=rc,
-                                  phase=safe_phase(writable))
+                                  phase=safe_phase(writable),
+                                  import_diagnostic=read_import_diagnostic(writable))
                 else:
                     record.update(status="ACTUAL_VLLM_METADATA_PASS_NOT_NATIVE_BUILD",
                                   metadata=read_metadata_output(writable))
@@ -363,7 +409,9 @@ def vllm_metadata_probe(graph, patched, selector, source, revision, env, work):
     return {"status": "PAIRED_ACTUAL_METADATA_PASS_NOT_NATIVE_BUILD" if equal
             else "ACTUAL_METADATA_REVIEW_REQUIRED", "results": results,
             "actual_metadata_equal": equal, "native_build_performed": False,
-            "source_snapshot_sha256": archives.sha(inputs / "source.tar")}
+            "source_snapshot_sha256": archives.sha(inputs / "source.tar"),
+            "site_initialization": "verified_target_site_addsitedir",
+            "explicit_target_before_import": "gfx1030"}
 
 
 def native_build_manifest(graph, env, selector_available):
