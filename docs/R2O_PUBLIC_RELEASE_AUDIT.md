@@ -300,3 +300,35 @@ review/remove them before changing visibility. They are not public
 release assets. Never treat SPDX marker absence or presence alone as a
 license verdict. The final independent license/provenance, full-history,
 historical asset and exact wheelhouse/runtime SBOM gates remain required.
+
+
+#### First source catalog observation and targeted privacy disposition
+
+Hosted run 48495574200 reviewed revision
+7c3f190b1cb66cbf212ccd785c882cd5c79ebcf3 (tree
+0b51e5db78a5b33e4bbb67996636c3951dcb0dac). Syft 1.57.2 produced a
+CycloneDX 1.7 source catalog of 642 components (636 with observed
+versions), 457 dependency records and no observed component license
+fields. This is a source catalog, not a license-complete or installed
+dependency SBOM.
+
+The verified private catalog archive contained 9,301 tracked blobs and
+303 modified/added paths. All 17 textual privacy category/line matches
+in changed paths were individually inspected: six inherited CI test
+lines and one inherited code expression matched the exact upstream
+lines; the remaining ten matches were synthetic regression fixtures or
+the scanner's own pattern definitions. No private lab infrastructure
+or credential was identified in those 17 matches. Do not suppress those
+rules, carry the disposition over to changed blobs, or infer that
+unchanged upstream content, binary files, filenames, full history and
+historical assets are clear. Ninety-four NUL-prefix files were excluded
+from the textual scan and still require binary review.
+
+Of the 174 modified/added paths without an observed SPDX marker, 48
+are the exact reviewed 47-file Triton vendor inventory and its original
+LICENSE. The source catalog now reconciles those blobs and modes against
+the pinned, previously reviewed manifest and separately counts other
+modified and added paths without markers. Do not add or change vendor
+headers simply to reduce the count. Review the remaining sources,
+configuration, documentation and patch archives by provenance and
+applicable license obligations. No category is an automatic legal pass.

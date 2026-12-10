@@ -58,3 +58,34 @@ def test_catalog_validation_and_nonconclusive_license_status(tmp_path):
     path.write_text(json.dumps(data))
     with pytest.raises(ValueError, match="duplicate"):
         catalog.catalog_summary(path)
+
+
+def test_reviewed_vendor_inventory_is_exact_and_not_a_blanket_marker_waiver():
+    import subprocess
+    raw = subprocess.check_output(
+        ["git", "-C", str(ROOT), "ls-files", "-s", "-z", "--",
+         catalog.VENDOR_MANIFEST, catalog.VENDOR_PREFIX])
+    rows = []
+    for entry in raw.decode().split("\0"):
+        if not entry:
+            continue
+        meta, path = entry.split("\t", 1)
+        mode, blob, stage = meta.split()
+        assert stage == "0"
+        rows.append({"path": path, "mode": mode, "git_blob": blob,
+                     "sha256": catalog.file_sha(ROOT / path),
+                     "spdx_header_observed": False})
+    reviewed = catalog.reviewed_vendor_inventory(rows, ROOT)
+    assert len(reviewed) == 48
+    result = catalog.attribution_triage(rows, {}, reviewed)
+    assert result["missing_marker_partition"] == {
+        "reviewed_exact_vendor_paths_without_marker": 48,
+        "other_modified_upstream_paths_without_marker": 0,
+        "other_added_paths_without_marker": 1}
+    assert result["license_verdict"] == "NOT_ESTABLISHED"
+    with pytest.raises(ValueError, match="differ"):
+        catalog.reviewed_vendor_inventory(
+            [row for row in rows if row["path"] != catalog.VENDOR_PREFIX + "LICENSE"], ROOT)
+    extra = {**rows[-1], "path": catalog.VENDOR_PREFIX + "unreviewed.py"}
+    with pytest.raises(ValueError, match="differ"):
+        catalog.reviewed_vendor_inventory([*rows, extra], ROOT)

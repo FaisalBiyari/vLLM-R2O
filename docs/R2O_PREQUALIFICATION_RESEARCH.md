@@ -111,7 +111,8 @@ uses the JSON Simple API and target-compatible non-yanked wheel filenames.
 Stable versions are the default; pre-releases enter the candidate set only
 when an active requirement explicitly admits them. The initial hosted
 research run exposed an exact OpenTelemetry instrumentation beta constraint;
-this is why the resolver must retain explicitly requestable beta artifacts. It checks SHA-256 of file-specific metadata sidecars when
+this is why the resolver must retain explicitly requestable beta artifacts.
+It checks SHA-256 of file-specific metadata sidecars when
 available; a bounded full archive/RECORD probe is the fallback. It does not
 install, build, import or execute any candidate package. It uses the
 resolver bundled with Ubuntu's signed pip package, not a package downloaded

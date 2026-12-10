@@ -26,6 +26,13 @@ from r2o_hosted_source_audit import (  # noqa: E402
 SYFT_VERSION = "1.57.2"
 SYFT_ARCHIVE_SHA256 = "ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b"
 MAX_CATALOG = 128 * 1024 * 1024
+VENDOR_PREFIX = "vllm/third_party/triton_kernels/"
+VENDOR_MANIFEST = "docs/R2O_TRITON_VENDOR.json"
+# This inventory was compared with the pinned external source during
+# Correction 13. A candidate cannot silently replace the evidence.
+VENDOR_MANIFEST_SHA256 = "1f12fa9c4244c3690e8775d05d5257cd0a1d3b1c0d990fcb4f428f412c65e81d"
+VENDOR_REVISION = "669b31acc1dd1b3fd93286afd5db67f65d9f7557"
+VENDOR_LICENSE_BLOB = "1d0238e86b1b43e123c9eb136eb0b2c0e1658d63"
 # These are supplementary textual triage heuristics, not secret detection
 # completeness. Do not whitelist any match based on upstream provenance.
 IP = re.compile(rb"(?<![\d.])(?:10|192|172)(?:\.\d{1,3}){3}(?![\d.])")
@@ -147,6 +154,66 @@ def source_review(manifest, upstream, source, private):
     return summary, detail
 
 
+def reviewed_vendor_inventory(manifest, source):
+    """Reconcile exact committed blobs, not infer licenses from SPDX markers."""
+    by_path = {row["path"]: row for row in manifest}
+    require(len(by_path) == len(manifest), "duplicate source inventory path")
+    inventory_row = by_path.get(VENDOR_MANIFEST)
+    require(inventory_row is not None
+            and inventory_row["mode"] == "100644"
+            and inventory_row["sha256"] == VENDOR_MANIFEST_SHA256
+            and file_sha(source / VENDOR_MANIFEST) == VENDOR_MANIFEST_SHA256,
+            "reviewed vendor inventory identity changed")
+    data = json.loads((source / VENDOR_MANIFEST).read_text())
+    require(data.get("schema") == 1
+            and data.get("revision") == VENDOR_REVISION
+            and data.get("repository") == "https://github.com/ROCm/triton"
+            and data.get("source_directory") == "python/triton_kernels/triton_kernels"
+            and data.get("license_blob") == VENDOR_LICENSE_BLOB
+            and isinstance(data.get("files"), list) and len(data["files"]) == 47,
+            "unexpected reviewed vendor inventory")
+    expected = {}
+    for row in data["files"]:
+        name = row["path"]
+        require(isinstance(name, str) and not name.startswith("/")
+                and all(part not in ("", ".", "..") for part in name.split("/"))
+                and "\\" not in name
+                and re.fullmatch(r"[0-9a-f]{40}", row["git_blob"])
+                and row["mode"] in ("100644", "100755"),
+                "invalid reviewed vendor entry")
+        path = VENDOR_PREFIX + name
+        require(path not in expected, "duplicate reviewed vendor path")
+        expected[path] = (row["mode"], row["git_blob"])
+    expected[VENDOR_PREFIX + "LICENSE"] = ("100644", VENDOR_LICENSE_BLOB)
+    actual = {path: (row["mode"], row["git_blob"])
+              for path, row in by_path.items() if path.startswith(VENDOR_PREFIX)}
+    require(actual == expected, "candidate vendor blobs/modes differ from reviewed inventory")
+    return set(expected)
+
+
+def attribution_triage(manifest, upstream, reviewed_vendor):
+    """Partition marker absences; no category establishes a license verdict."""
+    counts = {"reviewed_exact_vendor_paths_without_marker": 0,
+              "other_modified_upstream_paths_without_marker": 0,
+              "other_added_paths_without_marker": 0}
+    for row in manifest:
+        path = row["path"]
+        if row["spdx_header_observed"] or upstream.get(path) == (
+                row["mode"], row["git_blob"]):
+            continue
+        if path in reviewed_vendor:
+            counts["reviewed_exact_vendor_paths_without_marker"] += 1
+        elif path in upstream:
+            counts["other_modified_upstream_paths_without_marker"] += 1
+        else:
+            counts["other_added_paths_without_marker"] += 1
+    return {"reviewed_exact_vendor_path_count": len(reviewed_vendor),
+            "reviewed_vendor_manifest_sha256": VENDOR_MANIFEST_SHA256,
+            "reviewed_vendor_revision": VENDOR_REVISION,
+            "missing_marker_partition": counts,
+            "license_verdict": "NOT_ESTABLISHED"}
+
+
 def catalog_summary(path):
     require(path.is_file() and not path.is_symlink()
             and 0 < path.stat().st_size <= MAX_CATALOG, "missing or oversized catalog")
@@ -186,6 +253,11 @@ def run(repo, revision, syft, output, work, private):
     source = work / "source"
     manifest = source_inventory(repo, revision, env, source)
     summary, detail = source_review(manifest, upstream, source, private)
+    reviewed_vendor = reviewed_vendor_inventory(manifest, source)
+    summary["attribution_triage"] = attribution_triage(manifest, upstream, reviewed_vendor)
+    require(sum(summary["attribution_triage"]["missing_marker_partition"].values())
+            == summary["modified_or_added_without_spdx_marker"],
+            "attribution counts do not reconcile")
     # Explicit config; no inherited credentials, config or update/enrichment
     # requests. This is not an OS-level egress sandbox.
     config = work / "syft.yaml"

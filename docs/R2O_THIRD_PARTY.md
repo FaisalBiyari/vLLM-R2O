@@ -91,3 +91,14 @@ separately. Do not publish solely because the vendor hashes match.
 See [R2O_PUBLIC_RELEASE_AUDIT.md](R2O_PUBLIC_RELEASE_AUDIT.md) for the required
 history scan, privacy review, source and binary SBOM, and artifact acceptance
 record. Source-level checks do not close those gates.
+
+
+The preliminary hosted source catalog now checks the exact 48 tracked
+Triton vendor paths (47 source files plus LICENSE) against the reviewed
+inventory, including a pinned SHA-256 of R2O_TRITON_VENDOR.json:
+1f12fa9c4244c3690e8775d05d5257cd0a1d3b1c0d990fcb4f428f412c65e81d.
+A missing, changed, extra or mode-mismatched vendor path blocks the
+catalog's reviewed-vendor reconciliation. This preserves the original
+third-party bytes rather than adding unsupported SPDX headers. An
+intentional vendor update requires independent review of the new source,
+license and inventory and corresponding regression updates.
