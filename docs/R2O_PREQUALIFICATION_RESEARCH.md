@@ -241,3 +241,27 @@ The complete graphs are acquisition/research manifests, not approved
 production locks; the 213 sidecar-only archives still require actual
 byte verification, and source selector build, supplier/license review,
 native/OS advisory coverage, and owner approval remain outstanding.
+
+
+## 8. Frozen archive acquisition and verification
+
+The private hosted archive workflow retrieves the exact previously observed
+closure artifact 16382421032 by its recorded SHA-256. It never silently
+re-resolves mutable publisher indexes. Its read-only Actions token is
+scoped to retrieval before source checkout. The 213 sidecar-only wheels
+(600868222 compressed bytes) are acquired with bounded concurrency from
+their exact HTTPS publisher URLs, checked for size and SHA-256, compared
+against their raw previously observed METADATA sidecar hashes, and
+independently checked by the existing strict wheel/RECORD validator.
+No package is installed, built, imported or executed. Any rejection
+remains an explicit blocker, not an approved exception. Temporary archive
+bytes are removed; only reports are uploaded.
+
+Two acquisition manifests enumerate the same 226 common artifacts and
+one distinct compiler artifact each, including the source-only ROCm
+selector. They retain exact names, versions, URLs, sizes, hashes, extras
+and prior/new evidence status. They are not installation locks and do
+not permit historical compiler exceptions. Archive verification does not
+establish supplier trust, license clearance, ABI or GPU qualification.
+If the previous artifact expires, obtain the exact saved ZIP and use
+the tool's --input option; do not substitute an unrelated later report.

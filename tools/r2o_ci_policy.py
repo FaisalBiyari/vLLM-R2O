@@ -23,7 +23,8 @@ OFFLINE = (
                    "tests/standalone_tests/test_r2o_release_preflight.py",
                    "tests/standalone_tests/test_r2o_source_catalog.py",
                    "tests/standalone_tests/test_r2o_historical_assets.py",
-                   "tests/standalone_tests/test_r2o_governance.py"), ""),
+                   "tests/standalone_tests/test_r2o_governance.py",
+                   "tests/standalone_tests/test_r2o_research_archives.py"), ""),
     ("installer", ("tests/standalone_tests/test_r2o_install_security.py",), ""),
     ("serving", ("tests/standalone_tests/test_r2o_serving_security.py",), ""),
     ("launcher", ("tests/rocm/test_r2o_launch_environment.py",), ""),
@@ -517,6 +518,67 @@ jobs:
 '''
 
 
+RESEARCH_ARCHIVES_CONTRACT = r'''name: R2O frozen research archive verification
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/r2o-research-archives.yml'
+      - 'tools/r2o_research_archives.py'
+      - 'tools/r2o_setuptools_research.py'
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main' && github.event.repository.private == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Retrieve exact previously reviewed metadata artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          umask 077
+          gh api --method GET "repos/$GITHUB_REPOSITORY/actions/artifacts/16382421032/zip" > "$RUNNER_TEMP/frozen-closure.zip"
+          printf '%s\n' "9a3692914aaba6693b023977dfa699a177fd2d22a97172a2cb4c8ddb71b2cb3e  $RUNNER_TEMP/frozen-closure.zip" | sha256sum --check --status
+      - name: Install trusted parser from signed Ubuntu archive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-packaging python3-pip
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify exact frozen archives and export unapproved manifests
+        run: |
+          test "$(id -u)" != 0
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          /usr/bin/python3 -I -B tools/r2o_research_archives.py --input "$RUNNER_TEMP/frozen-closure.zip" --output "$RUNNER_TEMP/r2o-research-archives" --revision "$GITHUB_SHA"
+      - name: Upload only unapproved reports, never package archives
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: r2o-research-archives-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/r2o-research-archives/archive-verification.json
+            ${{ runner.temp }}/r2o-research-archives/torch_matched-acquisition.json
+            ${{ runner.temp }}/r2o-research-archives/historical_simulated_exception-acquisition.json
+          if-no-files-found: error
+          retention-days: 30
+          include-hidden-files: false
+          overwrite: false
+'''
+
+
 def validate_workflows(root):
     """Fail closed on changes to the supported hosted CI workflows."""
     import yaml
@@ -538,7 +600,8 @@ def validate_workflows(root):
                  "r2o-source-audit.yml": AUDIT_WORKFLOW_CONTRACT,
                  "r2o-dependency-inventory.yml": DEPENDENCY_WORKFLOW_CONTRACT,
                  "r2o-source-catalog.yml": SOURCE_CATALOG_CONTRACT,
-                 "r2o-historical-assets.yml": HISTORICAL_ASSETS_CONTRACT}
+                 "r2o-historical-assets.yml": HISTORICAL_ASSETS_CONTRACT,
+                 "r2o-research-archives.yml": RESEARCH_ARCHIVES_CONTRACT}
     require([p.name for p in active] == sorted(contracts),
             "unreviewed or missing active CI workflow")
     for path in active:
