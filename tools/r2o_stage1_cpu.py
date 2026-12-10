@@ -45,7 +45,12 @@ FFI_UPSTREAM = {
     "0.1.13": ("ff7e3d4f6ece3ffcf48b7111932fd7b6bd77db5d",
                "b50cc8bf01c924f530ef23b6418cb5c0f45659d4",
                "9e4f9a1663aa5afaef5931efdcaf0d5562f82d5d"),
+    "0.1.16": ("e2179b2e82d39be91076da07d840720b6e706359",
+               "3a0a4c5b04652ebd48f0084bdebf6a0aca9fcf0f",
+               "703811594a4421836be1dd20ba004f1c47511504"),
 }
+FFI_COMPARATORS = ("0.1.12", "0.1.13", "0.1.13.post3", "0.1.14.post1",
+                   "0.1.15.post2", "0.1.16")
 CPU_ROOTS = ("setuptools", "setuptools-scm", "setuptools-rust", "wheel",
              "packaging", "pytest", "semantic-version", "sentry-sdk", "supervisor")
 MAX_CPU_WHEELS = 40
@@ -159,7 +164,7 @@ def ffi_matrix(graphs, source, catalog, env, work):
               "extension_remains_unresolved": True}
     original = graphs["torch_matched"]
     ffi = {"0.1.11": original[FFI]}
-    for version in ("0.1.12", "0.1.13"):
+    for version in FFI_COMPARATORS:
         try:
             ffi[version] = exact_candidate(catalog, FFI, version)
         except ERRORS as exc:
@@ -560,6 +565,14 @@ def normalized_dist_info(raw):
         "windows_target_count": len(values["WINDOWS_TARGET_FAMILIES"])}
 
 
+def template_observations(files):
+    """Report public reviewed paths and Git identities, never source text."""
+    return [{"path": name, "expected_git_blob": expected,
+             "observed_git_blob": stage1.git_blob(files[name]) if name in files else None,
+             "matches": name in files and stage1.git_blob(files[name]) == expected}
+            for name, expected in sorted(SELECTOR_BLOBS.items())]
+
+
 def selector_sources(path, row):
     require(row["artifact_sha256"] == SELECTOR_SOURCE_SHA and
             archives.sha(path) == SELECTOR_SOURCE_SHA, "selector source digest mismatch")
@@ -576,14 +589,15 @@ def selector_sources(path, row):
                     raw = stream.read(member.size + 1)
                 require(len(raw) == member.size, "truncated selector source")
                 files[name] = raw
-    matched = {name: stage1.git_blob(files[name]) == expected
-               for name, expected in SELECTOR_BLOBS.items() if name in files}
+    comparisons = template_observations(files)
+    unmatched = [item for item in comparisons if not item["matches"]]
     record = {"status": "SOURCE_TEMPLATE_REVIEW_BLOCKED", "upstream": SELECTOR_UPSTREAM,
               "source_sha256": SELECTOR_SOURCE_SHA,
               "source_inventory_sha256": SELECTOR_INVENTORY_SHA,
-              "exact_template_blobs_matched": sum(matched.values()),
-              "exact_template_blobs_expected": len(SELECTOR_BLOBS)}
-    if set(matched) != set(SELECTOR_BLOBS) or not all(matched.values()):
+              "exact_template_blobs_matched": len(comparisons) - len(unmatched),
+              "exact_template_blobs_expected": len(SELECTOR_BLOBS),
+              "unmatched_template_blobs": unmatched}
+    if unmatched:
         record["reason"] = "PUBLISHER_TEMPLATE_BLOB_MISMATCH"
         return record, None
     if {name for name in files if name.endswith(".py")} != (

@@ -188,3 +188,19 @@ def test_stage1_selector_rejects_extra_same_line_statement():
         'WINDOWS_TARGET_FAMILIES: list[str] = []\n')
     with pytest.raises(ValueError):
         stage1_cpu.normalized_dist_info(source.encode())
+
+
+def test_stage1_selector_template_observations_preserve_mismatch_identity(monkeypatch):
+    files = {"same.py": b"unchanged\n", "changed.py": b"modified\n"}
+    original = stage1.git_blob(b"original\n")
+    monkeypatch.setattr(stage1_cpu, "SELECTOR_BLOBS", {
+        "same.py": stage1.git_blob(files["same.py"]),
+        "changed.py": original,
+        "missing.py": original,
+    })
+    observations = {r["path"]: r for r in stage1_cpu.template_observations(files)}
+    assert observations["same.py"]["matches"]
+    assert not observations["changed.py"]["matches"]
+    assert observations["changed.py"]["observed_git_blob"] == stage1.git_blob(files["changed.py"])
+    assert observations["missing.py"]["observed_git_blob"] is None
+    assert not observations["missing.py"]["matches"]

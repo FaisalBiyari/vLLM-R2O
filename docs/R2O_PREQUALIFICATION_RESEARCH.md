@@ -437,3 +437,86 @@ installer checks or compiler pins were changed. No package installation,
 source build, native execution or GPU test was performed. Stage 1 remains
 open pending complete source/provenance results, migration path review,
 approved builds, refreshed closure and native/OS advisory screening.
+
+
+## 12. Stage 1: source provenance, isolated CPU comparison and selector gate
+
+The final research run from the preceding session, 48542662418 on
+cffd822d83e6c43b10e6b08043040f2ab68ac5e0, completed successfully.
+Artifact 16405375602, SHA-256
+cde06d6bcfa36d5978cedf00752bc3e04a3178f99f1f9f102c4b79084a79ba95,
+corroborates exact 0.1.5 extension sdist source identities for the three
+reviewed files. It also matched the pinned FFI 0.1.11 loader against
+upstream. All six examined extension wheels have the contradictory
+Root-Is-Purelib fields. No downgrade or metadata repair is approved.
+
+Run 48553990462 verified both the actual FFI 0.1.11 loader and generator
+against the pinned upstream source; 0.1.12 passed strict archive policy.
+The pinned 0.1.11 generator uses C++17, whereas upstream 0.1.13 selects
+C++20 for Torch 2.13 and includes the full Torch build and C++ ABI in
+the cache identity. FFI 0.1.16 also includes the generator source hash.
+Upstream source refs:
+- https://github.com/apache/tvm-ffi/tree/ff7e3d4f6ece3ffcf48b7111932fd7b6bd77db5d
+- https://github.com/apache/tvm-ffi/tree/e2179b2e82d39be91076da07d840720b6e706359
+
+In run 48555003743, the publisher listed 24 FFI 0.1.13 wheels, one
+target-compatible wheel and no non-yanked target-compatible wheel or
+non-yanked hashed source archive. Exclude it. Investigate the later
+post-releases and 0.1.16 against exact metadata, wheel/RECORD, ABI and
+upstream provenance. Do not infer post-release source identity from a
+nearby tag; post-release tags were not found in the upstream Git API.
+The comparison tool now considers these additional research candidates.
+TileLang 0.1.12 rejected FFI 0.1.12; TileLang 0.1.10 and 0.1.16 accepted
+it in the fixed metadata graph. All still require the unresolved extension.
+
+### CPU-only setuptools migration evidence
+
+The 15-package transitive subset contains the exact frozen packaging,
+test and compatibility dependencies, differing only in setuptools
+79.0.1 versus 84.1.0. Every wheel was independently hash/metadata
+checked. The namespace sandbox preflight failed on the hosted runner.
+The fallback is a digest-pinned official Python 3.12.16 slim-trixie
+linux/amd64 OCI image:
+docker.io/library/python@sha256:4a68d3169325c47e1bafbb86425220f03fbdff6f079a419e8d39407183288217.
+This is a research execution fixture, not an approved deployment base;
+its OS dependency vulnerabilities remain separately reviewable.
+No mutable tag, host execution, GPU, repository/credential mount or
+networked package installation is allowed. The guest runs non-root
+with capabilities dropped, no-new-privileges and read-only root,
+with explicit private input/output mounts and bounded resources.
+
+Both arms passed offline installation, targeted pytest/semantic-version/
+Sentry/Supervisor import/use, setuptools-scm/setuptools-rust/wheel
+imports, and synthetic setuptools wheel building with strict output
+validation. The patched arm additionally verified that pkg_resources
+was absent and did not get loaded. Fixture wheel hashes:
+- 79.0.1: ae6a07afd4fbbecce86397069173f69ca2877dee967048520d245757c8346611
+- 84.1.0: 47f55e59ecc9c0f803dffc89a1f25dc7038a5cd655478394a9ff37c1d71d5afc
+
+This is actual CPU execution evidence for the subset, not the full
+vLLM build or native runtime. Do not relax the three ROCm root constraints
+or generic pyproject cap before reviewing full build compatibility.
+
+### ROCm selector source build gate
+
+The exact 10.1.0 sdist setup.py SHA-256 matches the independently
+reviewed TheRock template at commit
+25e6298c067af7184526ae5ef5bf5d3abb1d73f6. Its setup imports generated
+_dist_info.py, with explicit ROCM_SDK_TARGET_FAMILY selection. The
+source-build probe requires the pinned archive and full inventory, exact
+reviewed source templates, literal-only normalization of known generated
+target fields, restricted generated setup configuration and an offline
+isolated paired build. Run 48555449266 on
+2773d430a28f00e0e82d4e9f727af21aa7a40188 passed the CPU subset but found
+10 of 12 exact template blobs matched. It refused to execute selector
+source. No selector wheel was built. The probe now reports the exact
+unmatched public path/blob identities for independent review; never
+weaken the comparison solely to produce a wheel.
+
+Preserve research artifact 16410597054 (SHA-256
+2d372fb8025dbb3d13a4700ad726910587af0ffc4dce9a4140bffa8149b261e5).
+CPU run 48555449217 passed 413 regressions and exact source tree
+reproduction on that revision. These are research observations, not
+release qualification. The source-built ROCm DLPack extension, full
+native build, selector source discrepancies, rebuilt dependency graph,
+native/OS screening and physical qualification remain open.
