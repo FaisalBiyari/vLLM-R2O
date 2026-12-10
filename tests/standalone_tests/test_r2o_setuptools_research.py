@@ -204,3 +204,10 @@ def test_stage1_selector_template_observations_preserve_mismatch_identity(monkey
     assert observations["changed.py"]["observed_git_blob"] == stage1.git_blob(files["changed.py"])
     assert observations["missing.py"]["observed_git_blob"] is None
     assert not observations["missing.py"]["matches"]
+
+
+def test_stage1_selector_uses_single_matching_upstream_revision():
+    assert stage1_cpu.SELECTOR_UPSTREAM == "50dc7263a723e19ebc4a30f41fa9a845857c3869"
+    assert stage1_cpu.SELECTOR_BLOBS["src/rocm_sdk/_devel.py"] == "3af83986aca88186c6290fcc58a5102e14acee4f"
+    assert stage1_cpu.SELECTOR_BLOBS["src/rocm_sdk/tests/core_test.py"] == "6fbd29b3073e11a596553b74547aa920188de63c"
+    assert stage1_cpu.DIST_INFO_TEMPLATE_BLOB == "7c7b6fb53a48170bde825a42e637dafb6b8db0b2"

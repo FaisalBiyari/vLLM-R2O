@@ -477,23 +477,23 @@ def cpu_research(graph, catalog, env, work):
 SELECTOR_SOURCE_SHA = "e6616e62ebd1324031681e6e59349d46ee4f143a8d8f4f901a91c35c993041fc"
 SELECTOR_INVENTORY_SHA = "ee3deea81a4043b1f36209c4f03a616fd13bdd8ba1ad31079e80d288a0062d79"
 SELECTOR_SETUP_CFG_SHA = "1c473cbaee8da5fc46e7f0158794af5cea4414c34a3cf3f180c2001f5e38bd3e"
-SELECTOR_UPSTREAM = "25e6298c067af7184526ae5ef5bf5d3abb1d73f6"
+SELECTOR_UPSTREAM = "50dc7263a723e19ebc4a30f41fa9a845857c3869"
 SELECTOR_BLOBS = {
     "setup.py": "2849d449b9dee187509c90cff56cf40063cc2703",
     "pyproject.toml": "ca09f26cd20450675b65298facfa327fd084b31a",
     "src/rocm_sdk/__init__.py": "a00052bbd5538fedcc92fc3ca163bfb73a5747b4",
     "src/rocm_sdk/__main__.py": "fd6e82485d1e8ec92458ad797e1d79e757e219f4",
-    "src/rocm_sdk/_devel.py": "bbf8510881f4190138dc544fdafc7adfd5044b30",
+    "src/rocm_sdk/_devel.py": "3af83986aca88186c6290fcc58a5102e14acee4f",
     "src/rocm_sdk/tests/__init__.py": "e0c8bf852b66558dbd406d7727f9e4ae883272fa",
     "src/rocm_sdk/tests/base_test.py": "66412ad20b911a7929d24fa7ce78915885e48672",
-    "src/rocm_sdk/tests/core_test.py": "c361ae6d4a47f0996b8077e24979b97937a228ec",
+    "src/rocm_sdk/tests/core_test.py": "6fbd29b3073e11a596553b74547aa920188de63c",
     "src/rocm_sdk/tests/devel_test.py": "7f6509469ecae1439bc4d2fe14a2645e9880786b",
     "src/rocm_sdk/tests/libraries_test.py": "9a6ae88abfa6c37237743365196c6bafba3a7de7",
     "src/rocm_sdk/tests/profiler_test.py": "88eac54a8e618ea6bec99fb77099af9cf2315072",
     "src/rocm_sdk/tests/utils.py": "b1df8ed77342c22ca521aa9401116ccbec9c33c4",
 }
 DIST_INFO = "src/rocm_sdk/_dist_info.py"
-DIST_INFO_TEMPLATE_BLOB = "cc0c1301b375a0f2c7f3b6c7a7d8a2ae14a0acc7"
+DIST_INFO_TEMPLATE_BLOB = "7c7b6fb53a48170bde825a42e637dafb6b8db0b2"
 GENERATED = {
     "__version__": '__version__ = "DEFAULT"\n',
     "PY_PACKAGE_SUFFIX_NONCE": 'PY_PACKAGE_SUFFIX_NONCE: str = "_DEFAULT"\n',
