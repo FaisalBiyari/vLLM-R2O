@@ -117,3 +117,28 @@ def test_index_major_version_and_duplicate_file_rejected():
     with pytest.raises(module.ResearchBlocked, match="DUPLICATE_PUBLISHER_FILE"):
         module.parse_pypi("fixture", {"name": "fixture", "files": [row, row]},
                           tags, "3.12.0")
+
+
+def test_explicit_transitive_prerelease_is_admitted_but_not_selected_implicitly():
+    records = {
+        "telemetry": [item("telemetry", "2.0", [req("instrument", "==0.66b1")])],
+        "instrument": [item("instrument", "0.67b1"), item("instrument", "0.66b1"),
+                       item("instrument", "0.65")],
+    }
+    result = module.resolve(FakeCatalog(records), {}, [Requirement("telemetry")], False)
+    assert result["status"] == "RESEARCH_METADATA_CLOSURE_ONLY"
+    assert next(r for r in result["artifacts"] if r["name"] == "instrument")["version"] == "0.66b1"
+    result = module.resolve(FakeCatalog(records), {}, [Requirement("instrument")], False)
+    assert result["status"] == "RESEARCH_METADATA_CLOSURE_ONLY"
+    assert result["artifacts"][0]["version"] == "0.65"
+    result = module.resolve(FakeCatalog(records), {}, [Requirement("instrument>0.65")], False)
+    assert result["status"] == "NO_SOLUTION_WITHIN_RESEARCH_CATALOG"
+
+
+def test_pypi_catalog_retains_explicitly_requestable_beta_wheels():
+    filename = "fixture-0.66b1-py3-none-any.whl"
+    row = {"filename": filename, "url": "https://files.pythonhosted.org/a/" + filename,
+           "hashes": {"sha256": "a" * 64}, "size": 10, "yanked": False}
+    candidates = module.parse_pypi("fixture", {"name": "fixture", "files": [row]},
+                                   [Tag("py3", "none", "any")], "3.12.0")
+    assert [r["version"] for r in candidates] == ["0.66b1"]

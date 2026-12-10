@@ -190,7 +190,7 @@ def parse_pypi(name, data, tags, python):
             package, version, _, wheel_tags = parse_wheel_filename(file)
         except ValueError:
             continue
-        if package != name or version.is_prerelease or version.is_devrelease:
+        if package != name:
             continue
         require(file not in seen, "DUPLICATE_PUBLISHER_FILE", name)
         seen.add(file)
@@ -354,12 +354,18 @@ class Provider(AbstractProvider):
         name, extras = identifier
         wanted = tuple(requirements[identifier])
         blocked = set(incompatibilities[identifier])
+        # An exact beta dependency (e.g. OpenTelemetry instrumentation)
+        # is a legitimate constraint. Do not admit pre-releases merely
+        # because they are newer or stable candidates are absent.
+        allow_prerelease = any(r.specifier.prereleases is True for r in wanted)
 
         def iterate():
             source = [self.fixed[name]] if name in self.fixed else self.catalog.candidates(name)
             count = 0
             for row in source:
                 version = Version(row["version"])
+                if version.is_prerelease and not allow_prerelease:
+                    continue
                 if not all(r.specifier.contains(version, prereleases=True) for r in wanted):
                     continue
                 candidate = Candidate(name, version, row["file"], extras)

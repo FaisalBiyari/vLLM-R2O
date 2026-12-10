@@ -107,8 +107,11 @@ the outstanding full privacy, provenance, licensing and SBOM reviews.
 The publisher inventory workflow now also attempts a bounded dependency
 resolution against the exact candidate source requirements and inspected
 vendor metadata, including the requested gfx1030 extras. PyPI discovery
-uses the JSON Simple API and target-compatible non-yanked stable wheel
-filenames. It checks SHA-256 of file-specific metadata sidecars when
+uses the JSON Simple API and target-compatible non-yanked wheel filenames.
+Stable versions are the default; pre-releases enter the candidate set only
+when an active requirement explicitly admits them. The initial hosted
+research run exposed an exact OpenTelemetry instrumentation beta constraint;
+this is why the resolver must retain explicitly requestable beta artifacts. It checks SHA-256 of file-specific metadata sidecars when
 available; a bounded full archive/RECORD probe is the fallback. It does not
 install, build, import or execute any candidate package. It uses the
 resolver bundled with Ubuntu's signed pip package, not a package downloaded
