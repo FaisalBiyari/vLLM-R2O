@@ -61,6 +61,20 @@ preparation environment with approved build inputs and
 ROCM_SDK_TARGET_FAMILY=gfx1030. Record source digest, toolchain, target,
 generated wheel and hash. No sdist is accepted by the end-user installer.
 
+### Hosted publisher inventory (Phase 19)
+
+The read-only [dependency inventory workflow](../.github/workflows/r2o-dependency-inventory.yml)
+observes the fixed historical pins on separate official AMD core/framework
+and PyPI indexes, including the core/libraries/devel/gfx1030 SDK packages.
+No package is downloaded, installed, built, imported or approved. The
+report records exact matching CPython 3.12 Linux x86_64 candidates,
+index-provided hashes when present and index-document digests. Network or
+metadata rejection is distinct from an absent exact pin. A selector sdist
+is explicitly not an installation wheel. It does not resolve transitive
+dependencies, verify bytes, attest publisher identity or approve any
+substitution. The output is NOT_APPROVED and must not be renamed as the
+release lock. Review actual artifact bytes and complete the steps below.
+
 ## 2. Lock preparation and artifact-only validation
 
 Generate the candidate manifest from the reviewed wheelhouse. This

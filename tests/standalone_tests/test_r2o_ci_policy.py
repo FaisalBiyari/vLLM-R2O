@@ -15,7 +15,8 @@ spec.loader.exec_module(policy)
 
 WORKFLOW = (ROOT / ".github/workflows/r2o-cpu.yml").read_text()
 AUDIT_WORKFLOW = (ROOT / ".github/workflows/r2o-source-audit.yml").read_text()
-WORKFLOW_NAMES = ["r2o-cpu.yml", "r2o-source-audit.yml"]
+DEPENDENCY_WORKFLOW = (ROOT / ".github/workflows/r2o-dependency-inventory.yml").read_text()
+WORKFLOW_NAMES = ["r2o-cpu.yml", "r2o-dependency-inventory.yml", "r2o-source-audit.yml"]
 
 
 class PolicyTests(unittest.TestCase):
@@ -27,6 +28,7 @@ class PolicyTests(unittest.TestCase):
         self.workflows = self.root / ".github/workflows"
         self.workflows.mkdir(parents=True)
         (self.workflows / "r2o-source-audit.yml").write_text(AUDIT_WORKFLOW)
+        (self.workflows / "r2o-dependency-inventory.yml").write_text(DEPENDENCY_WORKFLOW)
 
     def report(self, cases, profile="offline", suite="installer", summary=""):
         self.xml.write_text(f"<testsuites><testsuite {summary}>{cases}</testsuite></testsuites>")
@@ -190,6 +192,23 @@ class PolicyTests(unittest.TestCase):
             with self.subTest(old=old):
                 self.assertIn(old, AUDIT_WORKFLOW)
                 path.write_text(AUDIT_WORKFLOW.replace(old, new))
+                with self.assertRaises(ValueError):
+                    policy.validate_workflows(self.root)
+
+    def test_dependency_workflow_trust_boundary(self):
+        (self.workflows / "r2o-cpu.yml").write_text(WORKFLOW)
+        path = self.workflows / "r2o-dependency-inventory.yml"
+        for old, new in (
+            ("contents: read", "contents: write"),
+            ("ubuntu-24.04", "self-hosted"),
+            ("persist-credentials: false", "persist-credentials: true"),
+            ("workflow_dispatch:", "pull_request:"),
+            ("python3-packaging", "python3-packaging curl"),
+            ("path: ${{ runner.temp }}/r2o-dependency-inventory.json", "path: ${{ runner.temp }}"),
+        ):
+            with self.subTest(old=old):
+                self.assertIn(old, DEPENDENCY_WORKFLOW)
+                path.write_text(DEPENDENCY_WORKFLOW.replace(old, new))
                 with self.assertRaises(ValueError):
                     policy.validate_workflows(self.root)
 

@@ -1,0 +1,78 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Publisher inventory policy; no network calls in regression fixtures."""
+
+import importlib.util
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+from packaging.tags import Tag
+
+ROOT = Path(__file__).resolve().parents[2]
+spec = importlib.util.spec_from_file_location("r2o_dependency_inventory",
+                                            ROOT / "tools/r2o_dependency_inventory.py")
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+TAGS = {Tag("cp312", "cp312", "linux_x86_64"), Tag("py3", "none", "any")}
+INDEX = module.AMD_FRAMEWORK
+DIGEST = "a" * 64
+
+
+def parse(html, name="torch", version="2.13.0+rocm10.1.0", index=INDEX):
+    return module.discover(name, version, index, index + name + "/", html.encode(), TAGS)
+
+
+def test_exact_wheel_only_and_digest_observation():
+    name = "torch-2.13.0+rocm10.1.0-cp312-cp312-linux_x86_64.whl"
+    links = f'<a href="../{name}#sha256={DIGEST}">wheel</a>'
+    links += '<a href="../torch-2.13.0+rocm10.1.0-cp313-cp313-linux_x86_64.whl">other python</a>'
+    links += '<a href="../torch-2.14.0+rocm10.1.0-cp312-cp312-linux_x86_64.whl">other version</a>'
+    assert parse(links) == [{"file": name, "kind": "wheel", "url": INDEX + name,
+                             "index_sha256": DIGEST, "requires_python": None}]
+
+
+def test_yanked_and_requires_python_rejected():
+    name = "torch-2.13.0+rocm10.1.0-cp312-cp312-linux_x86_64.whl"
+    for attribute in ('data-yanked=""', 'data-requires-python="&gt;=99"'):
+        assert not parse(f'<a {attribute} href="../{name}">wheel</a>')
+
+
+@pytest.mark.parametrize("url", [
+    "http://stable.repo.amd.com/a",
+    "https://stable.repo.amd.com.evil.invalid/a",
+    "https://user@stable.repo.amd.com/a",
+    "https://stable.repo.amd.com:443/a",
+    "https://stable.repo.amd.com/a?private=value",
+])
+def test_unapproved_urls_rejected(url):
+    with pytest.raises(ValueError):
+        module.validated_url(url, {"stable.repo.amd.com"})
+
+
+def test_matching_external_artifact_and_duplicate_conflict_rejected():
+    name = "torch-2.13.0+rocm10.1.0-cp312-cp312-linux_x86_64.whl"
+    with pytest.raises(ValueError):
+        parse(f'<a href="https://evil.invalid/{name}">wheel</a>')
+    with pytest.raises(ValueError):
+        parse(f'<a href="../{name}#sha256={DIGEST}">one</a>'
+              f'<a href="../{name}#sha256={"b" * 64}">two</a>')
+
+
+def test_selector_is_not_a_ready_wheel():
+    rows = parse('<a href="../rocm-10.1.0.tar.gz">sdist</a>', "rocm", "10.1.0",
+                 module.AMD_CORE)
+    assert len(rows) == 1 and rows[0]["kind"] == "selector-sdist"
+    assert rows[0]["index_sha256"] is None
+
+
+def test_only_approved_pin_publishers_and_explicit_unavailable_status():
+    with patch.object(module.sys, "version_info", (3, 12)), \
+            patch.object(module.platform, "machine", return_value="x86_64"), \
+            patch.object(module, "sys_tags", return_value=TAGS), \
+            patch.object(module, "read_index", side_effect=OSError):
+        report = module.inventory("a" * 40)
+    assert report["approval"] == "NOT_APPROVED"
+    assert not report["artifact_bytes_verified"] and not report["dependency_closure_verified"]
+    assert set(r["name"] for r in report["packages"]) == set(module.PINS) | set(module.SDK_PACKAGES)
+    assert all(r["status"] == "INDEX_UNAVAILABLE_OR_REJECTED" for r in report["packages"])

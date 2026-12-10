@@ -16,7 +16,8 @@ OFFLINE = (
                    "tests/standalone_tests/test_r2o_port.py",
                    "tests/standalone_tests/test_r2o_licensing.py",
                    "tests/standalone_tests/test_r2o_release.py",
-                   "tests/standalone_tests/test_r2o_hosted_audit.py"), ""),
+                   "tests/standalone_tests/test_r2o_hosted_audit.py",
+                   "tests/standalone_tests/test_r2o_dependency_inventory.py"), ""),
     ("installer", ("tests/standalone_tests/test_r2o_install_security.py",), ""),
     ("serving", ("tests/standalone_tests/test_r2o_serving_security.py",), ""),
     ("launcher", ("tests/rocm/test_r2o_launch_environment.py",), ""),
@@ -311,8 +312,58 @@ jobs:
 '''
 
 
+DEPENDENCY_WORKFLOW_CONTRACT = r'''name: R2O dependency publisher inventory
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/r2o-dependency-inventory.yml'
+      - 'tools/r2o_dependency_inventory.py'
+      - 'tools/r2o_install_lock.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  inventory:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Install trusted metadata parser from signed Ubuntu repository
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-packaging
+          dpkg-query -W python3-packaging
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Observe exact publisher pins without package installation
+        run: |
+          test "$(id -u)" != 0
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          /usr/bin/python3 -I -B tools/r2o_dependency_inventory.py --revision "$GITHUB_SHA" --output "$RUNNER_TEMP/r2o-dependency-inventory.json"
+      - name: Upload unapproved publisher inventory
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: r2o-dependency-inventory-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/r2o-dependency-inventory.json
+          if-no-files-found: error
+          retention-days: 30
+          include-hidden-files: false
+          overwrite: false
+'''
+
+
 def validate_workflows(root):
-    """Fail closed on changes to the two supported hosted CI workflows."""
+    """Fail closed on changes to the supported hosted CI workflows."""
     import yaml
 
     class UniqueLoader(yaml.BaseLoader):
@@ -329,7 +380,8 @@ def validate_workflows(root):
     UniqueLoader.add_constructor("tag:yaml.org,2002:map", mapping)
     active = sorted((root / ".github/workflows").glob("*.y*ml"))
     contracts = {"r2o-cpu.yml": CPU_WORKFLOW_CONTRACT,
-                 "r2o-source-audit.yml": AUDIT_WORKFLOW_CONTRACT}
+                 "r2o-source-audit.yml": AUDIT_WORKFLOW_CONTRACT,
+                 "r2o-dependency-inventory.yml": DEPENDENCY_WORKFLOW_CONTRACT}
     require([p.name for p in active] == sorted(contracts),
             "unreviewed or missing active CI workflow")
     for path in active:
