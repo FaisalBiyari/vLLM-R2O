@@ -672,6 +672,93 @@ def _native_compile_trial(manifest, recipe_report, selector, work, inputs, writa
                 "error_kind": type(exc).__name__, "reason": safe_build_error(exc)}, None
 
 
+# Collect source package versions from the exact pinned Debian image before
+# installing any third-party wheel. Only public Debian identities leave the
+# host; this does not cover bundled ROCm libraries or the deployment OS.
+OS_INVENTORY = r'''
+import os
+import subprocess
+from pathlib import Path
+
+assert os.getuid() != 0
+release = {}
+for line in Path("/etc/os-release").read_text().splitlines():
+    key, sep, value = line.partition("=")
+    if sep and key in ("ID", "VERSION_ID"):
+        release[key] = value.strip('"')
+assert release == {"ID": "debian", "VERSION_ID": "13"}
+format_string = "\t".join("$" + "{" + field + "}" for field in (
+    "binary:Package", "Version", "source:Package", "source:Version",
+    "db:Status-Status")) + "\n"
+raw = subprocess.check_output(
+    ["/usr/bin/dpkg-query", "-W", "-f=" + format_string], timeout=30)
+assert 0 < len(raw) <= 1024 * 1024
+Path("/work/os-inventory.tsv").write_bytes(raw)
+'''
+
+
+def debian_queries(raw, scope):
+    require(0 < len(raw) <= 1024**2, "invalid OS inventory size")
+    rows = raw.decode("ascii").splitlines()
+    require(0 < len(rows) <= 4096, "invalid OS package count")
+    queries = {}
+    binaries = set()
+    for line in rows:
+        fields = line.split("\t")
+        require(len(fields) == 5, "invalid OS package row")
+        binary, version, source, source_version, status = fields
+        if status != "installed":
+            require(status in ("config-files", "not-installed"), "unexpected dpkg state")
+            continue
+        require(re.fullmatch(r"[a-z0-9][a-z0-9+.-]{0,127}(?::[a-z0-9-]{1,32})?", binary)
+                and re.fullmatch(r"[a-z0-9][a-z0-9+.-]{0,127}", source)
+                and all(re.fullmatch(r"[0-9][A-Za-z0-9.+:~\-]{0,127}", v)
+                        for v in (version, source_version)) and binary not in binaries,
+                "invalid or duplicate Debian package identity")
+        binaries.add(binary)
+        queries.setdefault((source, source_version), []).append({
+            "binary_package": binary, "binary_version": version,
+            "basis": "exact_dpkg_source_version", "scope": scope})
+    require(0 < len(queries) <= screen.MAX_QUERIES, "OS advisory query limit")
+    return queries, len(binaries)
+
+
+def research_os_screen(work):
+    inputs, writable = work / "os-screen-inputs", work / "os-screen-work"
+    inputs.mkdir(mode=0o700)
+    writable.mkdir(mode=0o700)
+    try:
+        for name in ("tmp", "home"):
+            (writable / name).mkdir()
+        (inputs / "inventory.py").write_text(OS_INVENTORY)
+        run, evidence = cpu.isolated_runner(inputs, writable, profile="native")
+        if run is None:
+            return {**evidence, "approval": "NOT_APPROVED"}
+        rc = run(["-I", "-S", "/inputs/inventory.py"], 45)
+        if rc:
+            return {**evidence, "status": "OS_INVENTORY_BLOCKED", "exit": rc,
+                    "approval": "NOT_APPROVED"}
+        path = writable / "os-inventory.tsv"
+        require(path.is_file() and not path.is_symlink() and path.stat().st_size <= 1024**2,
+                "invalid OS inventory output")
+        queries, binaries = debian_queries(path.read_bytes(), "pinned_native_research_image")
+        rows = screen.screen(queries, ecosystem="Debian:13")
+        completed = sum(r["status"] == "QUERIED" for r in rows)
+        matches = [r for r in rows if r["advisory_ids"]]
+        return {**evidence, "approval": "NOT_APPROVED",
+                "status": "OS_ADVISORY_QUERIES_COMPLETE_NOT_QUALIFICATION"
+                if completed == len(rows) else "OS_ADVISORY_QUERIES_INCOMPLETE",
+                "ecosystem": "Debian:13", "binary_packages": binaries,
+                "source_version_queries": len(rows), "completed": completed,
+                "source_versions_with_matches": len(matches),
+                "distinct_advisory_ids": len({x for r in matches for x in r["advisory_ids"]}),
+                "inventory_sha256": archives.sha(path), "results": rows,
+                "coverage": "pinned research image dpkg source versions only; not host OS or bundled ROCm native libraries"}
+    finally:
+        shutil.rmtree(writable)
+        shutil.rmtree(inputs)
+
+
 def run_followup(graphs, source, revision, catalog, env, work, selector_path=None):
     # A separate catalog budget for this stage is supplied by the caller.
     result = {"approval": "NOT_APPROVED", "production_pins_changed": False,
@@ -695,6 +782,12 @@ def run_followup(graphs, source, revision, catalog, env, work, selector_path=Non
             "status": "NATIVE_BUILD_INPUT_REVIEW_BLOCKED",
             "approval": "NOT_APPROVED", "error_kind": type(exc).__name__,
             "reason": safe_build_error(exc)}
+    try:
+        result["os_advisory_screen"] = research_os_screen(work)
+    except ERRORS as exc:
+        result["os_advisory_screen"] = {"status": "OS_RESEARCH_BLOCKED",
+                                        "approval": "NOT_APPROVED",
+                                        "error_kind": type(exc).__name__}
     try:
         result["native_compile"], derivative = native_compile_trial(
             result["native_build_inputs"], result["native_source_recipe"], selector_path, work)

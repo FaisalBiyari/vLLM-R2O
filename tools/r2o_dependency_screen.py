@@ -161,7 +161,13 @@ def post(queries):
     return json.loads(raw, object_pairs_hook=unique_object)
 
 
-def screen(queries, request=post):
+def screen(queries, request=post, ecosystem="PyPI"):
+    require(ecosystem in ("PyPI", "Debian:13"), "unsupported advisory ecosystem")
+    require(len(queries) <= MAX_QUERIES, "invalid advisory query count")
+    if ecosystem == "Debian:13":
+        require(all(re.fullmatch(r"[a-z0-9][a-z0-9+.-]{0,127}", name) and
+                    re.fullmatch(r"[0-9][A-Za-z0-9.+:~\-]{0,127}", version)
+                    for name, version in queries), "invalid Debian source identity")
     reports = {}
     keys = sorted(queries)
     for start in range(0, len(keys), BATCH):
@@ -172,7 +178,7 @@ def screen(queries, request=post):
             if not pending:
                 break
             order = list(pending)
-            payload = [{"package": {"ecosystem": "PyPI", "name": name}, "version": version,
+            payload = [{"package": {"ecosystem": ecosystem, "name": name}, "version": version,
                         **({"page_token": pending[(name, version)]}
                            if pending[(name, version)] is not None else {})}
                        for name, version in order]

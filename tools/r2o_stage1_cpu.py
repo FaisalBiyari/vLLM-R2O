@@ -863,7 +863,9 @@ def main():
             json.dump(followup, stream, indent=2, sort_keys=True)
             stream.write("\n")
         print(json.dumps({"stage1_followup": {**{k: v for k, v in followup.items()
-                                                if k not in ("closures", "advisories", "native_build_inputs")},
+                                                if k not in ("closures", "advisories", "native_build_inputs", "os_advisory_screen")},
+                          "os_advisory_screen": {k: v for k, v in followup.get("os_advisory_screen", {}).items()
+                                                 if k != "results"},
                           "native_build_inputs": {k: v for k, v in followup.get("native_build_inputs", {}).items()
                                                   if k != "artifacts"},
                           "native_build_input_count": len(followup.get("native_build_inputs", {}).get("artifacts", [])),

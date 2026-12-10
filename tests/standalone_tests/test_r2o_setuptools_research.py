@@ -389,3 +389,34 @@ def test_stage1_native_diagnostics_reject_paths_and_unknown_keys(tmp_path):
     result = stage1_followup.native_diagnostic(tmp_path)
     assert result == {"diagnostic": {"exit": 1, "missing_shared_object": True,
                                      "libraries": ["libnuma.so.1"]}}
+
+
+def test_stage1_os_source_package_identity_is_not_binary_version():
+    data = (b"libfoo1:amd64\t1:2.0-3+b1\tfoo\t1:2.0-3\tinstalled\n"
+            b"foo-dev:amd64\t1:2.0-3+b1\tfoo\t1:2.0-3\tinstalled\n")
+    queries, binaries = stage1_followup.debian_queries(data, "fixture")
+    assert binaries == 2 and list(queries) == [("foo", "1:2.0-3")]
+    assert len(queries[("foo", "1:2.0-3")]) == 2
+
+
+def test_stage1_os_rejects_private_or_invalid_identity():
+    with pytest.raises(ValueError, match="invalid or duplicate Debian"):
+        stage1_followup.debian_queries(
+            b"foo\t1.0\t/private/secret\t1.0\tinstalled\n", "fixture")
+    with pytest.raises(ValueError, match="invalid or duplicate Debian"):
+        stage1_followup.debian_queries(
+            b"foo\t1.0\tfoo\t1.0\tinstalled\nfoo\t1.0\tfoo\t1.0\tinstalled\n", "fixture")
+
+
+def test_stage1_os_screen_uses_distro_version_and_handles_failures():
+    from r2o_dependency_screen import screen
+    def request(payload):
+        assert payload == [{"package": {"ecosystem": "Debian:13", "name": "foo"},
+                            "version": "1:2.0-3"}]
+        return {"results": [{"vulns": [{"id": "DEBIAN-CVE-2026-1234"}]}]}
+    rows = screen({("foo", "1:2.0-3"): []}, request, ecosystem="Debian:13")
+    assert rows[0]["status"] == "QUERIED"
+    assert rows[0]["advisory_ids"] == ["DEBIAN-CVE-2026-1234"]
+    with pytest.raises(ValueError, match="unsupported advisory"):
+        screen({("foo", "1:2.0-3"): []}, request, ecosystem="private")
+    compile(stage1_followup.OS_INVENTORY, "os-inventory.py", "exec")
