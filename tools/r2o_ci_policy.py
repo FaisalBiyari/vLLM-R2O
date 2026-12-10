@@ -24,7 +24,8 @@ OFFLINE = (
                    "tests/standalone_tests/test_r2o_source_catalog.py",
                    "tests/standalone_tests/test_r2o_historical_assets.py",
                    "tests/standalone_tests/test_r2o_governance.py",
-                   "tests/standalone_tests/test_r2o_research_archives.py"), ""),
+                   "tests/standalone_tests/test_r2o_research_archives.py",
+                   "tests/standalone_tests/test_r2o_setuptools_research.py"), ""),
     ("installer", ("tests/standalone_tests/test_r2o_install_security.py",), ""),
     ("serving", ("tests/standalone_tests/test_r2o_serving_security.py",), ""),
     ("launcher", ("tests/rocm/test_r2o_launch_environment.py",), ""),
@@ -564,6 +565,9 @@ jobs:
           test "$(id -u)" != 0
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           /usr/bin/python3 -I -B tools/r2o_research_archives.py --input "$RUNNER_TEMP/frozen-closure.zip" --output "$RUNNER_TEMP/r2o-research-archives" --revision "$GITHUB_SHA"
+      - name: Diagnose rejected wheel and inspect exact setuptools alternatives
+        run: |
+          /usr/bin/python3 -I -B tools/r2o_setuptools_research.py --input "$RUNNER_TEMP/frozen-closure.zip" --source "$GITHUB_WORKSPACE" --revision "$GITHUB_SHA" --output "$RUNNER_TEMP/r2o-research-archives/setuptools-research.json"
       - name: Upload only unapproved reports, never package archives
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -572,6 +576,7 @@ jobs:
             ${{ runner.temp }}/r2o-research-archives/archive-verification.json
             ${{ runner.temp }}/r2o-research-archives/torch_matched-acquisition.json
             ${{ runner.temp }}/r2o-research-archives/historical_simulated_exception-acquisition.json
+            ${{ runner.temp }}/r2o-research-archives/setuptools-research.json
           if-no-files-found: error
           retention-days: 30
           include-hidden-files: false

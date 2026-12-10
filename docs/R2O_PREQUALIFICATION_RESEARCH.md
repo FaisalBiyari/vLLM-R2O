@@ -265,3 +265,29 @@ not permit historical compiler exceptions. Archive verification does not
 establish supplier trust, license clearance, ABI or GPU qualification.
 If the previous artifact expires, obtain the exact saved ZIP and use
 the tool's --input option; do not substitute an unrelated later report.
+
+
+## 9. Setuptools remediation research and rejected wheel diagnosis
+
+The frozen graph has setuptools 79.0.1. Current ROCm roots contain three
+separate upper bounds (<80, <80.0.0, <81.0.0); generic pyproject build
+metadata has a further <81.0.0 bound. Both patched alternatives are
+outside these restrictions. The research tool examines exact 83.0.0
+and 84.1.0 publisher wheels, including SHA-256, METADATA sidecar and
+RECORD, independently tests the strict closure and an explicitly
+counterfactual replacement of just the three known ROCm setuptools
+root constraints, and screens both alternatives via OSV. No transitive
+constraint is replaced and no source requirements or installer
+policy are edited. Even a counterfactual metadata pass does not prove
+build or runtime compatibility. The setuptools >=82 removal of
+pkg_resources warrants source and vendor wheel inspection; lexical
+token presence/absence is preliminary triage, not execution evidence.
+The tool inspects the exact Torch and both Triton wheel identities,
+with bounded inert Python source scans; it does not import them.
+Any selected alternative still needs an approved clean build, runtime
+numerical tests, a new dependency closure and a refreshed advisory audit.
+
+The rejected torch-c-dlpack-ext 0.1.5 wheel is diagnosed independently
+against its exact recorded hash. The report distinguishes actual WHEEL
+header values, compatibility tags and RECORD integrity from the strict
+policy verdict. No silent repair or publisher metadata modification.
