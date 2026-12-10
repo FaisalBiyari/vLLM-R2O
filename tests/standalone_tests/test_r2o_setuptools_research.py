@@ -157,3 +157,34 @@ def test_stage1_oci_mount_rejects_comma(tmp_path):
     with pytest.raises(ValueError, match="invalid research mount"):
         stage1_cpu.docker_command(["docker"], tmp_path / "inputs,readonly=false",
                                   tmp_path / "work", "r2o-cpu-fixture")
+
+
+def test_stage1_selector_normalizes_only_literal_target_fields():
+    source = (
+        '__version__ = "10.1.0"\n'
+        'PY_PACKAGE_SUFFIX_NONCE: str = "_test"\n'
+        'DEFAULT_TARGET_FAMILY: str = "gfx1030"\n'
+        'AVAILABLE_TARGET_FAMILIES: list[str] = ["gfx1030"]\n'
+        'LINUX_TARGET_FAMILIES: list[str] = ["gfx1030"]\n'
+        'WINDOWS_TARGET_FAMILIES: list[str] = []\n'
+        'def safe():\n    return 42\n')
+    normalized, target = stage1_cpu.normalized_dist_info(source.encode())
+    assert target["gfx1030_available"]
+    assert normalized.decode() == "".join(stage1_cpu.GENERATED.values()) + "def safe():\n    return 42\n"
+    with pytest.raises((ValueError, SyntaxError)):
+        stage1_cpu.normalized_dist_info(
+            source.replace('"10.1.0"', 'str("10.1.0")').encode())
+    with pytest.raises(ValueError):
+        stage1_cpu.normalized_dist_info(source.replace("gfx1030", "gfx90a").encode())
+
+
+def test_stage1_selector_rejects_extra_same_line_statement():
+    source = (
+        '__version__ = "10.1.0"; bad()\n'
+        'PY_PACKAGE_SUFFIX_NONCE: str = "_test"\n'
+        'DEFAULT_TARGET_FAMILY: str = "gfx1030"\n'
+        'AVAILABLE_TARGET_FAMILIES: list[str] = ["gfx1030"]\n'
+        'LINUX_TARGET_FAMILIES: list[str] = ["gfx1030"]\n'
+        'WINDOWS_TARGET_FAMILIES: list[str] = []\n')
+    with pytest.raises(ValueError):
+        stage1_cpu.normalized_dist_info(source.encode())

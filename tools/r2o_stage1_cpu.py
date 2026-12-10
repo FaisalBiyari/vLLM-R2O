@@ -3,6 +3,8 @@
 """Research-only FFI pair checks and sandboxed CPU setuptools comparison."""
 
 import argparse
+import ast
+import configparser
 import hashlib
 import json
 import os
@@ -10,6 +12,7 @@ import platform
 import re
 import subprocess
 import sys
+import tarfile
 import tempfile
 import uuid
 import zipfile
@@ -209,9 +212,9 @@ def ffi_matrix(graphs, source, catalog, env, work):
     return result
 
 
-def cpu_subset(graph, env):
+def cpu_subset(graph, env, roots=None):
     """Traverse exact base metadata; fail closed on missing or incompatible edges."""
-    pending = [(Requirement(name), "") for name in CPU_ROOTS]
+    pending = [(Requirement(name), "") for name in (CPU_ROOTS if roots is None else roots)]
     selected = {}
     visited = set()
     while pending:
@@ -465,6 +468,270 @@ def cpu_research(graph, catalog, env, work):
     return result
 
 
+# Exact upstream build template reviewed independently of the publisher sdist.
+SELECTOR_SOURCE_SHA = "e6616e62ebd1324031681e6e59349d46ee4f143a8d8f4f901a91c35c993041fc"
+SELECTOR_INVENTORY_SHA = "ee3deea81a4043b1f36209c4f03a616fd13bdd8ba1ad31079e80d288a0062d79"
+SELECTOR_SETUP_CFG_SHA = "1c473cbaee8da5fc46e7f0158794af5cea4414c34a3cf3f180c2001f5e38bd3e"
+SELECTOR_UPSTREAM = "25e6298c067af7184526ae5ef5bf5d3abb1d73f6"
+SELECTOR_BLOBS = {
+    "setup.py": "2849d449b9dee187509c90cff56cf40063cc2703",
+    "pyproject.toml": "ca09f26cd20450675b65298facfa327fd084b31a",
+    "src/rocm_sdk/__init__.py": "a00052bbd5538fedcc92fc3ca163bfb73a5747b4",
+    "src/rocm_sdk/__main__.py": "fd6e82485d1e8ec92458ad797e1d79e757e219f4",
+    "src/rocm_sdk/_devel.py": "bbf8510881f4190138dc544fdafc7adfd5044b30",
+    "src/rocm_sdk/tests/__init__.py": "e0c8bf852b66558dbd406d7727f9e4ae883272fa",
+    "src/rocm_sdk/tests/base_test.py": "66412ad20b911a7929d24fa7ce78915885e48672",
+    "src/rocm_sdk/tests/core_test.py": "c361ae6d4a47f0996b8077e24979b97937a228ec",
+    "src/rocm_sdk/tests/devel_test.py": "7f6509469ecae1439bc4d2fe14a2645e9880786b",
+    "src/rocm_sdk/tests/libraries_test.py": "9a6ae88abfa6c37237743365196c6bafba3a7de7",
+    "src/rocm_sdk/tests/profiler_test.py": "88eac54a8e618ea6bec99fb77099af9cf2315072",
+    "src/rocm_sdk/tests/utils.py": "b1df8ed77342c22ca521aa9401116ccbec9c33c4",
+}
+DIST_INFO = "src/rocm_sdk/_dist_info.py"
+DIST_INFO_TEMPLATE_BLOB = "cc0c1301b375a0f2c7f3b6c7a7d8a2ae14a0acc7"
+GENERATED = {
+    "__version__": '__version__ = "DEFAULT"\n',
+    "PY_PACKAGE_SUFFIX_NONCE": 'PY_PACKAGE_SUFFIX_NONCE: str = "_DEFAULT"\n',
+    "DEFAULT_TARGET_FAMILY": 'DEFAULT_TARGET_FAMILY: str = "DEFAULT"\n',
+    "AVAILABLE_TARGET_FAMILIES": "AVAILABLE_TARGET_FAMILIES: list[str] = []\n",
+    "LINUX_TARGET_FAMILIES": "LINUX_TARGET_FAMILIES: list[str] = []\n",
+    "WINDOWS_TARGET_FAMILIES": "WINDOWS_TARGET_FAMILIES: list[str] = []\n",
+}
+TARGET_FAMILY = re.compile(r"gfx[0-9A-Za-z_-]+(?::xnack[+-])?")
+
+
+def normalized_dist_info(raw):
+    """Permit only six known literal substitutions; compare all other bytes."""
+    source = raw.decode("utf-8")
+    lines = source.splitlines(keepends=True)
+    values, replacements = {}, []
+    for stmt in ast.parse(source).body:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            target = stmt.targets[0]
+        elif isinstance(stmt, ast.AnnAssign):
+            target = stmt.target
+        else:
+            continue
+        if not isinstance(target, ast.Name) or target.id not in GENERATED:
+            continue
+        name = target.id
+        require(name not in values and stmt.col_offset == 0, "duplicate generated field")
+        # literal_eval rejects executable expressions. Require the original
+        # target/annotation shape too, not just a matching variable name.
+        expected = ast.parse(GENERATED[name]).body[0]
+        actual_header = (ast.dump(stmt.annotation) if isinstance(stmt, ast.AnnAssign) else None)
+        expected_header = (ast.dump(expected.annotation)
+                           if isinstance(expected, ast.AnnAssign) else None)
+        require(type(stmt) is type(expected) and actual_header == expected_header
+                and (not isinstance(stmt, ast.AnnAssign) or stmt.simple == expected.simple),
+                "generated assignment shape mismatch")
+        # No extra statement may share the replaced lines.
+        require(not any(other is not stmt and getattr(other, "lineno", 0) <= stmt.end_lineno
+                        and getattr(other, "end_lineno", -1) >= stmt.lineno
+                        for other in ast.parse(source).body
+                        if getattr(other, "lineno", 0) != stmt.lineno
+                        or getattr(other, "end_lineno", 0) != stmt.end_lineno),
+                "overlapping generated statements")
+        values[name] = ast.literal_eval(stmt.value)
+        replacements.append((stmt.lineno - 1, stmt.end_lineno, GENERATED[name]))
+    require(set(values) == set(GENERATED), "missing generated fields")
+    require(values["__version__"] == "10.1.0" and isinstance(values["PY_PACKAGE_SUFFIX_NONCE"], str)
+            and re.fullmatch(r"[A-Za-z0-9_.-]{0,128}", values["PY_PACKAGE_SUFFIX_NONCE"]),
+            "unexpected selector version or suffix")
+    for name in ("AVAILABLE_TARGET_FAMILIES", "LINUX_TARGET_FAMILIES", "WINDOWS_TARGET_FAMILIES"):
+        value = values[name]
+        require(isinstance(value, list) and len(value) <= 128
+                and all(isinstance(v, str) and TARGET_FAMILY.fullmatch(v) for v in value)
+                and len(value) == len(set(value)), "invalid selector target list")
+    available = values["AVAILABLE_TARGET_FAMILIES"]
+    require(values["DEFAULT_TARGET_FAMILY"] in available and "gfx1030" in available,
+            "explicit gfx1030 target unavailable")
+    # Reject semicolon tricks or comments outside the one generated assignment.
+    for start, end, replacement in replacements:
+        fragment = "".join(lines[start:end])
+        parsed = ast.parse(fragment)
+        require(len(parsed.body) == 1 and parsed.body[0].end_lineno == len(fragment.splitlines()),
+                "unexpected generated statement contents")
+    for start, end, replacement in sorted(replacements, reverse=True):
+        lines[start:end] = [replacement]
+    return "".join(lines).encode(), {
+        "gfx1030_available": True, "available_target_count": len(available),
+        "linux_target_count": len(values["LINUX_TARGET_FAMILIES"]),
+        "windows_target_count": len(values["WINDOWS_TARGET_FAMILIES"])}
+
+
+def selector_sources(path, row):
+    require(row["artifact_sha256"] == SELECTOR_SOURCE_SHA and
+            archives.sha(path) == SELECTOR_SOURCE_SHA, "selector source digest mismatch")
+    observed = inventory.selector_review(path)
+    require(observed["source_inventory_sha256"] == SELECTOR_INVENTORY_SHA and
+            all(observed[k] == row[k] for k in archives.FIELDS), "selector inventory mismatch")
+    files = {}
+    with tarfile.open(path, "r:gz") as z:
+        for member in z:
+            if member.isfile():
+                name = member.name.split("/", 1)[1]
+                require(member.size <= 2 * 1024**2, "selector member over budget")
+                with z.extractfile(member) as stream:
+                    raw = stream.read(member.size + 1)
+                require(len(raw) == member.size, "truncated selector source")
+                files[name] = raw
+    matched = {name: stage1.git_blob(files[name]) == expected
+               for name, expected in SELECTOR_BLOBS.items() if name in files}
+    record = {"status": "SOURCE_TEMPLATE_REVIEW_BLOCKED", "upstream": SELECTOR_UPSTREAM,
+              "source_sha256": SELECTOR_SOURCE_SHA,
+              "source_inventory_sha256": SELECTOR_INVENTORY_SHA,
+              "exact_template_blobs_matched": sum(matched.values()),
+              "exact_template_blobs_expected": len(SELECTOR_BLOBS)}
+    if set(matched) != set(SELECTOR_BLOBS) or not all(matched.values()):
+        record["reason"] = "PUBLISHER_TEMPLATE_BLOB_MISMATCH"
+        return record, None
+    if {name for name in files if name.endswith(".py")} != (
+            {name for name in SELECTOR_BLOBS if name.endswith(".py")} | {DIST_INFO}):
+        record["reason"] = "UNEXPECTED_PYTHON_SOURCE_INVENTORY"
+        return record, None
+    try:
+        normalized, targets = normalized_dist_info(files[DIST_INFO])
+        record.update(targets)
+        record["normalized_dist_info_git_blob"] = stage1.git_blob(normalized)
+    except ERRORS:
+        record["reason"] = "GENERATED_TARGET_FIELDS_REQUIRE_REVIEW"
+        return record, None
+    if record["normalized_dist_info_git_blob"] != DIST_INFO_TEMPLATE_BLOB:
+        record["reason"] = "GENERATED_TEMPLATE_CONTENT_MISMATCH"
+        return record, None
+    if hashlib.sha256(files["setup.cfg"]).hexdigest() != SELECTOR_SETUP_CFG_SHA:
+        record["reason"] = "GENERATED_SETUP_CONFIG_MISMATCH"
+        return record, None
+    cfg = configparser.ConfigParser(interpolation=None, strict=True)
+    cfg.read_string(files["setup.cfg"].decode())
+    require(not cfg.defaults() and set(cfg.sections()) <= {"egg_info"}
+            and all(set(cfg[s]) <= {"tag_build", "tag_date", "tag_svn_revision"}
+                    for s in cfg.sections()), "unexpected selector setup configuration")
+    # The source archive has already matched the pinned full inventory;
+    # still reject unexpected build-active file types or extra config.
+    for name in files:
+        require(name in SELECTOR_BLOBS or name == DIST_INFO
+                or name in ("setup.cfg", "MANIFEST.in", "README.md", "PKG-INFO", "LICENSE",
+                            "NOTICE", "LICENSE.txt")
+                or re.fullmatch(r"src/rocm\.egg-info/(?:PKG-INFO|SOURCES\.txt|dependency_links\.txt|"
+                                r"entry_points\.txt|requires\.txt|top_level\.txt)", name),
+                "unexpected selector source file")
+    if "MANIFEST.in" in files:
+        require(stage1.git_blob(files["MANIFEST.in"]) ==
+                "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391", "unexpected manifest hooks")
+    record["status"] = "EXACT_BUILD_TEMPLATE_REVIEW_PASS"
+    return record, files
+
+
+SELECTOR_BUILD = r'''
+import importlib.metadata as md
+import os
+import shutil
+import sys
+from pathlib import Path
+sys.path.insert(0, "/work/site")
+assert os.getuid() != 0
+assert os.readlink("/proc/self/ns/net") != sys.argv[1]
+assert md.version("setuptools") == "84.1.0"
+assert not Path("/dev/kfd").exists()
+assert not Path("/dev/dri").exists()
+os.environ["ROCM_SDK_TARGET_FAMILY"] = "gfx1030"
+os.environ["ROCM_SDK_VERBOSE"] = "0"
+shutil.copytree("/inputs/source", "/work/source")
+os.chdir("/work/source")
+from setuptools import build_meta
+build_meta.build_wheel("/work/out")
+'''
+
+
+def selector_research(graphs, source, catalog, env, work):
+    row = graphs["torch_matched"]["rocm"]
+    path = work / row["file"]
+    try:
+        setuptools_research.get_archive(row, work)
+        review, files = selector_sources(path, row)
+    finally:
+        path.unlink(missing_ok=True)
+    if files is None:
+        return {"source_review": review, "status": "SOURCE_REVIEW_BLOCKED",
+                "source_execution_performed": False}
+    patched = exact_candidate(catalog, "setuptools", PATCHED)
+    require(patched["artifact_sha256"] == PATCHED_SHA, "patched setuptools digest changed")
+    graph = {**graphs["torch_matched"], "setuptools": patched}
+    subset = cpu_subset(graph, env, roots=("setuptools", "wheel", "packaging"))
+    inputs = work / "selector-inputs"
+    inputs.mkdir(mode=0o700)
+    src = inputs / "source"
+    src.mkdir()
+    for name, raw in files.items():
+        dest = src / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with dest.open("xb") as stream:
+            stream.write(raw)
+    lines = []
+    for name, dep in sorted(subset.items()):
+        wheel = setuptools_research.get_archive(dep, inputs)
+        verify_wheel(dep, wheel)
+        lines.append(name + "==" + dep["version"] + " --hash=sha256:" + dep["artifact_sha256"])
+    (inputs / "requirements.txt").write_text("\n".join(lines) + "\n")
+    (inputs / "build.py").write_text(SELECTOR_BUILD)
+    builds = []
+    for i in range(2):
+        writable = work / ("selector-build-" + str(i))
+        writable.mkdir(mode=0o700)
+        (writable / "home").mkdir()
+        (writable / "out").mkdir()
+        run, evidence = isolated_runner(inputs, writable)
+        if run is None:
+            builds.append(evidence)
+            continue
+        installed = run(["-I", "-m", "pip", "--isolated", "install",
+                         "--no-index", "--only-binary=:all:", "--require-hashes",
+                         "--ignore-installed", "--no-compile", "--find-links=/inputs",
+                         "--target=/work/site", "-r", "/inputs/requirements.txt"], 120)
+        if installed:
+            builds.append({**evidence, "status": "OFFLINE_BUILD_INPUT_INSTALL_FAILED", "exit": installed})
+            continue
+        rc = run(["-I", "-S", "/inputs/build.py", os.readlink("/proc/self/ns/net")], 120)
+        if rc:
+            builds.append({**evidence, "status": "SELECTOR_BUILD_FAILED", "exit": rc})
+            continue
+        out = writable / "out"
+        require(out.is_dir() and not out.is_symlink(), "invalid selector output directory")
+        output = list(out.iterdir())
+        require(len(output) == 1 and output[0].is_file() and not output[0].is_symlink()
+                and output[0].stat().st_size <= 8 * 1024**2, "invalid selector build output")
+        wheel = output[0]
+        details = inventory.inspect_wheel(wheel, "rocm", "10.1.0")
+        with zipfile.ZipFile(wheel) as z:
+            _, members = lock.archive_inventory(z)
+            require(not any(name.endswith((".so", ".dll", ".dylib", ".pth"))
+                            for name in members), "selector output not pure Python")
+        require(wheel.name == "rocm-10.1.0-py3-none-any.whl", "unexpected selector wheel tags")
+        built = {**row, **details}
+        checks = {}
+        for scope, original in graphs.items():
+            compiler = closure.MATCHED if scope == "torch_matched" else closure.HISTORICAL
+            checks[scope] = stage1.graph_check({**original, "rocm": built},
+                                               closure.root_requirements(source, compiler), scope)
+        builds.append({**evidence, "status": "SELECTOR_RESEARCH_WHEEL_BUILT",
+                       "wheel_sha256": archives.sha(wheel), "filename": wheel.name,
+                       "metadata_equal_to_source": all(details[k] == row[k] for k in archives.FIELDS),
+                       "fixed_graph_metadata_checks": checks,
+                       "active_requirements": [str(r) for r in closure.active_requirements(
+                           details["requires_dist"], row["selected_extras"], env)]})
+    reproducible = (len(builds) == 2 and all(
+        b["status"] == "SELECTOR_RESEARCH_WHEEL_BUILT" for b in builds)
+        and builds[0]["wheel_sha256"] == builds[1]["wheel_sha256"]
+        and all(all(b["fixed_graph_metadata_checks"].values()) for b in builds))
+    return {"status": "REPRODUCIBLE_RESEARCH_WHEEL_NOT_APPROVED" if reproducible
+            else "SELECTOR_BUILD_REVIEW_REQUIRED", "source_review": review, "builds": builds,
+            "build_input_sha256": {n: r["artifact_sha256"] for n, r in sorted(subset.items())},
+            "independent_build_hashes_equal_and_metadata_compatible": reproducible,
+            "production_lock_changed": False}
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("input", "source", "output"):
@@ -488,8 +755,13 @@ def main():
             cpu = cpu_research(graphs["torch_matched"], catalog, env, work)
         except ERRORS:
             cpu = [{"status": "CPU_RESEARCH_BLOCKED"}]
+        try:
+            selector = selector_research(graphs, args.source, catalog, env, work)
+        except ERRORS:
+            selector = {"status": "SELECTOR_RESEARCH_BLOCKED"}
         report = {"schema": 1, "revision": args.revision, "approval": "NOT_APPROVED",
                   "frozen_closure_sha256": csha, "ffi": matrix, "setuptools_cpu": cpu,
+                  "selector_build": selector,
                   "production_pins_changed": False, "gpu_qualified": False}
         with args.output.open("x") as stream:
             json.dump(report, stream, indent=2, sort_keys=True)
