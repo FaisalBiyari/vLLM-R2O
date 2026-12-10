@@ -170,6 +170,8 @@ def generated_selector_fixture(monkeypatch):
         "DEFAULT_TARGET_FAMILY = 'gfx1030'\n"
         "AVAILABLE_TARGET_FAMILIES.append('gfx1030')\n"
         "LINUX_TARGET_FAMILIES.append('gfx1030')\n"
+        "THIS_TARGET_FAMILY = None\n"
+        "THIS_PACKAGE_ENTRY = ALL_PACKAGES['meta']\n"
     ).encode()
     return base, trailer
 
@@ -184,6 +186,8 @@ def test_stage1_selector_accepts_exact_template_and_upstream_trailer(monkeypatch
 
 @pytest.mark.parametrize("transform", [
     lambda t: t + b"bad()\n",
+    lambda t: t.replace(b"THIS_TARGET_FAMILY = None", b"THIS_TARGET_FAMILY = 'gfx90a'"),
+    lambda t: t.replace(b"ALL_PACKAGES['meta']", b"ALL_PACKAGES['device']"),
     lambda t: t.replace(b"'10.1.0'", b"str('10.1.0')"),
     lambda t: t.replace(b"gfx1030", b"gfx90a"),
     lambda t: t + b"LINUX_TARGET_FAMILIES.append('gfx1030')\n",

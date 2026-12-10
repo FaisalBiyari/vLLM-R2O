@@ -556,7 +556,12 @@ def generated_dist_info(raw):
             pos += 1
         require(len(result) <= 128, "target list over budget")
         targets[field] = result
-    require(pos == len(lines), "unexpected generated trailer statement")
+    # The same pinned upstream PopulatedDistPackage generator appends the
+    # identity of this (non-family-specific) meta package. No other target
+    # or logical package assignment is permitted.
+    require(lines[pos:] == ["THIS_TARGET_FAMILY = None",
+                            "THIS_PACKAGE_ENTRY = ALL_PACKAGES['meta']"],
+            "unexpected generated trailer statement")
     available = set(targets["AVAILABLE_TARGET_FAMILIES"])
     linux = set(targets["LINUX_TARGET_FAMILIES"])
     windows = set(targets["WINDOWS_TARGET_FAMILIES"])
