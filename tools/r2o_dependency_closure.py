@@ -175,9 +175,13 @@ def parse_pypi(name, data, tags, python):
     require(isinstance(data, dict) and isinstance(data.get("files"), list)
             and canonicalize_name(data.get("name", "")) == name,
             "PYPI_INDEX_IDENTITY", name)
+    api = data.get("meta", {}).get("api-version", "1.0")
+    require(isinstance(api, str) and re.fullmatch(r"1\.\d+", api),
+            "UNSUPPORTED_SIMPLE_API", name)
     require(len(data["files"]) <= 100_000, "PYPI_INDEX_TOO_LARGE", name)
     rank = {tag: i for i, tag in enumerate(tags)}
     result = {}
+    seen = set()
     for row in data["files"]:
         file = row.get("filename", "")
         if not file.endswith(".whl") or row.get("yanked") not in (False, None):
@@ -188,6 +192,8 @@ def parse_pypi(name, data, tags, python):
             continue
         if package != name or version.is_prerelease or version.is_devrelease:
             continue
+        require(file not in seen, "DUPLICATE_PUBLISHER_FILE", name)
+        seen.add(file)
         priorities = [rank[tag] for tag in wheel_tags if tag in rank]
         if not priorities:
             continue

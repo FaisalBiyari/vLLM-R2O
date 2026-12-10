@@ -326,3 +326,12 @@ Use [the final execution plan](R2O_FINAL_QUALIFICATION.md) and
 `tools/r2o_qualification.py` for the approved scope, complete raw profile
 reports, paired performance gates and owner-reviewed evidence inventory.
 Do not publish on the strength of the CI configuration alone.
+
+
+### Research-only transitive dependency resolution
+
+The publisher inventory workflow also emits r2o-dependency-closure.json,
+a bounded metadata graph comparison. A successful workflow is only proof
+that the report was produced; inspect each scenario status. The historical
+Torch/Triton waiver is simulated in memory solely for comparison. No
+release pin or approval is changed. See R2O_PREQUALIFICATION_RESEARCH.md.

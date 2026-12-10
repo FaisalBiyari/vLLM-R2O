@@ -104,3 +104,16 @@ def test_pypi_never_supplies_missing_amd_vendor_wheels(tmp_path):
                  "vllm", "alu-attn"):
         with pytest.raises(module.ResearchBlocked, match="VENDOR_FALLBACK_FORBIDDEN"):
             catalog.candidates(name)
+
+
+def test_index_major_version_and_duplicate_file_rejected():
+    tags = [Tag("py3", "none", "any")]
+    row = {"filename": "fixture-1-py3-none-any.whl",
+           "url": "https://files.pythonhosted.org/a/fixture-1-py3-none-any.whl",
+           "hashes": {"sha256": "a" * 64}, "size": 10, "yanked": False}
+    with pytest.raises(module.ResearchBlocked, match="UNSUPPORTED_SIMPLE_API"):
+        module.parse_pypi("fixture", {"name": "fixture", "meta": {"api-version": "2.0"},
+                                      "files": [row]}, tags, "3.12.0")
+    with pytest.raises(module.ResearchBlocked, match="DUPLICATE_PUBLISHER_FILE"):
+        module.parse_pypi("fixture", {"name": "fixture", "files": [row, row]},
+                          tags, "3.12.0")

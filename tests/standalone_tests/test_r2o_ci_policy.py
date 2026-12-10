@@ -203,7 +203,7 @@ class PolicyTests(unittest.TestCase):
             ("ubuntu-24.04", "self-hosted"),
             ("persist-credentials: false", "persist-credentials: true"),
             ("workflow_dispatch:", "pull_request:"),
-            ("python3-packaging", "python3-packaging curl"),
+            ("python3-packaging python3-pip", "python3-packaging python3-pip curl"),
             ("${{ runner.temp }}/r2o-dependency-supplemental.json", "${{ runner.temp }}/"),
         ):
             with self.subTest(old=old):

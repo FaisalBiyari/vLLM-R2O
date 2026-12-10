@@ -8,6 +8,10 @@ on:
       - '.github/workflows/r2o-dependency-inventory.yml'
       - 'tools/r2o_dependency_inventory.py'
       - 'tools/r2o_install_lock.py'
+      - 'tools/r2o_dependency_closure.py'
+      - 'tools/r2o_check_environment.py'
+      - 'requirements/rocm.txt'
+      - 'requirements/common.txt'
 
 permissions:
   contents: read
@@ -25,8 +29,8 @@ jobs:
       - name: Install trusted metadata parser from signed Ubuntu repository
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends python3-packaging
-          dpkg-query -W python3-packaging
+          sudo apt-get install -y --no-install-recommends python3-packaging python3-pip
+          dpkg-query -W python3-packaging python3-pip
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
@@ -39,6 +43,9 @@ jobs:
       - name: Observe supplemental device and compiler alternatives
         run: |
           /usr/bin/python3 -I -B tools/r2o_dependency_inventory.py --supplemental --probe --revision "$GITHUB_SHA" --output "$RUNNER_TEMP/r2o-dependency-supplemental.json"
+      - name: Resolve research-only dependency metadata without installation
+        run: |
+          /usr/bin/python3 -I -B tools/r2o_dependency_closure.py --base "$RUNNER_TEMP/r2o-dependency-inventory.json" --supplemental "$RUNNER_TEMP/r2o-dependency-supplemental.json" --source "$GITHUB_WORKSPACE" --revision "$GITHUB_SHA" --output "$RUNNER_TEMP/r2o-dependency-closure.json"
       - name: Upload unapproved publisher inventory
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -46,6 +53,7 @@ jobs:
           path: |
             ${{ runner.temp }}/r2o-dependency-inventory.json
             ${{ runner.temp }}/r2o-dependency-supplemental.json
+            ${{ runner.temp }}/r2o-dependency-closure.json
           if-no-files-found: error
           retention-days: 30
           include-hidden-files: false

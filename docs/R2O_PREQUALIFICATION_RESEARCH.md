@@ -100,3 +100,37 @@ require their own differential correctness and regression evidence.
 The owner retains control of scope, exact dependency approvals, signed
 release inventory and publication. See R2O_PUBLIC_RELEASE_AUDIT.md for
 the outstanding full privacy, provenance, licensing and SBOM reviews.
+
+
+## 4. Hosted metadata-only dependency closure
+
+The publisher inventory workflow now also attempts a bounded dependency
+resolution against the exact candidate source requirements and inspected
+vendor metadata, including the requested gfx1030 extras. PyPI discovery
+uses the JSON Simple API and target-compatible non-yanked stable wheel
+filenames. It checks SHA-256 of file-specific metadata sidecars when
+available; a bounded full archive/RECORD probe is the fallback. It does not
+install, build, import or execute any candidate package. It uses the
+resolver bundled with Ubuntu's signed pip package, not a package downloaded
+from an unreviewed Python index.
+
+There are three distinct outcomes: the strict historical conflict check;
+the Torch-required compiler research graph; and the historical compiler
+graph with an explicitly simulated, exact Torch requirement exception.
+The simulated exception never changes an installer pin or package metadata
+and cannot approve a production waiver. Bootstrap 0.3.0 is a deterministic
+research choice among the three inspected candidates, not a production
+selection. A resolved graph is then checked by the independent existing
+dependency metadata checker. Vendor names cannot fall back to PyPI.
+The source selector is represented by its inspected PKG-INFO; no selector
+wheel has been built. A graph report records the target marker environment,
+per-file origins and observed vs. index-only digests, selected extras,
+source report digests and explicit blocking outcomes. Unavailable metadata,
+missing candidates, incompatibilities, or exhausted search budgets do not
+establish impossibility of a solution outside the bounded research catalog.
+
+All results are NOT_APPROVED, even if a graph is complete. The report is
+not in the installation lock schema and must never be renamed into a lock.
+The complete actual wheelhouse, supplier approval, selector build,
+target-host marker/tag validation, full dependency closure and A/B GPU
+qualification remain mandatory.
