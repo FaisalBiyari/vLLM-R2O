@@ -353,3 +353,10 @@ def test_llmm1_raw_boundary_known_answer(device, dtype, k, tile):
     out = torch.ops._rocm_C.LLMM1(a, b, tile)
     torch.cuda.synchronize(device)
     torch.testing.assert_close(out, torch.full_like(out, k), atol=0, rtol=0)
+
+
+def test_wvsplitkrc_raw_rejects_rdna2_before_launch(device):
+    a = torch.ones((16, 1024), dtype=torch.float16, device=device)
+    b = torch.ones((32, 1024), dtype=a.dtype, device=device)
+    with pytest.raises(RuntimeError, match="only gfx950"):
+        torch.ops._rocm_C.wvSplitKrc(a, b, None, 4)

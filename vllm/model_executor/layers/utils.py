@@ -475,6 +475,12 @@ def _skinny_vector_layout_permits(x_view, weight, alignment=16) -> bool:
     )
 
 
+def _wvsplitkrc_eager(device: torch.device) -> bool:
+    # The static pool is not graph-owned. Query the actual owning device.
+    with torch.cuda.device(device):
+        return not torch.cuda.is_current_stream_capturing()
+
+
 def rocm_unquantized_gemm_impl(
     x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
 ) -> torch.Tensor:
@@ -508,12 +514,15 @@ def rocm_unquantized_gemm_impl(
             and m % 16 == 0
             and fits_wvsplitkrc
             and skinny_operands_compatible
+            and _wvsplitkrc_eager(x.device)
         )
     )
 
     if use_skinny_reduce_counting:
         x_view = x.reshape(-1, x.size(-1)).contiguous()
-        if not _skinny_vector_layout_permits(x_view, weight):
+        if (not _skinny_vector_layout_permits(x_view, weight)
+                or (bias is not None and bias.numel() > 0
+                    and bias.data_ptr() % 16 != 0)):
             return torch.nn.functional.linear(x, weight, bias)
         return ops.wvSplitKrc(x_view, weight, cu_count, bias)
 
@@ -837,9 +846,8 @@ def warmup_rocm_skinny_gemm_workspaces(device: torch.device) -> None:
     The pool is otherwise created lazily on the first qualifying GEMM
     (csrc/rocm/skinny_gemms_wvsplitkrc.cu), which can be the first real request — after
     the KV cache backing buffer exists. If it landed in that segment's rounding
-    tail, it would pin the entire segment at engine shutdown; it could also land
-    inside a cudagraph capture, where it would be taken from the graph's private
-    pool and its zero-fill would become a replayed graph node.
+    tail, it would pin the entire segment at engine shutdown. The native
+    route is eager-only until graph-owned workspace lifetime is qualified.
     """
     try:
         arch, cu_count = _rocm_skinny_device_info(device)

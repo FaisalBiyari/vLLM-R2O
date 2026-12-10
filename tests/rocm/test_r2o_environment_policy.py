@@ -374,3 +374,27 @@ def test_native_skinny_shape_arithmetic_without_gpu(tmp_path):
     subprocess.run([compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror",
                     "-I", str(ROOT), str(src), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
+
+
+@pytest.mark.parametrize("capturing", [True, False])
+def test_wvsplitkrc_capture_checks_owning_device(capturing):
+    import ast
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    path = ROOT / "vllm/model_executor/layers/utils.py"
+    helper = next(n for n in ast.parse(path.read_text()).body
+                  if isinstance(n, ast.FunctionDef) and n.name == "_wvsplitkrc_eager")
+    calls = []
+    owner = object()
+
+    @contextmanager
+    def guard(device):
+        calls.append(device)
+        yield
+
+    ns = {"torch": SimpleNamespace(device=object, cuda=SimpleNamespace(
+        device=guard, is_current_stream_capturing=lambda: capturing))}
+    exec(compile(ast.Module(body=[helper], type_ignores=[]), str(path), "exec"), ns)
+    assert ns["_wvsplitkrc_eager"](owner) is not capturing
+    assert calls == [owner]

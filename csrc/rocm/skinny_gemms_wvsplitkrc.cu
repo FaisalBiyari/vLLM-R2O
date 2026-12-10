@@ -8,18 +8,54 @@
 #include <stdexcept>
 #include <string>
 
+#include "r2o_skinny_shape.h"
 #include "skinny_gemms.cuh"
 
 // Pre-allocated split-K workspace pool (see WvSplitKrcPool below):
-// ~7.5 MiB per slot, plus slots held back for capturing streams, which
-// cannot allocate one themselves.
+// ~7.5 MiB per eager stream slot. Graph capture is deliberately withheld.
 static constexpr int64_t kWvSlots = 8;
-static constexpr int64_t kWvCaptureSlots = 8;
 
 torch::Tensor wvSplitKrc(const at::Tensor& in_a, const at::Tensor& in_b,
                          const std::optional<at::Tensor>& in_bias,
                          const int64_t CuCount) {
   static constexpr bool _DTRMNSTC = true;
+
+  TORCH_CHECK(in_a.is_cuda() && in_b.is_cuda() &&
+                  in_a.device() == in_b.device(),
+              "wvSplitKrc: operands must be on the same CUDA/HIP device");
+  TORCH_CHECK(in_a.dim() == 2 && in_b.dim() == 2 &&
+                  in_a.size(1) == in_b.size(1),
+              "wvSplitKrc: expected matching 2D K dimensions");
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(in_a));
+  TORCH_CHECK(vllm::rocm::current_arch_name() == "gfx950",
+              "wvSplitKrc: only gfx950 is supported");
+  const auto* props = at::cuda::getCurrentDeviceProperties();
+  TORCH_CHECK(vllm::rocm::wvsplitkrc_shape_valid(
+                  in_a.size(0), in_b.size(0), in_b.size(1), CuCount,
+                  props->multiProcessorCount),
+              "wvSplitKrc: invalid shape, CU count or int32 indexing extent");
+  TORCH_CHECK(in_a.is_contiguous() && in_b.is_contiguous() &&
+                  reinterpret_cast<uintptr_t>(in_a.data_ptr()) % 16 == 0 &&
+                  reinterpret_cast<uintptr_t>(in_b.data_ptr()) % 16 == 0,
+              "wvSplitKrc: invalid or unaligned contiguous operands");
+  if (in_bias.has_value() && in_bias->numel() > 0) {
+    const auto& bias = *in_bias;
+    TORCH_CHECK(bias.device() == in_a.device() &&
+                    bias.dtype() == in_a.dtype() && bias.is_contiguous() &&
+                    reinterpret_cast<uintptr_t>(bias.data_ptr()) % 16 == 0 &&
+                    ((bias.dim() == 1 && bias.size(0) == in_b.size(0)) ||
+                     (bias.dim() == 2 && bias.size(1) == in_b.size(0) &&
+                      (bias.size(0) == 1 || bias.size(0) == in_a.size(0)))),
+                "wvSplitKrc: invalid bias shape, dtype, device or alignment");
+  }
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+  unsigned long long capture_id = 0;
+  TORCH_CHECK(cudaStreamGetCaptureInfo(stream, &capture_status, &capture_id) ==
+                  cudaSuccess,
+              "wvSplitKrc: unable to determine capture state");
+  TORCH_CHECK(capture_status == cudaStreamCaptureStatusNone,
+              "wvSplitKrc: graph-owned workspace is not qualified; eager only");
 
   auto M_in = in_b.size(0);
   auto N_in = in_a.size(0);
@@ -40,8 +76,6 @@ torch::Tensor wvSplitKrc(const at::Tensor& in_a, const at::Tensor& in_b,
   TORCH_CHECK(in_a.dtype() == torch::kFloat16 ||
               in_a.dtype() == torch::kBFloat16);
 
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(in_a));
-
   auto out_c = torch::empty(
       {N_in, M_in},
       torch::TensorOptions().dtype(in_a.dtype()).device(in_a.device()));
@@ -50,20 +84,17 @@ torch::Tensor wvSplitKrc(const at::Tensor& in_a, const at::Tensor& in_b,
 
   dim3 grid(CuCount);
 
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  // const int max_lds_len = get_lds_size() / 2;
-
   // With 64 Ms per CU (each of 4 SIMDs working on a 16x16 tile),
   // and each working on a 512-shard of K, how many CUs would we need?
-  int rndup_cus = ((M_in + 64 - 1) / 64) * ((K_in + 512 - 1) / 512);
+  const int64_t rndup_cus = ((M_in + 64 - 1) / 64) * ((K_in + 512 - 1) / 512);
 
   // How many of 4 waves in a group can work on same 16 Ms at same time? First
   // try to maximize this. This reduces the Ms each group works on, i.e.
   // increasing the number of CUs needed.
-  int GrpsShrB = min(N_p2 / 16, 4);
+  const int64_t GrpsShrB = std::min<int64_t>(N_p2 / 16, 4);
 
   // Given the above, how many CUs would we need?
-  int CuNeeded = rndup_cus * GrpsShrB;
+  const int64_t CuNeeded = rndup_cus * GrpsShrB;
 
   if (CuNeeded > CuCount) throw std::runtime_error("Invalid wvSplitKrc size");
 
@@ -94,27 +125,17 @@ torch::Tensor wvSplitKrc(const at::Tensor& in_a, const at::Tensor& in_b,
               " > ", glbl_cap, " floats) for N=", N_in, " K=", K_in,
               " M=", M_in);
 
-  // Split-K workspaces: one pre-partitioned pool per device.
-  // These must be zeroed before first use, and the kernel re-zeros them after
-  // each use.
-  // To avoid unnecessary overhead, we do not allocate them zeroed
-  // per-invocation. However, a simple static allocation does not work with
-  // multi-streams, because concurrent streams can alias into the same
-  // workspace. Solution: pre-allocate kWvSlots = 8 slots per device, plus
-  // kWvCaptureSlots reserved for capturing streams, and zero the whole pool
-  // once at creation. On first use, a stream takes one of the slots if any are
-  // still available. On subsequent uses, it re-uses the slot. If no slots are
-  // available, fall back to allocating a zeroed one per call, which is safe but
-  // adds overhead.
-  // A capturing stream must neither allocate nor enqueue anything -- either
-  // would be captured into the graph -- so it is only handed a reserved slot.
+  // Eager-only split-K workspaces: one partitioned pool per device.
+  // Captures on the same stream do not establish graph ownership: different
+  // graphs can replay concurrently. Do not reuse these slots in capture.
+  // Eager calls on the same stream are ordered; excess streams spill to
+  // independent allocations. Publish the pool only after both zero fills
+  // have completed successfully.
   struct WvSplitKrcPool {
     torch::Tensor glbl, cntr;
     int64_t glbl_stride = 0, cntr_stride = 0;
     int next_slot = 0;
-    int next_capture_slot = 0;
     std::map<cudaStream_t, int> slot_of;
-    std::map<cudaStream_t, int> capture_slot_of;
   };
   // mutex not strictly necessary if caller is always single-threaded (Python)
   // but this preserves Torch thread_local semantics for the C++ API
@@ -131,72 +152,30 @@ torch::Tensor wvSplitKrc(const at::Tensor& in_a, const at::Tensor& in_b,
     WvSplitKrcPool& P = wv_pools[wv_dev];
     constexpr int64_t wv_gf = 128 * 1024 * (_DTRMNSTC ? 12 : 1);
     constexpr int64_t wv_ci = wv_gf / 4;
-    constexpr int64_t wv_all_slots = kWvSlots + kWvCaptureSlots;
-
-    // A stream whose capture was already invalidated reports an error; treat
-    // that as not capturing, since the capture is lost either way.
-    cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
-    unsigned long long capture_id = 0;
-    if (cudaStreamGetCaptureInfo(stream, &capture_status, &capture_id) !=
-        cudaSuccess) {
-      capture_status = cudaStreamCaptureStatusNone;
-    }
-    const bool wv_capturing = capture_status != cudaStreamCaptureStatusNone;
-
     if (!P.glbl.defined()) {
-      TORCH_CHECK(!wv_capturing,
-                  "wvSplitKrc: the split-K workspace pool cannot be allocated "
-                  "during graph capture. Call "
-                  "warmup_rocm_skinny_gemm_workspaces() "
-                  "(vllm/model_executor/layers/utils.py) eagerly first.");
-      P.glbl_stride = wv_gf;
-      P.cntr_stride = wv_ci;
-      P.glbl = torch::zeros(wv_gf * wv_all_slots, torch::TensorOptions()
-                                                      .dtype(torch::kFloat32)
-                                                      .device(in_a.device()))
-                   .detach();
-      P.cntr =
-          torch::zeros(
-              wv_ci * wv_all_slots,
-              torch::TensorOptions().dtype(torch::kInt).device(in_a.device()))
-              .detach();
-      // The mutex orders host access to the map, not device execution, so it
-      // alone would let another stream be handed a slot the fill above is
-      // still clearing. Synchronizing here, inside the lock, is what makes
-      // every slot safe to use without any further per-slot zeroing.
+      auto glbl_new = torch::zeros(
+          wv_gf * kWvSlots,
+          torch::TensorOptions().dtype(torch::kFloat32).device(in_a.device())).detach();
+      auto cntr_new = torch::zeros(
+          wv_ci * kWvSlots,
+          torch::TensorOptions().dtype(torch::kInt).device(in_a.device())).detach();
       const cudaError_t wv_err = cudaStreamSynchronize(stream);
       TORCH_CHECK(wv_err == cudaSuccess,
                   "wvSplitKrc: failed to zero the split-K workspace pool: ",
                   cudaGetErrorString(wv_err));
+      P.glbl_stride = wv_gf;
+      P.cntr_stride = wv_ci;
+      P.glbl = std::move(glbl_new);
+      P.cntr = std::move(cntr_new);
     }
 
     int wv_slot = -1;
-    if (wv_capturing) {
-      // One workspace per capturing stream, so graphs captured on the same
-      // stream share it -- safe because at most one of them replays at a time
-      // (vLLM captures one graph per padded batch size, and runs one per step).
-      auto cap_it = P.capture_slot_of.find(stream);
-      if (cap_it == P.capture_slot_of.end()) {
-        TORCH_CHECK(P.next_capture_slot < kWvCaptureSlots,
-                    "wvSplitKrc: no free capture workspace slot; more than ",
-                    kWvCaptureSlots,
-                    " distinct streams have captured a graph containing "
-                    "wvSplitKrc. Raise kWvCaptureSlots in "
-                    "csrc/rocm/skinny_gemms_wvsplitkrc.cu.");
-        cap_it = P.capture_slot_of
-                     .emplace(stream, static_cast<int>(kWvSlots) +
-                                          P.next_capture_slot++)
-                     .first;
-      }
-      wv_slot = cap_it->second;
-    } else {
-      auto slot_it = P.slot_of.find(stream);
-      if (slot_it != P.slot_of.end()) {
-        wv_slot = slot_it->second;
-      } else if (P.next_slot < kWvSlots) {
-        wv_slot = P.next_slot++;
-        P.slot_of.emplace(stream, wv_slot);
-      }
+    auto slot_it = P.slot_of.find(stream);
+    if (slot_it != P.slot_of.end()) {
+      wv_slot = slot_it->second;
+    } else if (P.next_slot < kWvSlots) {
+      wv_slot = P.next_slot++;
+      P.slot_of.emplace(stream, wv_slot);
     }
 
     if (wv_slot >= 0) {
@@ -254,5 +233,8 @@ torch::Tensor wvSplitKrc(const at::Tensor& in_a, const at::Tensor& in_b,
             std::to_string(K_in) + "," + std::to_string(N_in));
     }
   });
+  const auto launch_error = hipGetLastError();
+  TORCH_CHECK(launch_error == hipSuccess, "wvSplitKrc HIP launch failed: ",
+              hipGetErrorString(launch_error));
   return out_c;
 }
