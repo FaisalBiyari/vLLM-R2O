@@ -11,11 +11,14 @@ import re
 import subprocess
 import sys
 import tempfile
+import uuid
 import zipfile
 from pathlib import Path
 
 from packaging.requirements import Requirement
 from packaging.tags import sys_tags
+from packaging.utils import parse_sdist_filename, parse_wheel_filename
+from packaging.version import Version
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import r2o_dependency_closure as closure
@@ -30,6 +33,8 @@ FFI = stage1.FFI
 TILE = stage1.TILE
 PATCHED = "84.1.0"
 PATCHED_SHA = "5231689c6ac8156cd155cfb98c3fd6fb252c3e7e9bd3d78b64d3c55f132624c9"
+# Official linux/amd64 Python 3.12.16 slim-trixie manifest; research only.
+DOCKER_IMAGE = "docker.io/library/python@sha256:4a68d3169325c47e1bafbb86425220f03fbdff6f079a419e8d39407183288217"
 FFI_UPSTREAM = {
     "0.1.11": ("3c35034fd1026011736e19a4e0e1ed0f22058c42",
                "7012108478edc584cbca0e1b1f9ac769d9eca6ab",
@@ -58,7 +63,9 @@ def substitute_root(roots, name, old_version, new_version):
 
 def exact_candidate(catalog, name, version):
     rows = [r for r in catalog.candidates(name) if r["version"] == version]
-    require(len(rows) == 1, "exact research candidate not unique")
+    if len(rows) != 1:
+        raise closure.ResearchBlocked("EXACT_COMPATIBLE_WHEEL_NOT_UNIQUE_OR_MISSING",
+                                      name, version=version)
     row = rows[0]
     details = catalog.details(row)
     return {**row, **details, "selected_extras": []}
@@ -100,6 +107,50 @@ def ffi_source(row, path):
             "explicit_rocm_build_arg": b"--build-with-rocm" in loader}
 
 
+def publisher_availability(catalog, name, version):
+    """Distinguish absent releases, incompatible wheels and source-only releases."""
+    raw = catalog.request(inventory.PYPI + name + "/", closure.PYPI_HOST,
+                          closure.MAX_INDEX, name, "application/vnd.pypi.simple.v1+json")
+    if raw is None:
+        return {"status": "INDEX_UNAVAILABLE"}
+    data = json.loads(raw, object_pairs_hook=lock.unique_object)
+    from packaging.utils import canonicalize_name
+    require(canonicalize_name(data["name"]) == name and
+            isinstance(data["files"], list) and len(data["files"]) <= 100_000,
+            "invalid publisher index")
+    tags = set(catalog.tags)
+    counts = {"wheel_files": 0, "target_wheels": 0, "non_yanked_target_wheels": 0,
+              "hashed_non_yanked_target_wheels": 0, "source_files": 0,
+              "hashed_non_yanked_source_files": 0}
+    for row in data["files"]:
+        filename = row.get("filename", "")
+        try:
+            if filename.endswith(".whl"):
+                n, v, _, supported = parse_wheel_filename(filename)
+                if n != name or v != Version(version):
+                    continue
+                counts["wheel_files"] += 1
+                if not tags.intersection(supported):
+                    continue
+                counts["target_wheels"] += 1
+                if row.get("yanked") not in (False, None):
+                    continue
+                counts["non_yanked_target_wheels"] += 1
+                if closure.require_sha(row.get("hashes", {}).get("sha256")):
+                    counts["hashed_non_yanked_target_wheels"] += 1
+            else:
+                n, v = parse_sdist_filename(filename)
+                if n != name or v != Version(version):
+                    continue
+                counts["source_files"] += 1
+                if row.get("yanked") in (False, None) and closure.require_sha(
+                        row.get("hashes", {}).get("sha256")):
+                    counts["hashed_non_yanked_source_files"] += 1
+        except (ValueError, TypeError, AttributeError):
+            continue
+    return {"status": "PUBLISHER_INVENTORY_ONLY", **counts}
+
+
 def ffi_matrix(graphs, source, catalog, env, work):
     result = {"status": "RESEARCH_ONLY", "comparisons": [], "source_checks": [],
               "extension_remains_unresolved": True}
@@ -108,8 +159,15 @@ def ffi_matrix(graphs, source, catalog, env, work):
     for version in ("0.1.12", "0.1.13"):
         try:
             ffi[version] = exact_candidate(catalog, FFI, version)
-        except ERRORS:
-            result["source_checks"].append({"version": version, "status": "METADATA_BLOCKED"})
+        except ERRORS as exc:
+            record = {"version": version, "status": "METADATA_BLOCKED"}
+            if isinstance(exc, closure.ResearchBlocked):
+                record["diagnostic"] = exc.report()
+            try:
+                record["publisher_availability"] = publisher_availability(catalog, FFI, version)
+            except ERRORS:
+                record["publisher_availability"] = {"status": "INVENTORY_BLOCKED"}
+            result["source_checks"].append(record)
     for version, row in sorted(ffi.items()):
         path = work / row["file"]
         try:
@@ -246,40 +304,134 @@ def sandbox_command(inputs, writable):
             "PIP_CONFIG_FILE", "/dev/null", "--setenv", "PIP_DISABLE_PIP_VERSION_CHECK", "1"]
 
 
-def run_sandbox(inputs, writable, version):
-    cmd = sandbox_command(inputs, writable)
+def docker_command(prefix, inputs, writable, name):
+    """No privileged mode, host namespace, credentials or daemon socket in guest."""
+    require(inputs.is_absolute() and writable.is_absolute() and
+            "," not in str(inputs) and "," not in str(writable) and
+            not inputs.is_symlink() and not writable.is_symlink(),
+            "invalid research mount")
+    return [*prefix, "run", "--rm", "--name", name, "--pull=never",
+            "--platform=linux/amd64", "--network=none", "--read-only",
+            "--user", f"{os.getuid()}:{os.getgid()}", "--cap-drop=ALL",
+            "--security-opt=no-new-privileges", "--pids-limit=96",
+            "--memory=768m", "--cpus=2", "--ipc=none",
+            "--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=64m",
+            "--mount", f"type=bind,src={inputs},dst=/inputs,readonly",
+            "--mount", f"type=bind,src={writable},dst=/work",
+            "--workdir=/work", "--env=HOME=/work/home", "--env=LC_ALL=C.UTF-8",
+            "--env=SOURCE_DATE_EPOCH=1700000000", "--env=PIP_CONFIG_FILE=/dev/null",
+            "--env=PIP_DISABLE_PIP_VERSION_CHECK=1",
+            "--entrypoint=/usr/local/bin/python3", DOCKER_IMAGE]
+
+
+def isolated_runner(inputs, writable):
+    """Try namespaces first, then a separately pinned restricted OCI container.
+
+    Failure of either isolation preflight never authorizes host execution.
+    The OCI image is only a research fixture, not a production base image.
+    """
     env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
-    def run(args, timeout):
-        return subprocess.run([*cmd, *args], env=env, stdin=subprocess.DEVNULL,
+    netns = os.readlink("/proc/self/ns/net")
+    preflight = ["-I", "-S", "-c",
+                 "import os,sys; assert os.getuid()!=0; "
+                 "assert sys.version_info[:2]==(3,12); "
+                 "assert os.readlink('/proc/self/ns/net')!=sys.argv[1]; "
+                 "assert not os.path.exists('/home/runner'); "
+                 "assert not os.path.exists('/dev/kfd'); "
+                 "assert not os.path.exists('/dev/dri'); "
+                 "assert not os.path.exists('/var/run/docker.sock'); "
+                 "assert not any('TOKEN' in k or k.startswith('GITHUB_') for k in os.environ)",
+                 netns]
+
+    def call(cmd, timeout):
+        return subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                               timeout=timeout, check=False).returncode
-    netns = os.readlink("/proc/self/ns/net")
-    # Check availability/isolation BEFORE invoking package code.
-    preflight = run(["/usr/bin/python3", "-I", "-S", "-c",
-                     "import os,sys; assert os.getuid()!=0; "
-                     "assert os.readlink('/proc/self/ns/net')!=sys.argv[1]; "
-                     "assert not os.path.exists('/home/runner'); "
-                     "assert not os.path.exists('/dev/kfd')", netns], 20)
-    if preflight:
-        return {"status": "SANDBOX_UNAVAILABLE", "preflight_exit": preflight}
-    installed = run(["/usr/bin/python3", "-I", "-m", "pip", "--isolated", "install",
+
+    def bwrap_run(args, timeout):
+        return call([*sandbox_command(inputs, writable), "/usr/bin/python3", *args], timeout)
+
+    try:
+        code = bwrap_run(preflight, 20)
+        if code == 0:
+            return bwrap_run, {"sandbox": "bubblewrap", "network_isolated": True}
+    except (OSError, subprocess.SubprocessError):
+        code = None
+
+    report = {"status": "SANDBOX_UNAVAILABLE", "bubblewrap_preflight_exit": code}
+    try:
+        config = writable.parent / "docker-empty-config"
+        config.mkdir(mode=0o700, exist_ok=True)
+        require(config.is_dir() and not config.is_symlink(), "invalid Docker config")
+        prefix = ["/usr/bin/docker", "--host=unix:///var/run/docker.sock",
+                  "--config", str(config)]
+        if call([*prefix, "pull", "--platform=linux/amd64", DOCKER_IMAGE], 120):
+            return None, {**report, "oci_status": "PINNED_IMAGE_PULL_BLOCKED"}
+        inspect = subprocess.run([*prefix, "image", "inspect", "--format",
+                                  "{{.Os}}/{{.Architecture}} {{json .RepoDigests}}",
+                                  DOCKER_IMAGE], env=env, capture_output=True,
+                                 timeout=20, check=False)
+        require(inspect.returncode == 0 and len(inspect.stdout) <= 8192,
+                "OCI image inspection failed")
+        osarch, _, digests = inspect.stdout.decode().strip().partition(" ")
+        require(osarch == "linux/amd64" and any(
+            d.split("@")[-1] == DOCKER_IMAGE.split("@")[-1]
+            and d.split("@")[0] in ("python", "library/python", "docker.io/library/python")
+            for d in json.loads(digests)), "OCI manifest identity mismatch")
+
+        def docker_run(args, timeout):
+            name = "r2o-cpu-" + uuid.uuid4().hex
+            try:
+                return call([*docker_command(prefix, inputs, writable, name), *args], timeout)
+            except subprocess.TimeoutExpired:
+                # A killed CLI does not guarantee the daemon stopped the
+                # container. Remove only our unpredictable invocation name.
+                call([*prefix, "rm", "-f", name], 20)
+                raise
+
+        # Independently confirm no effective/bounding capabilities and NNP
+        # inside the OCI container before importing any candidate.
+        extra = preflight.copy()
+        extra[3] += ("; status=open('/proc/self/status').read().splitlines(); "
+                     "fields=dict(line.split(':',1) for line in status if ':' in line); "
+                     "assert int(fields['CapEff'].strip(),16)==0; "
+                     "assert int(fields['CapBnd'].strip(),16)==0; "
+                     "assert fields['NoNewPrivs'].strip()=='1'")
+        rc = docker_run(extra, 30)
+        if rc:
+            return None, {**report, "oci_status": "OCI_PREFLIGHT_BLOCKED", "oci_exit": rc}
+        return docker_run, {"sandbox": "restricted_oci", "network_isolated": True,
+                            "oci_image": DOCKER_IMAGE,
+                            "bubblewrap_preflight_exit": code}
+    except ERRORS:
+        return None, {**report, "oci_status": "OCI_UNAVAILABLE_OR_IDENTITY_BLOCKED"}
+
+
+def run_sandbox(inputs, writable, version):
+    run, evidence = isolated_runner(inputs, writable)
+    if run is None:
+        return evidence
+    installed = run(["-I", "-m", "pip", "--isolated", "install",
                      "--no-index", "--only-binary=:all:", "--require-hashes",
                      "--ignore-installed", "--no-compile", "--find-links=/inputs",
                      "--target=/work/site", "-r", "/inputs/requirements.txt"], 120)
     if installed:
-        return {"status": "OFFLINE_INSTALL_FAILED", "exit": installed}
-    tested = run(["/usr/bin/python3", "-I", "-S", "/inputs/smoke.py", version, netns], 120)
+        return {**evidence, "status": "OFFLINE_INSTALL_FAILED", "exit": installed}
+    tested = run(["-I", "-S", "/inputs/smoke.py", version,
+                  os.readlink("/proc/self/ns/net")], 120)
     if tested:
-        return {"status": "CPU_SMOKE_FAILED", "exit": tested}
+        return {**evidence, "status": "CPU_SMOKE_FAILED", "exit": tested}
+    require((writable / "out").is_dir() and not (writable / "out").is_symlink(),
+            "invalid fixture output directory")
     outputs = list((writable / "out").iterdir())
     require(len(outputs) == 1 and outputs[0].is_file() and not outputs[0].is_symlink()
             and outputs[0].stat().st_size <= 1024**2, "invalid fixture output")
     require(lock.wheel_metadata(outputs[0]) == ("r2o-cpu-fixture", "1.0.0"),
             "fixture wheel metadata mismatch")
-    return {"status": "CPU_SUBSET_SMOKE_PASS_NOT_RELEASE_QUALIFICATION",
+    return {**evidence, "status": "CPU_SUBSET_SMOKE_PASS_NOT_RELEASE_QUALIFICATION",
             "fixture_wheel_sha256": archives.sha(outputs[0]),
             "fixture_wheel_strict_verified": True,
-            "network_isolated": True, "candidate_runtime_tested": True}
+            "candidate_runtime_tested": True}
 
 
 def cpu_research(graph, catalog, env, work):

@@ -138,3 +138,22 @@ def test_stage1_cpu_subset_rejects_missing_edge(monkeypatch):
     monkeypatch.setattr(stage1_cpu, "CPU_ROOTS", ("missing",))
     with pytest.raises(ValueError, match="unexpected CPU dependency"):
         stage1_cpu.cpu_subset({}, mod.closure.default_environment())
+
+
+def test_stage1_oci_command_is_digest_pinned_and_restricted(tmp_path):
+    cmd = stage1_cpu.docker_command(["docker"], tmp_path / "inputs", tmp_path / "work",
+                                    "r2o-cpu-fixture")
+    for flag in ("--pull=never", "--network=none", "--read-only", "--cap-drop=ALL",
+                 "--security-opt=no-new-privileges", "--ipc=none"):
+        assert flag in cmd
+    assert cmd[-1] == stage1_cpu.DOCKER_IMAGE
+    assert "@sha256:" in cmd[-1]
+    assert "--privileged" not in cmd
+    assert not any("docker.sock" in token or "/home/runner" in token for token in cmd)
+    assert any(token.endswith("dst=/inputs,readonly") for token in cmd)
+
+
+def test_stage1_oci_mount_rejects_comma(tmp_path):
+    with pytest.raises(ValueError, match="invalid research mount"):
+        stage1_cpu.docker_command(["docker"], tmp_path / "inputs,readonly=false",
+                                  tmp_path / "work", "r2o-cpu-fixture")
