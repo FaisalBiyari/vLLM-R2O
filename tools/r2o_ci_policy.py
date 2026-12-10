@@ -529,6 +529,7 @@ on:
       - '.github/workflows/r2o-research-archives.yml'
       - 'tools/r2o_research_archives.py'
       - 'tools/r2o_setuptools_research.py'
+      - 'tools/r2o_stage1_research.py'
 
 permissions:
   contents: read
@@ -555,7 +556,7 @@ jobs:
       - name: Install trusted parser from signed Ubuntu archive
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends python3-packaging python3-pip
+          sudo apt-get install -y --no-install-recommends python3-packaging python3-pip binutils
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
@@ -568,6 +569,9 @@ jobs:
       - name: Diagnose rejected wheel and inspect exact setuptools alternatives
         run: |
           /usr/bin/python3 -I -B tools/r2o_setuptools_research.py --input "$RUNNER_TEMP/frozen-closure.zip" --source "$GITHUB_WORKSPACE" --revision "$GITHUB_SHA" --output "$RUNNER_TEMP/r2o-research-archives/setuptools-research.json"
+      - name: Inspect extension alternatives, native links and selector source
+        run: |
+          /usr/bin/python3 -I -B tools/r2o_stage1_research.py --input "$RUNNER_TEMP/frozen-closure.zip" --source "$GITHUB_WORKSPACE" --revision "$GITHUB_SHA" --output "$RUNNER_TEMP/r2o-research-archives/stage1-remediation.json"
       - name: Upload only unapproved reports, never package archives
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -577,6 +581,7 @@ jobs:
             ${{ runner.temp }}/r2o-research-archives/torch_matched-acquisition.json
             ${{ runner.temp }}/r2o-research-archives/historical_simulated_exception-acquisition.json
             ${{ runner.temp }}/r2o-research-archives/setuptools-research.json
+            ${{ runner.temp }}/r2o-research-archives/stage1-remediation.json
           if-no-files-found: error
           retention-days: 30
           include-hidden-files: false

@@ -53,3 +53,35 @@ def test_legacy_module_and_token_are_separate_observations(tmp_path):
     assert report["python_files_with_token"] == 1
     assert not report["has_top_level_pkg_resources"]
     assert not report["skipped_files"]
+
+# Stage 1 alternatives must not change the production dependency policy.
+import r2o_stage1_research as stage1
+
+
+def test_stage1_tile_root_replacement_is_narrow():
+    roots = [Requirement("tilelang==0.1.10"), Requirement("apache-tvm-ffi==0.1.11")]
+    updated = stage1.substitute_tile_root(roots, "0.1.16")
+    assert [str(r) for r in updated] == ["tilelang==0.1.16", "apache-tvm-ffi==0.1.11"]
+    assert str(roots[0]) == "tilelang==0.1.10"
+    with pytest.raises(ValueError, match="unexpected TileLang root"):
+        stage1.substitute_tile_root([Requirement("tilelang>=0.1.10")], "0.1.16")
+
+
+@pytest.mark.parametrize("soname", ["libtorch_cuda.so", "libc10_cuda.so",
+                                    "libcudart.so.12", "libcuda.so.1"])
+def test_stage1_cuda_linkage_indicators(soname):
+    assert stage1.CUDA.match(soname)
+
+
+@pytest.mark.parametrize("soname", ["libtorch_cpu.so", "libamdhip64.so.7",
+                                    "libc10.so", "libstdc++.so.6"])
+def test_stage1_does_not_confuse_rocm_or_cpu_with_cuda(soname):
+    assert not stage1.CUDA.match(soname)
+
+
+def test_stage1_native_probe_rejects_unverified_archive(tmp_path):
+    path = tmp_path / "bad.whl"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("fixture.so", b"\x7fELF")
+    with pytest.raises(ValueError, match="ambiguous RECORD"):
+        stage1.native_links(path, tmp_path)
