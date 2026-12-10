@@ -356,7 +356,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 )
             return result
         if self._r2o_fallback == "torch" and self.device_group is not None:
-            result = input_.clone()
+            # One fresh contiguous output serves as the RCCL in-place buffer.
+            # Do not normalize into a temporary and then clone it again.
+            result = input_.clone(memory_format=torch.contiguous_format)
+            if result.data_ptr() % 16:
+                raise RuntimeError("unaligned RCCL output allocation")
             dist.all_reduce(result, group=self.device_group)
             return result
         raise RuntimeError("no group-agreed RCCL fallback is available")
@@ -466,6 +470,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
         qr = self.qr_comm
         if qr is not None and qr.should_quick_allreduce(input_):
             return qr.quick_all_reduce(input_)
+        if self._r2o_fallback == "torch":
+            return self._rccl_all_reduce(input_)
         normalized = input_.contiguous()
         if normalized.data_ptr() % 16:
             normalized = normalized.clone()

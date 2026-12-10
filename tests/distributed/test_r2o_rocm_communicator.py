@@ -239,3 +239,18 @@ def test_pynccl_none_result_during_public_teardown_is_fatal(rocm_communicator):
     with pytest.raises(RuntimeError, match="restart the worker group"):
         communicator.all_reduce(inp)
     assert events == ["abort"]
+
+
+@pytest.mark.parametrize("layout", ["offset", "strided"])
+def test_torch_rccl_normalizes_once_without_mutating_input(rocm_communicator, layout):
+    communicator, events, _ = rocm_communicator(
+        native_eligible=False, library_failure="load")
+    raw = torch.arange(17, dtype=torch.float32)
+    inp = cuda_tensor(raw[1:] if layout == "offset" else raw[:16].view(4, 4).t())
+    original = inp.clone()
+    out = communicator.all_reduce(inp)
+    assert out.is_contiguous()
+    assert out.data_ptr() != inp.data_ptr()
+    torch.testing.assert_close(out, original * 2, atol=0, rtol=0)
+    torch.testing.assert_close(inp, original, atol=0, rtol=0)
+    assert events == ["torch"]

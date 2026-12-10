@@ -398,3 +398,64 @@ def test_wvsplitkrc_capture_checks_owning_device(capturing):
     exec(compile(ast.Module(body=[helper], type_ignores=[]), str(path), "exec"), ns)
     assert ns["_wvsplitkrc_eager"](owner) is not capturing
     assert calls == [owner]
+
+
+@pytest.mark.parametrize("transport,layout,copies", [
+    ("torch", "aligned", 1), ("torch", "strided", 1),
+    ("torch", "offset", 1), ("pynccl", "aligned", 0),
+    ("pynccl", "strided", 1), ("pynccl", "offset", 1),
+])
+def test_rccl_normalization_copy_budget(transport, layout, copies):
+    import ast
+    from types import SimpleNamespace
+
+    path = ROOT / "vllm/distributed/device_communicators/cuda_communicator.py"
+    cls = next(n for n in ast.parse(path.read_text()).body
+               if isinstance(n, ast.ClassDef) and n.name == "CudaCommunicator")
+    methods = [n for n in cls.body if isinstance(n, ast.FunctionDef)
+               and n.name in ("_rocm_all_reduce", "_rccl_all_reduce")]
+    assert len(methods) == 2
+    allocations = []
+    submitted = []
+
+    class Tensor:
+        def __init__(self, layout):
+            self.layout = layout
+
+        def contiguous(self):
+            if self.layout == "strided":
+                allocations.append("contiguous")
+                return Tensor("aligned")
+            return self
+
+        def clone(self, **kwargs):
+            if kwargs:
+                assert kwargs == {"memory_format": "contiguous"}
+            allocations.append("clone")
+            return Tensor("aligned")
+
+        def data_ptr(self):
+            return 18 if self.layout == "offset" else 32
+
+    def submit(tensor, **kwargs):
+        assert tensor.layout == "aligned"
+        submitted.append(tensor)
+        return Tensor("aligned")
+
+    ns = {"torch": SimpleNamespace(Tensor=Tensor, contiguous_format="contiguous"),
+          "dist": SimpleNamespace(all_reduce=submit)}
+    exec(compile(ast.Module(body=methods, type_ignores=[]), str(path), "exec"), ns)
+    comm = SimpleNamespace(_r2o_batch_invariant=False, qr_comm=None,
+                           _r2o_fallback=transport, device_group=object(),
+                           pynccl_comm=SimpleNamespace(disabled=False, all_reduce=submit))
+    comm._rccl_all_reduce = lambda inp: ns["_rccl_all_reduce"](comm, inp)
+    original = Tensor(layout)
+    result = ns["_rocm_all_reduce"](comm, original)
+    assert len(submitted) == 1
+    assert len(allocations) == copies
+    assert result is not original
+    if transport == "torch":
+        assert submitted[0] is result
+        assert submitted[0] is not original
+        assert allocations == ["clone"]
+    assert original.layout == layout
