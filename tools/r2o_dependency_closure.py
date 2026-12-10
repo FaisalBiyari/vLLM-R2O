@@ -211,7 +211,7 @@ class Candidate(NamedTuple):
     extras: tuple
 
 
-def parse_pypi(name, data, tags, python):
+def parse_pypi(name, data, tags, python, rejected=None):
     require(isinstance(data, dict) and isinstance(data.get("files"), list)
             and canonicalize_name(data.get("name", "")) == name,
             "PYPI_INDEX_IDENTITY", name)
@@ -238,7 +238,16 @@ def parse_pypi(name, data, tags, python):
         if not priorities:
             continue
         python_req = row.get("requires-python")
-        if python_req and not SpecifierSet(python_req).contains(python, prereleases=True):
+        try:
+            if python_req and not SpecifierSet(python_req).contains(python, prereleases=True):
+                continue
+        except (InvalidSpecifier, TypeError):
+            # Old publisher files can have invalid Requires-Python. Reject
+            # that exact file; never normalize the constraint or admit it.
+            # Do not allow unrelated obsolete files to block valid candidates.
+            if rejected is not None:
+                rejected.append({"name": name, "version": str(version), "file": file,
+                                 "reason": "INVALID_INDEX_REQUIRES_PYTHON"})
             continue
         digest = row.get("hashes", {}).get("sha256")
         if not require_sha(digest):
@@ -271,6 +280,7 @@ class Catalog:
     def __init__(self, work, env, tags):
         self.work, self.env, self.tags = work, env, tags
         self.index = {}
+        self.rejected_index_files = []
         self.metadata = {}
         self.request_count = 0
         self.fallback_bytes = 0
@@ -314,7 +324,7 @@ class Catalog:
             with diagnose("PYPI_INDEX_REJECTED", name):
                 self.index[name] = ([] if raw is None else parse_pypi(
                     name, json.loads(raw, object_pairs_hook=lock.unique_object),
-                    self.tags, self.env["python_full_version"]))
+                    self.tags, self.env["python_full_version"], self.rejected_index_files))
         return self.index[name]
 
     def details(self, row):
@@ -579,12 +589,15 @@ def main():
                   "scenarios": {"historical_strict": strict, "torch_matched": matched,
                                 "historical_simulated_exception": historical},
                   "request_count": catalog.request_count,
+                  "rejected_index_files": catalog.rejected_index_files,
                   "fallback_bytes": catalog.fallback_bytes}
     with args.output.open("x") as stream:
         json.dump(report, stream, sort_keys=True, indent=2)
         stream.write("\n")
     print(json.dumps({"revision": args.revision, "approval": "NOT_APPROVED",
                       "request_count": report["request_count"],
+                      "rejected_index_file_count": len(catalog.rejected_index_files),
+                      "rejected_index_packages": sorted({row["name"] for row in catalog.rejected_index_files}),
                       "scenarios": {k: {a: b for a, b in v.items() if a != "artifacts"}
                                     for k, v in report["scenarios"].items()}}, sort_keys=True))
 

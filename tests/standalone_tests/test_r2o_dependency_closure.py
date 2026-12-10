@@ -171,3 +171,22 @@ def test_diagnostic_keeps_existing_fail_closed_reason():
             module.require(False, "DIRECT_URL_DEPENDENCY", "other")
     assert exc.value.report()["reason"] == "DIRECT_URL_DEPENDENCY"
     assert exc.value.report()["package"] == "other"
+
+
+def test_malformed_legacy_python_constraint_rejects_only_that_file():
+    def row(ver, constraint):
+        file = f"fixture-{ver}-py3-none-any.whl"
+        return {"filename": file, "url": "https://files.pythonhosted.org/a/" + file,
+                "hashes": {"sha256": "a" * 64}, "size": 10, "yanked": False,
+                "requires-python": constraint}
+    rejected = []
+    data = {"name": "fixture", "files": [row("3", ">=3.6.*"), row("2", ">=3.12"),
+                                         row("1", "<3.12")]}
+    candidates = module.parse_pypi("fixture", data, [Tag("py3", "none", "any")],
+                                   "3.12.0", rejected)
+    assert [c["version"] for c in candidates] == ["2"]
+    assert rejected == [{"name": "fixture", "version": "3",
+                         "file": "fixture-3-py3-none-any.whl",
+                         "reason": "INVALID_INDEX_REQUIRES_PYTHON"}]
+    assert not module.parse_pypi("fixture", {"name": "fixture", "files": [row("3", ">=3.6.*")]},
+                                 [Tag("py3", "none", "any")], "3.12.0")
