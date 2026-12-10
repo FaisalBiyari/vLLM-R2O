@@ -213,7 +213,7 @@ def bundle_fixture(tmp_path):
     lock_spec.loader.exec_module(validator)
     rows = []
     for name in sorted(validator.REQUIRED):
-        version = validator.PINS.get(name, "1.0")
+        version = validator.ALL_PINS.get(name, "1.0")
         rows.append({"name": name, "version": version,
                      "file": name.replace("-", "_") + f"-{version}-py3-none-any.whl",
                      "sha256": "a" * 64})

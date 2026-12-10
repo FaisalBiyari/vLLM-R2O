@@ -30,11 +30,22 @@ PINS = {
     "wheel": "0.48.0",
     "pybind11": "3.0.4",
 }
-REQUIRED = set(PINS) | {
-    "pip", "packaging", "cmake", "ninja", "setuptools",
-    "setuptools-scm", "setuptools-rust", "jinja2", "cython",
-    "rocm-sdk-device-gfx1030",
+# Explicit closure members from the actual publisher metadata. Keep the
+# primary pins separate for historical inventory/comparison tooling.
+SDK_PINS = {
+    "rocm-sdk-core": "10.1.0",
+    "rocm-sdk-libraries": "10.1.0",
+    "rocm-sdk-devel": "10.1.0",
+    "rocm-sdk-device-gfx1030": "10.1.0",
+    "amd-torch-device-gfx1030": PINS["torch"],
+    "amd-torchvision-device-gfx1030": PINS["torchvision"],
 }
+ALL_PINS = {**PINS, **SDK_PINS}
+REQUIRED = set(ALL_PINS) | {
+    "pip", "packaging", "cmake", "ninja", "setuptools",
+    "setuptools-scm", "setuptools-rust", "jinja2", "cython", "rocm-bootstrap",
+}
+TORCH_TRITON_REQUIRED = "3.8.0+git669b31ac.rocm10.1.0"
 FORBIDDEN = {"vllm", "alu-attn"}
 SHA = re.compile(r"[0-9a-f]{64}")
 WHEEL = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.+!-]*\.whl")
@@ -257,6 +268,9 @@ def validate_lock(data):
         require(isinstance(ver, str) and VERSION.fullmatch(ver), "invalid package version")
         require(name not in names and file not in files and name not in FORBIDDEN,
                 f"duplicate or forbidden wheel: {name}")
+        require(not any(name.startswith(prefix) for prefix in (
+                    "rocm-sdk-device-", "amd-torch-device-", "amd-torchvision-device-"))
+                or name in SDK_PINS, "foreign or unqualified device package: " + name)
         wheel_name, wheel_version, _, _ = wheel_filename_identity(file)
         require(wheel_name == name and wheel_version.lower() == ver.lower(),
                 "locked filename/identity mismatch")
@@ -267,15 +281,19 @@ def validate_lock(data):
         names[name] = ver
         files.add(file)
     require(REQUIRED <= names.keys(), "missing required packages: " + ", ".join(sorted(REQUIRED - names.keys())))
-    for name, ver in PINS.items():
+    for name, ver in ALL_PINS.items():
         require(names[name] == ver, f"profile requires {name}=={ver}")
     exc = data.get("torch_triton_exception")
     if exc is not None:
         require(isinstance(exc, dict) and set(exc) == {"requirement", "reason"},
                 "invalid torch/Triton exception")
-        require(isinstance(exc["requirement"], str) and re.match(
-            r"(?i)^triton\s*(?:[<>=!~;(]|$)", exc["requirement"]
-        ) and "\n" not in exc["requirement"], "exception must name an exact Triton requirement")
+        # The only observed mismatch is the exact ROCm 10.1 compiler
+        # required by Torch 2.13.0. Do not allow broad specifiers, markers,
+        # extras, direct URLs or a different historical mismatch.
+        require(isinstance(exc["requirement"], str) and re.fullmatch(
+            r"(?i)triton[ \t]*==[ \t]*" + re.escape(TORCH_TRITON_REQUIRED),
+            exc["requirement"]
+        ), "exception must name the observed exact Triton requirement")
         require(isinstance(exc["reason"], str) and 12 <= len(exc["reason"]) <= 2000,
                 "exception requires a qualification rationale")
     return data

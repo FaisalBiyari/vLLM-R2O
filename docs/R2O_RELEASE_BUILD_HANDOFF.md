@@ -45,8 +45,10 @@ in an isolated preparation environment. Required pins:
 | wheel | 0.48.0 |
 | pybind11 | 3.0.4 |
 
-Include the complete ROCm SDK core/libraries/devel/device-gfx1030,
-build/runtime and requested-extras closure from requirements/rocm.txt,
+Include the complete exact ROCm SDK core/libraries/devel/device-gfx1030,
+matching amd-torch-device-gfx1030 and amd-torchvision-device-gfx1030,
+a separately reviewed exact rocm-bootstrap wheel, and the build/runtime
+and requested-extras closure from requirements/rocm.txt,
 requirements/common.txt and tools/r2o_check_environment.py. For each
 artifact record version, approved origin/URL or build origin, supplier
 evidence, size, SHA-256, METADATA requirements/extras, tags, license/SBOM

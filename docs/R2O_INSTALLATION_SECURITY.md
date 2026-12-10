@@ -283,3 +283,17 @@ and ABI and produces structured evidence. A successful artifact preflight
 alone remains insufficient for any release claim. See the
 [maintainer build handoff](R2O_RELEASE_BUILD_HANDOFF.md) for lock acquisition,
 preflight, clean builds, independent artifact verification and owner signing.
+
+### Explicit vendor closure admission
+
+The lock now requires the exact 10.1.0 ROCm SDK core, libraries, devel
+and gfx1030 device wheels, matching Torch and TorchVision gfx1030 device
+extras, and a reviewed exact rocm-bootstrap wheel. The bootstrap version
+is selected by independent dependency review, not silently resolved by
+the installer. Packages for other GPU families are not admitted to this
+gfx1030-only lock. These checks complement the actual recursive METADATA
+closure and do not prove native code compatibility. The only eligible
+Triton exception is the observed exact Torch requirement for
+3.8.0+git669b31ac.rocm10.1.0 against the historical 10.0 pin; it still
+needs independent approval, an exact raw requirement match and physical
+qualification. Neither an exception nor any changed pin is approved here.

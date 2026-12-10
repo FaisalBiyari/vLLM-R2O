@@ -42,7 +42,7 @@ class InstallerTests(unittest.TestCase):
         self.wheelhouse.mkdir()
         self.policy = {"schema": 1, "profile": lock.PROFILE, "wheels": []}
         for name in sorted(lock.REQUIRED):
-            ver = lock.PINS.get(name, "1.0")
+            ver = lock.ALL_PINS.get(name, "1.0")
             self.policy["wheels"].append(self.make_wheel(name, ver))
 
     def make_wheel(self, name, version, metadata_name=None, members=(), tag=None,
@@ -253,7 +253,8 @@ class InstallerTests(unittest.TestCase):
             lock.validate_lock(self.policy)
 
     def test_lock_generator_accepts_only_explicit_reviewed_exception(self):
-        exception = {"requirement": "triton==3.7.0", "reason": "Synthetic reviewed rationale"}
+        exception = {"requirement": "triton==" + lock.TORCH_TRITON_REQUIRED,
+                     "reason": "Synthetic reviewed rationale"}
         output = self.root / "approved.json"
         lock.create_lock(self.wheelhouse, output, exception=exception)
         self.assertEqual(lock.read_lock(output, lock.sha256(output))["torch_triton_exception"],
@@ -262,6 +263,40 @@ class InstallerTests(unittest.TestCase):
             lock.create_lock(self.wheelhouse, self.root / "bad.json",
                              exception={"requirement": "torch==1", "reason": "Invalid rationale"})
         self.assertFalse((self.root / "bad.json").exists())
+
+    def test_exact_vendor_device_closure_is_required(self):
+        from copy import deepcopy
+        lock.validate_lock(self.policy)
+        for name in (*lock.SDK_PINS, "rocm-bootstrap"):
+            missing = deepcopy(self.policy)
+            missing["wheels"] = [row for row in missing["wheels"] if row["name"] != name]
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "missing required"):
+                lock.validate_lock(missing)
+        for name in lock.SDK_PINS:
+            altered = deepcopy(self.policy)
+            row = next(row for row in altered["wheels"] if row["name"] == name)
+            row.update(version="1.0", file=row["file"].replace(lock.SDK_PINS[name], "1.0"))
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "profile requires"):
+                lock.validate_lock(altered)
+        for name in ("rocm-sdk-device-gfx90a", "amd-torch-device-gfx942",
+                     "amd-torchvision-device-gfx1100"):
+            altered = deepcopy(self.policy)
+            altered["wheels"].append(self.make_wheel(name, "1.0"))
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "foreign"):
+                lock.validate_lock(altered)
+
+    def test_only_observed_triton_mismatch_is_eligible_for_review(self):
+        from copy import deepcopy
+        for raw in ("triton>=3.8", "triton==3.7.0", "triton",
+                    "triton[foo]==3.8.0+git669b31ac.rocm10.1.0",
+                    "triton==3.8.0+git669b31ac.rocm10.1.0; python_version>'3'",
+                    "triton @ https://example.invalid/triton.whl"):
+            altered = deepcopy(self.policy)
+            altered["torch_triton_exception"] = {"requirement": raw,
+                                                  "reason": "Synthetic review only"}
+            with self.subTest(raw=raw), self.assertRaisesRegex(ValueError, "observed exact"):
+                lock.validate_lock(altered)
+        self.assertEqual(lock.PINS["triton"], "3.8.0+git669b31ac.rocm10.0.0")
 
     def test_wheelhouse_metadata_closure_does_not_import_wheel(self):
         row = self.make_wheel("example", "1.0",
