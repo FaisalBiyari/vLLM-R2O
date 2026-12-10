@@ -252,3 +252,13 @@ def test_stage1_native_source_rejects_wrong_digest(tmp_path):
     path.write_bytes(b"not the upstream archive")
     with pytest.raises(ValueError, match="sdist identity mismatch"):
         native_research.source_files(path)
+
+
+def test_stage1_generated_diagnostic_is_inert_and_bounded():
+    import base64
+    base = b"# exact public template\n"
+    trailer = b"__version__ = '10.1.0'\n::error::not a workflow command\n"
+    report = stage1_cpu.selector_generated_diagnostics(base + trailer)
+    assert report["template_prefix_git_blob"] == stage1.git_blob(base)
+    assert base64.b64decode(report["public_trailer_base64"]) == trailer
+    assert "::error::" not in report["public_trailer_base64"]

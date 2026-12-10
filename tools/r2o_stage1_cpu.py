@@ -578,6 +578,26 @@ def template_observations(files):
             for name, expected in sorted(SELECTOR_BLOBS.items())]
 
 
+def selector_generated_diagnostics(raw):
+    """Bounded inert identity evidence from the pinned public publisher source."""
+    import base64
+    require(len(raw) <= 64 * 1024, "generated file too large")
+    # The generator appends an exact version assignment after the static base.
+    # Retain only a bounded public trailer, encoded so it cannot issue log commands.
+    marker = re.search(rb"\n__version__ = (?:'10\.1\.0'|\"10\.1\.0\")\n", raw)
+    if marker:
+        pos = marker.start() + 1
+        prefix, tail = raw[:pos], raw[pos:]
+    else:
+        prefix, tail = raw, raw[-4096:]
+    return {"file_git_blob": stage1.git_blob(raw), "file_bytes": len(raw),
+            "template_prefix_bytes": len(prefix), "template_prefix_git_blob": stage1.git_blob(prefix),
+            "trailer_marker_found": marker is not None,
+            "public_trailer_base64": base64.b64encode(tail[:8192]).decode("ascii"),
+            "trailer_truncated": len(tail) > 8192,
+            "expected_length_prefix_blob": stage1.git_blob(raw[:DIST_INFO_TEMPLATE_BYTES])}
+
+
 def selector_sources(path, row):
     require(row["artifact_sha256"] == SELECTOR_SOURCE_SHA and
             archives.sha(path) == SELECTOR_SOURCE_SHA, "selector source digest mismatch")
@@ -611,8 +631,18 @@ def selector_sources(path, row):
         return record, None
     try:
         record.update(generated_dist_info(files[DIST_INFO]))
-    except ERRORS:
+    except ERRORS as exc:
         record["reason"] = "GENERATED_TARGET_FIELDS_REQUIRE_REVIEW"
+        record["generated_diagnostic"] = selector_generated_diagnostics(files[DIST_INFO])
+        known = ("distribution template identity mismatch", "generated trailer size or termination",
+                 "generated trailer line budget", "unexpected generated field order",
+                 "noncanonical generated string literal", "unexpected generated selector version",
+                 "invalid generated suffix", "missing default target", "invalid target append",
+                 "invalid or duplicate generated target", "target list over budget",
+                 "unexpected generated trailer statement", "explicit gfx1030 target unavailable",
+                 "generated platform target inventory mismatch", "gfx1030 unavailable on Linux",
+                 "unexpected architecture-specific libraries template")
+        record["generated_failure"] = str(exc) if str(exc) in known else type(exc).__name__
         return record, None
     if record["normalized_dist_info_git_blob"] != DIST_INFO_TEMPLATE_BLOB:
         record["reason"] = "GENERATED_TEMPLATE_CONTENT_MISMATCH"
