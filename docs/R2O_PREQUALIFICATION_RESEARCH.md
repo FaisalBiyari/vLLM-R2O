@@ -195,3 +195,49 @@ gfx1030 and gfx90a results; do not attribute MI250 speed to RDNA2 kernels.
 Do not change tuning cutovers, scratch ownership or routing merely on the
 basis of this static analysis. The earlier numerical/performance gate
 and independent artifact identity requirements remain mandatory.
+
+
+## 7. Observed closure and advisory results (10 December 2026)
+
+Run 48502608521 resolved both research scenarios to 227 distributions
+after excluding one historical shellingham wheel with an invalid
+Requires-Python specifier (rather than accepting malformed metadata).
+Run 48502898393 independently compared the graphs and screened their
+public dependency identities. In that report, 226 selected artifact
+identities are equal; only the Triton artifact differs. Per graph, 13
+wheels had actual archive/RECORD inspection, 213 had hash-checked
+publisher metadata sidecars, and one was the inspected ROCm selector
+sdist, not a wheel. The strict historical graph remains incompatible
+without the precisely simulated exception. The compatible research graph
+does not authorize an installer pin change.
+
+Preserve the original report artifact 16382421032, SHA-256
+9a3692914aaba6693b023977dfa699a177fd2d22a97172a2cb4c8ddb71b2cb3e.
+All 238 OSV queries completed in that run. One queried package version,
+setuptools 79.0.1 (common to both graphs), matched three advisory IDs.
+The reviewed records describe two distinct issues:
+
+- GHSA-h35f-9h28-mq5c / CVE-2026-59890 / PYSEC-2026-3447: source archive
+  exclusion matching on normalization-preserving file systems; upstream
+  reports 83.0.0 as patched. See
+  https://github.com/advisories/GHSA-h35f-9h28-mq5c .
+- GHSA-xmj3-9gf7-h52w: Windows legacy wheel-to-egg installation path
+  escape; upstream reports 84.1.0 as patched. See
+  https://github.com/advisories/GHSA-xmj3-9gf7-h52w .
+
+The current qualification is Linux-only with a wheel-only dependency
+policy; these reported conditions do not describe the intended runtime
+installation. Nevertheless both findings remain REVIEW_REQUIRED, not
+waived. Never use the legacy egg installer, build/publish a source archive
+from an unreviewed working directory, or assume a manifest exclusion
+guarantees privacy. Review the ROCm selector build separately. A move to
+a patched setuptools version is outside current upper bounds and needs
+an explicit build-compatibility investigation, refreshed dependency
+closure, advisory screen, clean wheelhouse verification and full
+qualification. Do not simply loosen all upper bounds. Recheck any newer
+candidate against current advisories before approving it.
+
+The complete graphs are acquisition/research manifests, not approved
+production locks; the 213 sidecar-only archives still require actual
+byte verification, and source selector build, supplier/license review,
+native/OS advisory coverage, and owner approval remain outstanding.
