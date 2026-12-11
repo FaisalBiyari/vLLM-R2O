@@ -681,8 +681,8 @@ jobs:
           test "$RUNNER_ENVIRONMENT" = github-hosted
           mkdir "$RUNNER_TEMP/r2o-stage1-input"
           cd "$RUNNER_TEMP/r2o-stage1-input"
-          gh api --method GET "repos/$GITHUB_REPOSITORY/actions/artifacts/16546346827/zip" > research.zip
-          printf '%s\n' 'f1ad1716cd7353cb2752924182344829efb7b97e5bf8e7bd71310cb878687d01  research.zip' | sha256sum --check --status
+          gh api --method GET "repos/$GITHUB_REPOSITORY/actions/artifacts/16551425323/zip" > research.zip
+          printf '%s\n' 'e312c2b225dd84ad5361100f9bf90c7e16a367c5deb33a2b353a420e536de92c  research.zip' | sha256sum --check --status
           gh api --method GET "repos/$GITHUB_REPOSITORY/actions/artifacts/16382421032/zip" > frozen.zip
           printf '%s\n' '9a3692914aaba6693b023977dfa699a177fd2d22a97172a2cb4c8ddb71b2cb3e  frozen.zip' | sha256sum --check --status
       - name: Install trusted parser from signed Ubuntu archive
@@ -700,10 +700,10 @@ jobs:
           umask 077
           test "$(id -u)" != 0
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          revision=c3124fcfcb0c542491ee261dfa46c76403833245
-          test "$(git rev-parse "$revision^{tree}")" = 4d088f36b02aec5425efc759e2b1982d8f5fd939
+          revision=a3da06e15ebc7d693c5261290a000f00dd26ec5b
+          test "$(git rev-parse "$revision^{tree}")" = acdbe66db1f628052951386ee7bd2a542e8e151f
           git worktree add --detach "$RUNNER_TEMP/r2o-stage1-source" "$revision" >/dev/null
-          /usr/bin/python3 -I -B tools/r2o_stage1_evidence.py --artifact "$RUNNER_TEMP/r2o-stage1-input/research.zip" --artifact-sha256 f1ad1716cd7353cb2752924182344829efb7b97e5bf8e7bd71310cb878687d01 --frozen-input "$RUNNER_TEMP/r2o-stage1-input/frozen.zip" --source "$RUNNER_TEMP/r2o-stage1-source" --revision "$revision" --output "$RUNNER_TEMP/r2o-stage1-review.json"
+          /usr/bin/python3 -I -B tools/r2o_stage1_evidence.py --artifact "$RUNNER_TEMP/r2o-stage1-input/research.zip" --artifact-sha256 e312c2b225dd84ad5361100f9bf90c7e16a367c5deb33a2b353a420e536de92c --frozen-input "$RUNNER_TEMP/r2o-stage1-input/frozen.zip" --source "$RUNNER_TEMP/r2o-stage1-source" --revision "$revision" --output "$RUNNER_TEMP/r2o-stage1-review.json"
       - name: Upload only independent consistency report
         if: always() && steps.evidence.outcome != 'skipped'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

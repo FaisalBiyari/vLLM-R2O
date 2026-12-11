@@ -164,6 +164,23 @@ def check_native(report):
             "unverified native candidate")
 
 
+def check_native_cpu(report):
+    pair = report["native_compile"]
+    cpu_runtime = pair["cpu_runtime"]
+    require(cpu_runtime["status"] == "NATIVE_CPU_RUNTIME_PASS_NOT_GPU_QUALIFICATION"
+            and cpu_runtime["approval"] == "NOT_APPROVED"
+            and cpu_runtime["checks_passed"] == followup.NATIVE_CPU_CHECKS
+            and cpu_runtime["candidate_sha256"] == pair["candidate"]["artifact_sha256"]
+            and cpu_runtime["network_isolated"] is True
+            and cpu_runtime["oci_image"] == cpu.BUILD_IMAGE
+            and cpu_runtime["exit"] == 0
+            and cpu_runtime["jit_fallback_permitted"] is False
+            and cpu_runtime["independent_runtime_environment"] is False
+            and cpu_runtime["native_abi_qualified"] is False
+            and cpu_runtime["gpu_qualified"] is False,
+            "native CPU runtime evidence incomplete or not bound to derivative")
+
+
 def check_json(report, source):
     m = report["meteorjson_cpu"]
     require(m["status"] == "JSON_CPU_BEHAVIOR_PASS_NOT_RELEASE_QUALIFICATION"
@@ -327,6 +344,7 @@ def evaluate(reports, frozen, frozen_sha, source, env):
     gate("setuptools_metadata_pair", lambda: check_metadata_pair(f["actual_vllm_metadata"]))
     gate("selector_pair", lambda: check_selector(c["selector_build"]))
     gate("native_pair", lambda: check_native(f))
+    gate("native_cpu_runtime", lambda: check_native_cpu(f))
     gate("json_behavior_and_source", lambda: check_json(f, source))
     graphs = gate("independent_graph_walk", lambda: check_graphs(f, frozen, source, env))
     migrations = None

@@ -935,3 +935,24 @@ def test_stage1_graph_complete_requires_both_metadata_checks_and_exact_counts():
         candidate["torch_matched"][field] = value
         assert not stage1_followup.complete_research_graphs(candidate)
     assert not stage1_followup.complete_research_graphs({"torch_matched": a})
+
+
+
+def test_stage1_evidence_binds_native_cpu_runtime_to_verified_derivative():
+    import r2o_stage1_evidence as evidence
+    runtime = {"status": "NATIVE_CPU_RUNTIME_PASS_NOT_GPU_QUALIFICATION",
+               "approval": "NOT_APPROVED", "checks_passed": stage1_followup.NATIVE_CPU_CHECKS,
+               "candidate_sha256": "a" * 64, "network_isolated": True,
+               "oci_image": stage1_cpu.BUILD_IMAGE, "exit": 0,
+               "jit_fallback_permitted": False, "independent_runtime_environment": False,
+               "native_abi_qualified": False, "gpu_qualified": False}
+    report = {"native_compile": {"candidate": {"artifact_sha256": "a" * 64},
+                                "cpu_runtime": runtime}}
+    evidence.check_native_cpu(report)
+    for key, invalid in (("candidate_sha256", "b" * 64), ("exit", 1),
+                         ("checks_passed", []), ("jit_fallback_permitted", True)):
+        original = runtime[key]
+        runtime[key] = invalid
+        with pytest.raises(ValueError, match="native CPU runtime evidence"):
+            evidence.check_native_cpu(report)
+        runtime[key] = original

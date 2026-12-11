@@ -285,9 +285,9 @@ class PolicyTests(unittest.TestCase):
             ("contents: read", "contents: write"),
             ("persist-credentials: false", "persist-credentials: true"),
             ("github.event.repository.private == true", "true"),
-            ("artifacts/16546346827/zip", "artifacts/1/zip"),
+            ("artifacts/16551425323/zip", "artifacts/1/zip"),
             ("sha256sum --check --status", "true"),
-            ("4d088f36b02aec5425efc759e2b1982d8f5fd939", "0" * 40),
+            ("acdbe66db1f628052951386ee7bd2a542e8e151f", "0" * 40),
             ("retention-days: 30", "retention-days: 90"),
         ):
             with self.subTest(old=old):

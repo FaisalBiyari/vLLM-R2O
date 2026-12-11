@@ -815,3 +815,22 @@ probe of the reproduced derivative, including strict identity, C API
 conversion, aliasing and lifetime checks with JIT fallback prohibited.
 The result remains separate from paired compilation and GPU/ABI
 qualification. See R2O_STAGE1_NATIVE_BUILD.md.
+
+
+## 18. Stage 1: native CPU exchange path (2026-12-11)
+
+CPU workflow 48832081592 at a3da06e15ebc7d693c5261290a000f00dd26ec5b
+passed 491 regression tests and exact tree reproduction.
+Research workflow 48832081518 at the same revision completed, with
+private artifact 16551425323, SHA-256
+e312c2b225dd84ad5361100f9bf90c7e16a367c5deb33a2b353a420e536de92c.
+Both native builds again reproduced the earlier exact wheel and library
+identities. All eight native CPU checks passed in the second exact
+build venv, including the derivative's actual C exchange API, contiguous
+FP32, transposed INT64, BF16, zero-copy mutation and lifetime. No JIT
+fallback was permitted. No device, deployment ABI or independent full
+installation was tested. Both 227-identity graphs remained complete;
+234 public identity/comparator queries completed with no matches.
+The independent reviewer now binds the CPU runtime receipt to the
+native candidate digest and reruns against this exact artifact/revision.
+Production dependency pins remain unchanged.
