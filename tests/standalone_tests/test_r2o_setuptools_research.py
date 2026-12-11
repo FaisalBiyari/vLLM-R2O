@@ -532,3 +532,25 @@ def test_stage1_native_records_actual_hip_version_separately_from_rocm_sdk():
     assert "torch.version.hip" in launch
     assert "torch.compiled_with_cxx11_abi()" in launch
     assert "hip_version" in launch
+
+
+def test_stage1_json_behavior_probe_checks_real_source_paths():
+    assert len(stage1_followup.JSON_SOURCE) == 3
+    assert "actual_function" in stage1_followup.JSON_SMOKE
+    assert "actual_hf3fs_http" in stage1_followup.JSON_CHECKS
+    assert 'find_spec("orjson") is None' in stage1_followup.JSON_SMOKE
+    compile(stage1_followup.JSON_SMOKE, "json-smoke.py", "exec")
+
+
+def test_stage1_migrated_runtime_has_no_direct_orjson_or_fastapi_shim():
+    import ast
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[2]
+    for path in stage1_followup.JSON_SOURCE.values():
+        tree = ast.parse((root / path).read_bytes())
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                assert all(alias.name.split(".")[0] not in ("orjson", "ORJSONResponse")
+                           for alias in node.names)
+            if isinstance(node, ast.ImportFrom):
+                assert (node.module or "").split(".")[0] != "orjson"

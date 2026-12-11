@@ -589,3 +589,8 @@ class DependencyTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_security_json_migration_rejects_vulnerable_or_compat_distributions():
+    import r2o_install_lock
+    assert {"orjson", "meteorjson-orjson"} <= r2o_install_lock.FORBIDDEN

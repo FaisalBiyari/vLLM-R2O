@@ -46,7 +46,7 @@ REQUIRED = set(ALL_PINS) | {
     "setuptools-scm", "setuptools-rust", "jinja2", "cython", "rocm-bootstrap",
 }
 TORCH_TRITON_REQUIRED = "3.8.0+git669b31ac.rocm10.1.0"
-FORBIDDEN = {"vllm", "alu-attn"}
+FORBIDDEN = {"vllm", "alu-attn", "orjson", "meteorjson-orjson"}
 SHA = re.compile(r"[0-9a-f]{64}")
 WHEEL = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.+!-]*\.whl")
 VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+!-]*")

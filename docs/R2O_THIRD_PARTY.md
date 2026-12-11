@@ -151,3 +151,20 @@ redistribution rights for bundled/generated native code, historical
 patches, binary artifacts, and all other inherited components must
 be independently verified before publication. Repeat the review on
 the immutable final candidate.
+
+
+### December 2026 upstream JSON security migration
+
+The vLLM security change from upstream commit
+`9681182045503daadfba9a0303097e16f40bb8ba` (PR #73410) was ported
+with upstream SPDX headers preserved. The selected MeteorJSON
+research distribution 3.13.0 derives from the upstream orjson
+fork maintained at https://github.com/trailofbits/meteorjson,
+tag v3.13.0, commit `bdfa9aea7d3fc5b83f776465f6f19f447631c641`.
+Declared license is MPL-2.0 AND (Apache-2.0 OR MIT); preserve all
+applicable source/license notices and audit the embedded native
+Rust/C dependency licenses before any redistribution. The exact
+target wheel and its upstream Python loader/stub identities are
+reviewed by Stage 1. The native source/build equivalence and
+SBOM/license obligations remain release gates. No compatibility
+shim is approved.

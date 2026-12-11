@@ -657,3 +657,65 @@ maps DT_NEEDED and SONAME observations to exact wheel identities and
 records uninspected nested archives or budget-limited native objects.
 Neither establishes complete vendor native or target host OS CVE
 coverage. Both report-only checks remain research evidence.
+
+
+## 15. Stage 1: upstream JSON security migration and next native build
+
+Research run 48674515705 on 18e9d984eb85287cb58a542a32813e334e59a40a
+completed. Private artifact 16467294778, SHA-256
+f2deddd5f1ad31c9cbdc3ab23686b26c8bfc72ad2d229ed78893c4324c4043ae.
+The selector wheel reproduced again. Both real Torch 2.13 ROCm imports
+passed in the full pinned image; actual metadata generation subsequently
+failed in the setup backend, not at Torch import. The new diagnostic
+captures only constrained error categories and known source frame
+identities. The 21-package host addon closure was independently
+verified (9532460370 expanded bytes, nested SDK 3089222884 bytes);
+the runner had 8917479424 free bytes versus 13731204049 required.
+No native compilation took place. The hosted workflow now chooses
+a new private scratch directory on a distinct larger /mnt filesystem
+when available, without deleting preinstalled toolchains or user data.
+HIP compiler version and ROCm SDK marketing version are independently
+recorded; they need not share a numeric prefix.
+
+The same research run inspected 374/474 host ELF objects, observed
+80 AMD GPU ELF objects and one unexpanded nested archive. No direct
+CUDA DT_NEEDED was observed. The pinned Debian build image contained
+469 binary packages, 200 unique source-version query identities,
+66 source-version matches and 2182 distinct advisory IDs. These are
+raw database matches, not a count of exploitable issues. This image
+remains a restricted research fixture; target OS and native-component
+advisory/ABI qualification remain separate.
+
+Publisher run 48674515814 confirmed the original frozen metadata
+closure and the four orjson advisories. No active incoming orjson
+requirement was found in either original dependency graph; the
+direct runtime root was orjson>=3.11.6. Upstream vLLM merged its
+security migration on 2026-12-10:
+https://github.com/vllm-project/vllm/commit/9681182045503daadfba9a0303097e16f40bb8ba
+(PR #73410). Ported applicable upstream hunks to the three existing
+R2O runtime files, four existing tests and common requirement. The
+new upstream logprobs_render.py does not exist in this older R2O
+base and was not imported. Removed explicit old test inputs and
+replaced only the four generated test lock orjson blocks with
+the corresponding upstream meteorjson 3.13.0 hash blocks; this is
+not a full regeneration of the unrelated platform locks.
+
+The actual public root now uses meteorjson>=3.13.0,<4. The frozen
+comparison tools explicitly reconstruct the old root only for
+historical research. The new closures remove orjson only after
+checking that no active incoming edge remains and that the exact
+candidate passes source/metadata/archive review. No compatibility
+shim or private wheel relabeling. The installation and release lock
+validators reject orjson and meteorjson-orjson. The target
+MeteorJSON 3.13.0 wheel SHA-256 is
+2cebda4463266ab9fa4cb7d6131412c4d3f3e99575a324b26e14648a8c7f196d;
+its Python loader/stub are compared against exact source revision
+bdfa9aea7d3fc5b83f776465f6f19f447631c641. A new isolated CPU
+probe exercises JSON parsing, NumPy encoding, the actual API
+response function, actual batch response method and full HF3FS
+in-process HTTP response path without importing the GPU engine.
+This does not establish full serving correctness, throughput,
+native source/binary reproducibility or release qualification.
+Monitor the MeteorJSON security maintenance deadline of 2027-05-31.
+All other production requirements, tuned kernels and the absent
+approved production lock remain unchanged.

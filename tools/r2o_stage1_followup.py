@@ -1197,6 +1197,185 @@ def orjson_research(graphs, source, revision, catalog, env, work):
     return report, meteor
 
 
+# Use the actual migrated source and exact verified wheel closure. The API and
+# batch functions are extracted verbatim to avoid importing the GPU engine;
+# the HF3FS module is loaded in full and exercised via in-process HTTP.
+JSON_SOURCE = {
+    "api_utils.py": "vllm/entrypoints/serve/utils/api_utils.py",
+    "run_batch.py": "vllm/entrypoints/launchers/run_batch.py",
+    "metadata_server.py": "vllm/distributed/kv_transfer/kv_connector/v1/hf3fs/hf3fs_metadata_server.py",
+}
+JSON_SMOKE = r'''
+import ast
+import importlib.metadata as md
+import importlib.util
+import json
+import os
+import site
+import sys
+from collections.abc import Sequence
+from http import HTTPStatus
+from pathlib import Path
+from typing import Any
+
+assert os.getuid() != 0
+assert os.readlink("/proc/self/ns/net") != sys.argv[1]
+assert not any(Path(p).exists() for p in ("/dev/kfd", "/dev/dri", "/var/run/docker.sock"))
+site.addsitedir("/work/site")
+import meteorjson
+import numpy as np
+from fastapi.responses import JSONResponse, Response
+from fastapi.testclient import TestClient
+from pydantic import BaseModel
+
+assert md.version("meteorjson") == "3.13.0"
+assert importlib.util.find_spec("orjson") is None
+assert importlib.util.find_spec("meteorjson_orjson") is None
+assert "orjson" not in sys.modules
+checks = []
+
+def check(name, fn):
+    fn()
+    checks.append(name)
+
+def parser_values():
+    value = {"text": "caf\u00e9", "number": 7, "items": [True, None]}
+    assert meteorjson.loads(meteorjson.dumps(value)) == value
+    try:
+        meteorjson.loads(b'{"bad":}')
+    except meteorjson.JSONDecodeError:
+        pass
+    else:
+        raise AssertionError("invalid JSON accepted")
+
+def numeric_values():
+    arr = np.array([np.float32(0.000007177709), np.float32("nan")], dtype=np.float32)
+    raw = meteorjson.dumps(arr, option=meteorjson.OPT_SERIALIZE_NUMPY)
+    values = json.loads(raw)
+    assert values[1] is None and np.float32(values[0]) == arr[0]
+    assert json.loads(meteorjson.dumps({7: "ok"}, option=meteorjson.OPT_NON_STR_KEYS)) == {"7": "ok"}
+
+def actual_function(path, function, parent=None):
+    tree = ast.parse(Path(path).read_bytes(), filename=path)
+    nodes = tree.body if parent is None else next(
+        n.body for n in tree.body if isinstance(n, ast.ClassDef) and n.name == parent)
+    selected = [n for n in nodes if isinstance(n, ast.FunctionDef) and n.name == function]
+    assert len(selected) == 1 and not selected[0].decorator_list
+    namespace = dict(globals())
+    exec(compile(ast.Module(body=selected, type_ignores=[]), path, "exec"), namespace)
+    return namespace[function]
+
+class ErrorResponse(BaseModel):
+    # Sentinel type only for the extracted common response path.
+    error: dict
+
+class Model(BaseModel):
+    number: int
+
+def api_response():
+    create = actual_function("/inputs/api_utils.py", "create_json_response")
+    response = create({"array": np.array([1, 2], dtype=np.int32), 4: "caf\u00e9"}, status_code=201)
+    assert response.status_code == 201 and response.media_type == "application/json"
+    assert json.loads(response.body) == {"array": [1, 2], "4": "caf\u00e9"}
+    assert json.loads(create(Model(number=5)).body) == {"number": 5}
+    assert json.loads(create([Model(number=6)]).body) == [{"number": 6}]
+    # The stdlib fallback must continue supporting integers beyond 64 bits.
+    assert json.loads(create({"large": 2**100}).body) == {"large": 2**100}
+
+def batch_response():
+    method = actual_function("/inputs/run_batch.py", "to_json_line", "BatchRequestOutput")
+    class Fixture:
+        _raw_body = b'{"value":0.000007177709,"nan":null}'
+        def model_dump(self, mode):
+            assert mode == "json"
+            return {"response": {"body": None}}
+        def model_dump_json(self):
+            return '{"fallback":true}'
+    fixture = Fixture()
+    assert fixture._raw_body.decode() in method(fixture)
+    assert json.loads(method(fixture))["response"]["body"]["nan"] is None
+    fixture._raw_body = None
+    assert method(fixture) == '{"fallback":true}'
+
+def metadata_http():
+    spec = importlib.util.spec_from_file_location("r2o_hf3fs_fixture", "/inputs/metadata_server.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    with TestClient(module.Hf3fsMetadataServer().app) as client:
+        response = client.post("/rank/0/initialize", json={"num_pages": 1})
+        assert response.status_code == 200
+        response = client.post("/keys/batch_allocate", json={"rank": 0, "keys": [["caf\u00e9", ""]]})
+        assert response.status_code == 200 and response.headers["content-type"] == "application/json"
+        assert response.content == '{"rank":0,"results":[["caf\u00e9",0]]}'.encode()
+        response = client.post("/keys/confirm_write", json={"rank": 0, "confirmations": [["caf\u00e9", 0]]})
+        assert response.status_code == 204 and response.content == b""
+
+for name, fn in (("parser_values", parser_values), ("numpy_and_numeric_keys", numeric_values),
+                 ("actual_api_response_function", api_response),
+                 ("actual_batch_response_method", batch_response), ("actual_hf3fs_http", metadata_http)):
+    check(name, fn)
+    Path("/work/json-checks.json").write_text(json.dumps(checks))
+assert "orjson" not in sys.modules
+'''
+JSON_CHECKS = ["parser_values", "numpy_and_numeric_keys", "actual_api_response_function",
+               "actual_batch_response_method", "actual_hf3fs_http"]
+
+
+def meteor_cpu_probe(graph, source, revision, env, work):
+    roots = [Requirement(name) for name in (
+        "meteorjson==" + METEOR_VERSION, "numpy", "fastapi", "pydantic", "requests", "httpx")]
+    rows = build_input_rows(graph, roots, env)
+    require("orjson" not in rows and "meteorjson-orjson" not in rows
+            and sum(r["size"] for r in rows.values()) <= 128 * 1024**2,
+            "unexpected JSON smoke dependencies")
+    inputs, writable = work / "meteor-inputs", work / "meteor-work"
+    inputs.mkdir(mode=0o700)
+    writable.mkdir(mode=0o700)
+    try:
+        (writable / "home").mkdir()
+        lines = []
+        for name, row in sorted(rows.items()):
+            path = setuptools_research.get_archive(row, inputs)
+            cpu.verify_wheel(row, path)
+            extras = "[" + ",".join(row["selected_extras"]) + "]" if row["selected_extras"] else ""
+            lines.append(name + extras + "==" + row["version"] +
+                         " --hash=sha256:" + row["artifact_sha256"])
+        identities = {}
+        for filename, path in JSON_SOURCE.items():
+            raw = subprocess.check_output(["git", "-C", str(source), "show",
+                                           revision + ":" + path], timeout=20)
+            require(0 < len(raw) <= 2 * 1024**2, "JSON source fixture size")
+            (inputs / filename).write_bytes(raw)
+            identities[path] = hashlib.sha256(raw).hexdigest()
+        (inputs / "requirements.txt").write_text("\n".join(lines) + "\n")
+        (inputs / "smoke.py").write_text(JSON_SMOKE)
+        run, evidence = cpu.isolated_runner(inputs, writable)
+        report = {**evidence, "input_count": len(rows), "actual_source_sha256": identities,
+                  "approval": "NOT_APPROVED", "full_serving_stack_tested": False}
+        if run is None:
+            return report
+        rc = run(["-I", "-m", "pip", "--isolated", "install", "--no-index",
+                  "--only-binary=:all:", "--require-hashes", "--ignore-installed",
+                  "--no-compile", "--no-cache-dir", "--find-links=/inputs",
+                  "--target=/work/site", "-r", "/inputs/requirements.txt"], 180)
+        if rc:
+            return {**report, "status": "JSON_OFFLINE_INSTALL_FAILED", "exit": rc}
+        rc = run(["-I", "-S", "/inputs/smoke.py", os.readlink("/proc/self/ns/net")], 120)
+        observed = writable / "json-checks.json"
+        checks = []
+        if observed.is_file() and not observed.is_symlink() and observed.stat().st_size <= 1024:
+            raw = json.loads(observed.read_text())
+            if isinstance(raw, list) and raw == JSON_CHECKS[:len(raw)]:
+                checks = raw
+        return {**report, "status": "JSON_CPU_BEHAVIOR_PASS_NOT_RELEASE_QUALIFICATION"
+                if rc == 0 and checks == JSON_CHECKS else "JSON_CPU_BEHAVIOR_REVIEW_REQUIRED",
+                "checks_passed": checks, "exit": rc}
+    finally:
+        shutil.rmtree(writable)
+        shutil.rmtree(inputs)
+
+
 def run_followup(graphs, source, revision, catalog, env, work, selector_path=None):
     # A separate catalog budget for this stage is supplied by the caller.
     result = {"approval": "NOT_APPROVED", "production_pins_changed": False,
@@ -1220,6 +1399,13 @@ def run_followup(graphs, source, revision, catalog, env, work, selector_path=Non
                                         {"setuptools": patched, stage1.FFI: ffi}, built,
                                         meteor=meteor)
     result["closures"] = reports
+    if meteor is not None:
+        try:
+            result["meteorjson_cpu"] = meteor_cpu_probe(
+                selected["torch_matched"], source, revision, env, work)
+        except ERRORS as exc:
+            result["meteorjson_cpu"] = {"status": "JSON_CPU_RESEARCH_BLOCKED",
+                                       "error_kind": type(exc).__name__}
     try:
         result["full_vllm_build_inputs"] = native_build_manifest(
             selected["torch_matched"], env, built is not None, full=True)
