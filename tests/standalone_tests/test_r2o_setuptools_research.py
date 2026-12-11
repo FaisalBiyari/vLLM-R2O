@@ -584,3 +584,34 @@ def test_stage1_rust_screen_uses_only_public_crate_identities():
                   ecosystem="crates.io")[0]["status"] == "QUERIED"
     with pytest.raises(ValueError, match="invalid Rust crate identity"):
         screen({("/private/path", "0.1.5"): []}, request, ecosystem="crates.io")
+
+
+def test_stage1_json_install_uses_private_disk_and_exact_offline_resolver():
+    source = stage1_followup.JSON_INSTALL
+    compile(source, "json-install.py", "exec")
+    for token in ('"/work/tmp"', '"--no-index"', '"--require-hashes"',
+                  '"--only-binary=:all:"', '"--ignore-installed"',
+                  '"installed_identity_match"', 'observed == expected'):
+        assert token in source
+    assert "--no-deps" not in source
+    namespace = {"__name__": "fixture"}
+    exec(source, namespace)
+    classify = namespace["classify_failure"]
+    assert classify("OSError: [Errno 28] No space left on device /private/host") == ["DISK_SPACE"]
+    assert classify("ERROR: Could not find a version that satisfies the requirement") == [
+        "NO_MATCHING_DISTRIBUTION"]
+    assert classify("unrecognized private path") == ["OTHER"]
+
+
+def test_stage1_json_install_diagnostic_only_fixed_categories(tmp_path):
+    import json
+    path = tmp_path / "json-install.json"
+    path.write_text(json.dumps({"exit": 1, "private_disk_tmp": True,
+                                "python_version": "3.12.16",
+                                "categories": ["DISK_SPACE"], "raw": "/private/path"}))
+    assert stage1_followup.read_json_install_diagnostic(tmp_path) == {
+        "exit": 1, "private_disk_tmp": True, "python_version": "3.12.16",
+        "categories": ["DISK_SPACE"]}
+    path.write_text(json.dumps({"categories": ["/private/path"],
+                                "python_version": "/private/path"}))
+    assert stage1_followup.read_json_install_diagnostic(tmp_path) == {}

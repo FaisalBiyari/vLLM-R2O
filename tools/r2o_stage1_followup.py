@@ -1284,6 +1284,106 @@ JSON_SOURCE = {
     "run_batch.py": "vllm/entrypoints/launchers/run_batch.py",
     "metadata_server.py": "vllm/distributed/kv_transfer/kv_connector/v1/hf3fs/hf3fs_metadata_server.py",
 }
+# Keep pip's extraction/target staging on the bounded private work volume,
+# not the OCI guest's intentionally small 64 MiB /tmp tmpfs. Keep all
+# resolver/hash restrictions, and report only fixed failure categories.
+JSON_INSTALL_CATEGORIES = (
+    "DISK_SPACE", "HASH_MISMATCH", "NO_MATCHING_DISTRIBUTION",
+    "RESOLUTION_CONFLICT", "PYTHON_VERSION", "INVALID_WHEEL",
+    "PERMISSION", "MEMORY", "OTHER",
+)
+JSON_INSTALL = r'''
+import importlib.metadata as md
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+
+def classify_failure(text):
+    checks = (
+        ("DISK_SPACE", r"no space left on device|disk quota exceeded|errno 28"),
+        ("HASH_MISMATCH", r"do not match the hashes|hash mismatch|hashes are required"),
+        ("NO_MATCHING_DISTRIBUTION", r"no matching distribution|could not find a version"),
+        ("RESOLUTION_CONFLICT", r"resolutionimpossible|conflicting dependencies|dependency conflict"),
+        ("PYTHON_VERSION", r"requires a different python|requires-python|requires python"),
+        ("INVALID_WHEEL", r"invalid wheel|not a supported wheel|wheel.*invalid"),
+        ("PERMISSION", r"permission denied|read-only file system|operation not permitted"),
+        ("MEMORY", r"out of memory|memoryerror|cannot allocate memory"),
+    )
+    return [name for name, pattern in checks if re.search(pattern, text, re.I)] or ["OTHER"]
+
+
+def main():
+    assert os.getuid() != 0
+    assert os.readlink("/proc/self/ns/net") != sys.argv[1]
+    assert not any(Path(p).exists() for p in ("/dev/kfd", "/dev/dri", "/var/run/docker.sock"))
+    os.environ["TMPDIR"] = "/work/tmp"
+    assert Path("/work/tmp").is_dir()
+    # The host has independently verified these exact wheels. Pip must
+    # still resolve all requirements, verify hashes and install offline.
+    args = [sys.executable, "-I", "-m", "pip", "--isolated", "install",
+            "--no-index", "--only-binary=:all:", "--require-hashes",
+            "--ignore-installed", "--no-compile", "--no-cache-dir",
+            "--find-links=/inputs", "--target=/work/site",
+            "-r", "/inputs/requirements.txt"]
+    proc = subprocess.run(args, capture_output=True, timeout=180, check=False)
+    report = {"exit": proc.returncode, "private_disk_tmp": True,
+              "python_version": ".".join(map(str, sys.version_info[:3]))}
+    if proc.returncode:
+        # Raw pip text can contain paths or publisher metadata; never export it.
+        text = (proc.stdout[-262144:] + proc.stderr[-262144:]).decode(
+            "utf-8", errors="replace")
+        report["categories"] = classify_failure(text)
+    else:
+        expected = {}
+        for line in Path("/inputs/requirements.txt").read_text().splitlines():
+            match = re.fullmatch(r"([a-z0-9-]+)(?:\\[[a-z0-9_.,-]+\\])?=="
+                                 r"([^ ]+) --hash=sha256:[0-9a-f]{64}", line)
+            assert match is not None
+            assert match[1] not in expected
+            expected[match[1]] = match[2]
+        observed = {}
+        for dist in md.distributions(path=["/work/site"]):
+            name = re.sub(r"[-_.]+", "-", dist.metadata["Name"]).lower()
+            assert name not in observed
+            observed[name] = dist.version
+        report["installed_identity_match"] = observed == expected
+    Path("/work/json-install.json").write_text(json.dumps(report))
+    if proc.returncode or not report.get("installed_identity_match", False):
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+def read_json_install_diagnostic(writable):
+    path = writable / "json-install.json"
+    if not path.is_file() or path.is_symlink() or path.stat().st_size > 4096:
+        return {}
+    try:
+        raw = json.loads(path.read_text(), object_pairs_hook=closure.lock.unique_object)
+        result = {}
+        if type(raw.get("exit")) is int and -255 <= raw["exit"] <= 255:
+            result["exit"] = raw["exit"]
+        for flag in ("private_disk_tmp", "installed_identity_match"):
+            if type(raw.get(flag)) is bool:
+                result[flag] = raw[flag]
+        if isinstance(raw.get("python_version"), str) and re.fullmatch(
+                r"3\\.12\\.[0-9]{1,3}", raw["python_version"]):
+            result["python_version"] = raw["python_version"]
+        if isinstance(raw.get("categories"), list) and all(
+                category in JSON_INSTALL_CATEGORIES for category in raw["categories"]):
+            result["categories"] = sorted(set(raw["categories"]))
+        return result
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
+
+
 JSON_SMOKE = r'''
 import ast
 import importlib.metadata as md
@@ -1300,6 +1400,7 @@ from typing import Any
 assert os.getuid() != 0
 assert os.readlink("/proc/self/ns/net") != sys.argv[1]
 assert not any(Path(p).exists() for p in ("/dev/kfd", "/dev/dri", "/var/run/docker.sock"))
+os.environ.update(OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1")
 site.addsitedir("/work/site")
 import meteorjson
 import numpy as np
@@ -1413,6 +1514,7 @@ def meteor_cpu_probe(graph, source, revision, env, work):
     writable.mkdir(mode=0o700)
     try:
         (writable / "home").mkdir()
+        (writable / "tmp").mkdir()
         lines = []
         for name, row in sorted(rows.items()):
             path = setuptools_research.get_archive(row, inputs)
@@ -1429,16 +1531,15 @@ def meteor_cpu_probe(graph, source, revision, env, work):
             identities[path] = hashlib.sha256(raw).hexdigest()
         (inputs / "requirements.txt").write_text("\n".join(lines) + "\n")
         (inputs / "smoke.py").write_text(JSON_SMOKE)
+        (inputs / "install.py").write_text(JSON_INSTALL)
         run, evidence = cpu.isolated_runner(inputs, writable)
         report = {**evidence, "input_count": len(rows), "actual_source_sha256": identities,
                   "approval": "NOT_APPROVED", "full_serving_stack_tested": False}
         if run is None:
             return report
-        rc = run(["-I", "-m", "pip", "--isolated", "install", "--no-index",
-                  "--only-binary=:all:", "--require-hashes", "--ignore-installed",
-                  "--no-compile", "--no-cache-dir", "--find-links=/inputs",
-                  "--target=/work/site", "-r", "/inputs/requirements.txt"], 180)
-        if rc:
+        rc = run(["-I", "-S", "/inputs/install.py", os.readlink("/proc/self/ns/net")], 210)
+        report["install_diagnostic"] = read_json_install_diagnostic(writable)
+        if rc or not report["install_diagnostic"].get("installed_identity_match"):
             return {**report, "status": "JSON_OFFLINE_INSTALL_FAILED", "exit": rc}
         rc = run(["-I", "-S", "/inputs/smoke.py", os.readlink("/proc/self/ns/net")], 120)
         observed = writable / "json-checks.json"
