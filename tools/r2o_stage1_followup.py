@@ -974,10 +974,222 @@ def _native_compile_trial(manifest, recipe_report, selector, work, inputs, writa
         (writable / name).mkdir()
     second, repeat = native_build_attempt(inputs, writable, work, plan, recipe_report, common)
     same = native_reproducible(first, second) and row == repeat
+    runtime = native_cpu_probe(inputs, writable, second["candidate"], common) if same else {
+        "status": "BLOCKED_PAIRED_NATIVE_BUILD_REQUIRED", "approval": "NOT_APPROVED"}
     return {**common, "status": "PAIRED_NATIVE_WHEEL_REPRODUCED_NOT_APPROVED" if same
             else "NATIVE_REPRODUCIBILITY_REVIEW_REQUIRED",
             "builds": [first, second], "reproducible": same,
-            "candidate": first["candidate"] if same else None}, row if same else None
+            "candidate": first["candidate"] if same else None,
+            "cpu_runtime": runtime}, row if same else None
+
+
+# The paired compilation result is independently verified on the host
+# before executing any new derivative. This CPU probe deliberately uses
+# the second isolated build's exact venv, not a deployment environment.
+NATIVE_CPU_CHECKS = [
+    "exact_installed_identities", "rocm_torch_abi_identity",
+    "candidate_loader_import", "candidate_elf_export",
+    "ffi_c_exchange_contiguous", "ffi_c_exchange_strided",
+    "ffi_c_exchange_bf16", "ffi_c_exchange_lifetime",
+]
+NATIVE_CPU_PROBE = r'''
+import ctypes
+import gc
+import hashlib
+import importlib.metadata as md
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+
+def sha(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def sandbox_checks():
+    assert os.getuid() != 0 and os.readlink("/proc/self/ns/net") != sys.argv[1]
+    assert not any(Path(p).exists() for p in ("/dev/kfd", "/dev/dri", "/var/run/docker.sock"))
+    assert not any("TOKEN" in k or k.startswith("GITHUB_") for k in os.environ)
+
+
+def main():
+    sandbox_checks()
+    venv = "/work/venv/bin/python"
+    if sys.prefix != "/work/venv":
+        # Candidate and every original input have already passed independent
+        # archive checks. Resolve all requirements offline, not --no-deps.
+        proc = subprocess.run([sys.executable, "-I", "-m", "pip", "--python", venv,
+            "--isolated", "install", "--no-index", "--only-binary=:all:",
+            "--require-hashes", "--no-cache-dir", "--no-compile",
+            "--find-links=/inputs/wheels", "--find-links=/inputs/runtime-candidate",
+            "-r", "/inputs/runtime-requirements.txt"], capture_output=True, timeout=180)
+        if proc.returncode:
+            raise SystemExit(11)
+        os.execv(venv, [venv, "-I", "/inputs/runtime-probe.py", *sys.argv[1:]])
+    assert sys.prefix == "/work/venv"
+    os.environ.update(TVM_FFI_DISABLE_TORCH_C_DLPACK="1",
+                      TVM_FFI_CACHE_DIR="/work/home/ffi-cpu-probe-cache",
+                      ROCM_SDK_TARGET_FAMILY="gfx1030", OMP_NUM_THREADS="1",
+                      OPENBLAS_NUM_THREADS="1")
+    receipt = Path("/work/native-cpu-checks.json")
+    checks = []
+    def passed(name):
+        checks.append(name)
+        receipt.write_text(json.dumps({"checks": checks}))
+    manifest = json.loads(Path("/inputs/native-manifest.json").read_text())
+    candidate = json.loads(Path("/inputs/runtime-candidate.json").read_text())
+    expected = {r["name"]: r["version"] for r in manifest["artifacts"]}
+    expected[candidate["name"]] = candidate["version"]
+    observed = {}
+    for dist in md.distributions():
+        name = re.sub(r"[-_.]+", "-", dist.metadata["Name"]).lower()
+        assert name not in observed
+        observed[name] = dist.version
+    assert observed == expected
+    passed("exact_installed_identities")
+    import torch
+    assert torch.__version__ == "2.13.0+rocm10.1.0"
+    assert torch.version.cuda is None and torch.version.hip == candidate["hip_version"]
+    assert bool(torch.compiled_with_cxx11_abi()) is candidate["cxx11abi"]
+    assert not torch.cuda.is_initialized()
+    passed("rocm_torch_abi_identity")
+    # A failed prebuilt extension must never be silently replaced by a
+    # cached or freshly JIT-compiled library in this research process.
+    def deny_jit(event, args):
+        if event in ("subprocess.Popen", "os.system", "os.exec", "os.posix_spawn",
+                     "os.fork", "os.forkpty", "socket.connect"):
+            raise RuntimeError("native CPU probe prohibits subprocess/network fallback")
+    sys.addaudithook(deny_jit)
+    import torch_c_dlpack_ext
+    import tvm_ffi
+    from tvm_ffi import _optional_torch_c_dlpack as loader
+    assert md.version("apache-tvm-ffi") == "0.1.16"
+    library = Path(torch_c_dlpack_ext.__file__).parent / "libtorch_c_dlpack_addon_torch213-rocm.so"
+    assert library.is_file() and not library.is_symlink()
+    assert library.resolve().is_relative_to(Path("/work/venv"))
+    assert sha(library) == candidate["library_sha256"]
+    passed("candidate_loader_import")
+    lib = ctypes.CDLL(str(library), mode=os.RTLD_NOW | os.RTLD_LOCAL)
+    func = lib.TorchDLPackExchangeAPIPtr
+    func.restype, func.argtypes = ctypes.c_uint64, []
+    pointer = func()
+    assert pointer != 0
+    capsule = loader._create_dlpack_exchange_api_capsule(pointer)
+    passed("candidate_elf_export")
+    # Explicitly exercise the reviewed derivative even when newer Torch
+    # already supplies its own C exchange API. The isolated interpreter
+    # restores the original class attributes; production loader is unchanged.
+    cls = torch.Tensor
+    absent = object()
+    names = ("__dlpack_c_exchange_api__", "__dlpack__")
+    originals = {name: cls.__dict__.get(name, absent) for name in names}
+    def no_legacy_fallback(*args, **kwargs):
+        raise AssertionError("unexpected legacy DLPack fallback")
+    try:
+        setattr(cls, names[0], capsule)
+        setattr(cls, names[1], no_legacy_fallback)
+        def roundtrip(src):
+            expected = src.clone()
+            foreign = tvm_ffi.from_dlpack(src)
+            back = torch.utils.dlpack.from_dlpack(foreign)
+            assert back.device.type == "cpu" and back.dtype == src.dtype
+            assert back.shape == src.shape and back.stride() == src.stride()
+            assert torch.equal(back, expected)
+            assert back.data_ptr() == src.data_ptr()
+            back.add_(1)
+            assert torch.equal(src, expected + 1)
+            return foreign, back, expected + 1
+
+        roundtrip(torch.arange(24, dtype=torch.float32).reshape(4, 6))
+        passed("ffi_c_exchange_contiguous")
+        roundtrip(torch.arange(24, dtype=torch.int64).reshape(4, 6).t())
+        passed("ffi_c_exchange_strided")
+        roundtrip(torch.arange(16, dtype=torch.bfloat16).reshape(4, 4))
+        passed("ffi_c_exchange_bf16")
+        src = torch.arange(20, dtype=torch.float32)
+        foreign, back, expected = roundtrip(src)
+        del src, foreign
+        gc.collect()
+        assert torch.equal(back, expected)
+        back.add_(1)
+        assert torch.equal(back, expected + 1)
+        del back
+        gc.collect()
+        assert not torch.cuda.is_initialized()
+        passed("ffi_c_exchange_lifetime")
+    finally:
+        for name, value in originals.items():
+            if value is absent:
+                delattr(cls, name)
+            else:
+                setattr(cls, name, value)
+    assert not Path(os.environ["TVM_FFI_CACHE_DIR"]).exists()
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+def read_native_cpu_checks(writable):
+    path = writable / "native-cpu-checks.json"
+    if not path.is_file() or path.is_symlink() or path.stat().st_size > 4096:
+        return []
+    try:
+        data = json.loads(path.read_text(), object_pairs_hook=closure.lock.unique_object)
+        checks = data["checks"]
+        if isinstance(checks, list) and checks == NATIVE_CPU_CHECKS[:len(checks)]:
+            return checks
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return []
+
+
+def native_cpu_probe(inputs, writable, candidate, common):
+    """Execute only the exact independently verified paired derivative."""
+    report = {"status": "NATIVE_CPU_RUNTIME_REVIEW_REQUIRED", "approval": "NOT_APPROVED",
+              "candidate_sha256": candidate["artifact_sha256"],
+              "native_abi_qualified": False, "gpu_qualified": False,
+              "independent_runtime_environment": False,
+              "runtime_environment": "second_exact_native_build_venv",
+              "jit_fallback_permitted": False, "checks_passed": []}
+    try:
+        name = candidate["file"]
+        require(candidate["source_plan_matched"] and candidate["build_identity_matched"]
+                and candidate["status"] == "NATIVE_WHEEL_RESEARCH_ONLY"
+                and name == "torch_c_dlpack_ext-" + native.VERSION + "-cp312-cp312-linux_x86_64.whl",
+                "invalid runtime candidate")
+        output = writable / "native-out" / name
+        require(output.stat().st_size == candidate["size"]
+                and archives.sha(output) == candidate["artifact_sha256"], "runtime candidate changed")
+        manifest = inputs / "native-manifest.json"
+        require(archives.sha(manifest) == common["manifest_sha256"], "runtime manifest changed")
+        retained = inputs / "runtime-candidate"
+        retained.mkdir(mode=0o700)
+        target = retained / name
+        shutil.copyfile(output, target)
+        require(archives.sha(target) == candidate["artifact_sha256"], "runtime copy changed")
+        (inputs / "runtime-candidate.json").write_text(json.dumps(candidate, sort_keys=True))
+        requirements = (inputs / "native-requirements.txt").read_text()
+        (inputs / "runtime-requirements.txt").write_text(requirements +
+            candidate["name"] + "==" + candidate["version"] + " --hash=sha256:" +
+            candidate["artifact_sha256"] + "\n")
+        (inputs / "runtime-probe.py").write_text(NATIVE_CPU_PROBE)
+        run, evidence = cpu.isolated_runner(inputs, writable, profile="native")
+        report.update({k: v for k, v in evidence.items() if k != "status"})
+        if run is None:
+            return report
+        rc = run(["-I", "-S", "/inputs/runtime-probe.py", os.readlink("/proc/self/ns/net")], 300)
+        report.update(exit=rc, checks_passed=read_native_cpu_checks(writable))
+        if rc == 0 and report["checks_passed"] == NATIVE_CPU_CHECKS:
+            report["status"] = "NATIVE_CPU_RUNTIME_PASS_NOT_GPU_QUALIFICATION"
+    except ERRORS as exc:
+        report["error_kind"] = type(exc).__name__
+    return report
 
 
 def native_reproducible(first, second):
@@ -1724,6 +1936,17 @@ def meteor_cpu_probe(graph, source, revision, env, work):
         shutil.rmtree(inputs)
 
 
+def complete_research_graphs(reports):
+    return (set(reports) == {"torch_matched", "historical_simulated_exception"}
+            and all(r.get("status") == "ARTIFACT_IDENTITY_GRAPH_RESEARCH_ONLY"
+                    and r.get("unresolved") == []
+                    and r.get("metadata_comparator_pass") is True
+                    and r.get("metadata_without_torch_triton_exception_pass")
+                    is (scope == "torch_matched")
+                    and r.get("wheel_identity_count") == r.get("distribution_count") == 227
+                    for scope, r in reports.items()))
+
+
 def run_followup(graphs, source, revision, catalog, env, work, selector_path=None):
     # A separate catalog budget for this stage is supplied by the caller.
     result = {"approval": "NOT_APPROVED", "production_pins_changed": False,
@@ -1784,8 +2007,7 @@ def run_followup(graphs, source, revision, catalog, env, work, selector_path=Non
     result["graph_comparison"] = screen.compare_graphs(
         selected["torch_matched"], selected["historical_simulated_exception"])
     result["graph_comparison"]["both_metadata_comparators_present"] = True
-    result["graph_comparison"]["both_graphs_resolved"] = not any(
-        r["unresolved"] for r in reports.values())
+    result["graph_comparison"]["both_graphs_resolved"] = complete_research_graphs(reports)
     result["graph_comparison"]["both_artifact_graphs_complete"] = result["graph_comparison"]["both_graphs_resolved"]
     # Only public upstream identities are sent. The rejected original DLPack
     # version is a comparator, not a selected or approved binary artifact.

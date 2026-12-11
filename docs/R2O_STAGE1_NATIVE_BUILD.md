@@ -130,3 +130,23 @@ independent wheel-byte verification, ABI or GPU qualification, native
 vulnerability clearance, owner approval or permission to produce an
 install lock. The historical Triton graph retains its simulated exception
 and must not be selected as a production dependency graph by this tool.
+
+
+## CPU-only native runtime probe
+
+The next research run executes the independently verified derivative only
+after the two source builds reproduce the same wheel and library hashes.
+The second disposable build venv is reused, with its exact original inputs
+plus the hash-pinned derivative; no independent deployment installation is
+claimed. The probe disables optional FFI JIT, prohibits subprocess/network
+fallback after Torch import, and verifies the installed distribution
+inventory, exact ROCm Torch identity and library SHA-256. It imports the
+derived loader and calls the exact shared object's exported exchange API.
+A scoped class-attribute override in the isolated test interpreter exercises
+the derivative's C API explicitly even if Torch has a built-in API, and
+raises on fallback to the legacy producer protocol. The test checks
+contiguous float32, transposed int64, BF16, zero-copy mutation and lifetime
+after releasing the source. It restores the original attributes. No GPU
+is exposed; no ROCm device stream, GPU allocator, full vLLM build, serving
+or deployment ABI is qualified. A failure blocks runtime qualification
+without changing the independently observed paired build result.

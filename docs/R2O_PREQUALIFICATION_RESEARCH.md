@@ -766,3 +766,52 @@ it never applies on a user or self-hosted system. Native capacity,
 paired build and regenerated closures still require observed results.
 No dependency pin, release lock or runtime qualification has been
 approved by this follow-up.
+
+
+## 17. Stage 1: paired native build and independent evidence (2026-12-11)
+
+Research run 48826650849 at c3124fcfcb0c542491ee261dfa46c76403833245
+completed. Private artifact 16546346827, SHA-256
+f1ad1716cd7353cb2752924182344829efb7b97e5bf8e7bd71310cb878687d01.
+The storage provisioner provided 23407452160 initial scratch bytes;
+19528679424 bytes remained after acquiring verified native inputs,
+against 13731204049 required. Both independently isolated native builds
+succeeded using GCC 14.2.0, Torch 2.13.0+rocm10.1.0, HIP 7.16.26385,
+C++11 ABI true, and the exact 21-package input manifest. The
+111005-byte derivative wheel reproduced SHA-256
+3f03d0b3a0a481c99d403dce3f92648d6c57a3ec4aef8649578279531f229c4e,
+and its native library reproduced SHA-256
+fcc39b5ef6a8a3b5621a1e8de4e92a901afb5d9fc7eeae983e9df3cda357b095.
+Both builds had the same compiler and source-plan identities. The
+independent inert inspection observed libtorch_hip and libc10_hip,
+no direct CUDA DT_NEEDED, and verified the wheel RECORD and notices.
+The malformed original publisher wheel remains rejected. No wheel
+binary was exported as an Actions artifact; reports only were retained.
+
+The actual paired vLLM setup metadata probes succeeded with identical
+raw METADATA SHA-256
+23dd44884c57de450984cbe35b5ae285ff5431b4688220679daeb7e2bf40e32b.
+Both remediated graphs have 227/227 artifact identities with no unresolved
+rows, only Triton differs; the historical arm still needs the exact
+simulated Torch edge exception. 234/234 public package/advisory comparator
+queries completed without observed matches. No native CVE coverage or
+runtime equivalence is established by this result.
+
+CPU run 48828490246 at 0cd4be86d4fd389b8d11acf31c1974558cff6403
+passed 485 tests and exact tree reproduction. Independent evidence
+run 48831607621 at d5ef0fbcca0c513beb03f83e8d8e0b482e41839a
+validated the authenticated research and frozen input ZIPs against the
+historical source revision. All eight gates were consistent. Private
+consistency artifact 16546419084, SHA-256
+1224799612709aea2fd5434236c232efef127b6420c8e9b4bd4c618b53e74f6f.
+The actual default runtime metadata still rejects setuptools 84.1.0
+via two existing upper caps and FFI 0.1.16 via the old 0.1.11 pin.
+Build/installer pins also require coordinated candidate changes.
+The independently verified evidence is not a release approval or an
+install lock; the production source pins are unchanged.
+
+The next run additionally performs an explicit isolated CPU runtime
+probe of the reproduced derivative, including strict identity, C API
+conversion, aliasing and lifetime checks with JIT fallback prohibited.
+The result remains separate from paired compilation and GPU/ABI
+qualification. See R2O_STAGE1_NATIVE_BUILD.md.

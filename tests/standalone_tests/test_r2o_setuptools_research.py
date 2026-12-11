@@ -884,3 +884,54 @@ def test_stage1_actual_metadata_edges_identify_only_reviewed_pin_changes():
     graph["fixture"]["selected_extras"] = []
     with pytest.raises(ValueError, match="dependency or extra absent"):
         evidence.check_actual_metadata_edges({"requires_dist": rows}, graph, env)
+
+
+
+def test_stage1_native_cpu_probe_uses_real_derivative_and_disables_fallback():
+    source = stage1_followup.NATIVE_CPU_PROBE
+    compile(source, "native-runtime-probe.py", "exec")
+    for token in ('"--require-hashes"', '"--no-index"', '"--only-binary=:all:"',
+                  'TVM_FFI_DISABLE_TORCH_C_DLPACK="1"', 'sys.addaudithook',
+                  'TorchDLPackExchangeAPIPtr', 'tvm_ffi.from_dlpack(src)',
+                  'back.data_ptr() == src.data_ptr()', 'no_legacy_fallback',
+                  'torch.bfloat16', 'gc.collect()', 'not torch.cuda.is_initialized()'):
+        assert token in source
+    assert '"--no-deps"' not in source
+
+
+def test_stage1_native_cpu_receipt_rejects_skipped_or_uncontrolled_checks(tmp_path):
+    import json
+    path = tmp_path / "native-cpu-checks.json"
+    checks = stage1_followup.NATIVE_CPU_CHECKS
+    path.write_text(json.dumps({"checks": checks[:2]}))
+    assert stage1_followup.read_native_cpu_checks(tmp_path) == checks[:2]
+    path.write_text(json.dumps({"checks": checks[1:]}))
+    assert stage1_followup.read_native_cpu_checks(tmp_path) == []
+    path.write_text(json.dumps({"checks": checks + ["/private/path"]}))
+    assert stage1_followup.read_native_cpu_checks(tmp_path) == []
+
+
+def test_stage1_native_cpu_probe_requires_verified_candidate(tmp_path):
+    result = stage1_followup.native_cpu_probe(tmp_path, tmp_path, {
+        "artifact_sha256": "a" * 64, "file": "fixture.whl",
+        "source_plan_matched": False, "build_identity_matched": False}, {})
+    assert result["status"] == "NATIVE_CPU_RUNTIME_REVIEW_REQUIRED"
+    assert not result["native_abi_qualified"] and not result["gpu_qualified"]
+    assert not result["checks_passed"]
+
+
+def test_stage1_graph_complete_requires_both_metadata_checks_and_exact_counts():
+    import copy
+    a = {"status": "ARTIFACT_IDENTITY_GRAPH_RESEARCH_ONLY", "unresolved": [],
+         "metadata_comparator_pass": True, "metadata_without_torch_triton_exception_pass": True,
+         "wheel_identity_count": 227, "distribution_count": 227}
+    b = {**a, "metadata_without_torch_triton_exception_pass": False}
+    graphs = {"torch_matched": a, "historical_simulated_exception": b}
+    assert stage1_followup.complete_research_graphs(graphs)
+    for field, value in (("metadata_comparator_pass", False), ("wheel_identity_count", 226),
+                         ("metadata_without_torch_triton_exception_pass", False),
+                         ("unresolved", [{"name": "fixture"}])):
+        candidate = copy.deepcopy(graphs)
+        candidate["torch_matched"][field] = value
+        assert not stage1_followup.complete_research_graphs(candidate)
+    assert not stage1_followup.complete_research_graphs({"torch_matched": a})
