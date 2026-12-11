@@ -162,12 +162,16 @@ def post(queries):
 
 
 def screen(queries, request=post, ecosystem="PyPI"):
-    require(ecosystem in ("PyPI", "Debian:13"), "unsupported advisory ecosystem")
+    require(ecosystem in ("PyPI", "Debian:13", "crates.io"), "unsupported advisory ecosystem")
     require(len(queries) <= MAX_QUERIES, "invalid advisory query count")
     if ecosystem == "Debian:13":
         require(all(re.fullmatch(r"[a-z0-9][a-z0-9+.-]{0,127}", name) and
                     re.fullmatch(r"[0-9][A-Za-z0-9.+:~\-]{0,127}", version)
                     for name, version in queries), "invalid Debian source identity")
+    if ecosystem == "crates.io":
+        require(all(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", name)
+                    and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.+-]{1,80})?", version)
+                    for name, version in queries), "invalid Rust crate identity")
     reports = {}
     keys = sorted(queries)
     for start in range(0, len(keys), BATCH):

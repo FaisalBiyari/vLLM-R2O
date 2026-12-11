@@ -150,7 +150,7 @@ def require_json_migration(roots, graph, meteor, env):
             "unresolved transitive JSON migration")
     require(meteor["name"] == "meteorjson" and meteor["version"] == METEOR_VERSION
             and meteor["artifact_sha256"] == METEOR_SHA and not meteor["selected_extras"]
-            and not closure.active_requirements(meteor["requires_dist"], [], env),
+            and not list(closure.active_requirements(meteor["requires_dist"], [], env)),
             "unexpected MeteorJSON candidate")
 
 
@@ -1127,6 +1127,72 @@ def orjson_source_inventory(source, revision):
             "dynamic_import_coverage_complete": False}
 
 
+METEOR_NATIVE_SOURCE_BLOBS = {
+    "Cargo.lock": "df832c7271037f20497c2f6c6cba69403d1f57fa",
+    "Cargo.toml": "38baf21ca19a2e9659d8a18b4ec7a88cb70126e1",
+    "build.rs": "000c967a7e15d2579050ea10a3adcf4f43a0d54a",
+    "include/yyjson/yyjson.c": "efbcb6d347c48b4eea5510d4a121298a22be9125",
+    "include/yyjson/yyjson.h": "c61483dc23f8f3ab216482b43a82ced294b6215c",
+}
+METEOR_LICENSE_BLOBS = {
+    "LICENSE-APACHE": "16fe87b06e802f094b3fbb0894b137bca2b16ef1",
+    "LICENSE-MIT": "31aa79387f27e730e33d871925e152e35e428031",
+    "LICENSE-MPL-2.0": "ee6256cdb62a765749a71aae3abea32884301cd1",
+}
+
+
+def meteor_crate_queries(raw):
+    import tomllib
+
+    data = tomllib.loads(raw.decode("utf-8"))
+    require(data["version"] == 4 and 1 <= len(data["package"]) <= 128,
+            "unexpected MeteorJSON Cargo lock")
+    queries, root = {}, 0
+    for row in data["package"]:
+        name, version = row["name"], row["version"]
+        if "source" not in row:
+            require(name == "meteorjson" and version == METEOR_VERSION, "unexpected local crate")
+            root += 1
+            continue
+        require(row["source"] == "registry+https://github.com/rust-lang/crates.io-index"
+                and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", name)
+                and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version)
+                and closure.require_sha(row.get("checksum")) and (name, version) not in queries,
+                "unreviewed Cargo registry identity")
+        queries[(name, version)] = [{"basis": "pinned_upstream_cargo_lock",
+                                     "registry_sha256": row["checksum"]}]
+    require(root == 1 and queries, "missing MeteorJSON crate inventory")
+    return queries
+
+
+def meteor_native_source_review(catalog):
+    files = {}
+    for name, expected in METEOR_NATIVE_SOURCE_BLOBS.items():
+        url = "https://raw.githubusercontent.com/trailofbits/meteorjson/" + METEOR_COMMIT + "/" + name
+        raw = catalog.request(url, {"raw.githubusercontent.com"}, 1024**2,
+                              "meteorjson", "application/octet-stream")
+        require(raw is not None and stage1.git_blob(raw) == expected,
+                "MeteorJSON native source differs from reviewed upstream")
+        files[name] = raw
+    queries = meteor_crate_queries(files["Cargo.lock"])
+    results = screen.screen(queries, ecosystem="crates.io")
+    require(b'#define YYJSON_VERSION_STRING "0.12.0"' in files["include/yyjson/yyjson.h"],
+            "unexpected embedded yyjson version")
+    return {"status": "PINNED_NATIVE_SOURCE_INVENTORY_RESEARCH_ONLY",
+            "source_commit": METEOR_COMMIT, "source_git_blobs": METEOR_NATIVE_SOURCE_BLOBS,
+            "crate_queries": len(results),
+            "completed": sum(r["status"] == "QUERIED" for r in results),
+            "crate_advisories": results,
+            "matches": [{"name": r["name"], "version": r["query_version"],
+                         "ids": r["advisory_ids"]} for r in results if r["advisory_ids"]],
+            "yyjson_declared_version": "0.12.0",
+            "yyjson_matches_orjson_3_13_0_vendored_source": True,
+            "yyjson_exact_upstream_release_match": False,
+            "yyjson_upstream_tag_commit": "8b4a38dc994a110abaec8a400615567bd996105f",
+            "native_binary_equivalence_verified": False,
+            "coverage": "source lock candidates only; vendored C and actual wheel build remain unqualified"}
+
+
 def orjson_research(graphs, source, revision, catalog, env, work):
     """Inspect the replacement without installing the rejected original."""
     report = {"status": "ORJSON_MIGRATION_REVIEW_REQUIRED", "approval": "NOT_APPROVED",
@@ -1160,6 +1226,12 @@ def orjson_research(graphs, source, revision, catalog, env, work):
                                if name in members and members[name].file_size <= 1024**2}
                 license_members = [name for name in members
                                    if ".dist-info/licenses/" in name]
+                license_matches = {}
+                for name, expected in METEOR_LICENSE_BLOBS.items():
+                    matches = [member for member in license_members if Path(member).name == name]
+                    license_matches[name] = (len(matches) == 1 and
+                                             members[matches[0]].file_size <= 1024**2 and
+                                             stage1.git_blob(z.read(members[matches[0]])) == expected)
             require(len(links["needed"]) > 0 and links["elf_count"] == 1
                     and not links["cuda_needed"], "unexpected MeteorJSON ELF inventory")
         finally:
@@ -1176,13 +1248,20 @@ def orjson_research(graphs, source, revision, catalog, env, work):
             "python_source_comparison": comparisons,
             "python_source_matched": provenance,
             "license_file_count": len(license_members),
+            "upstream_license_blob_matches": license_matches,
             "native_source_binary_equivalence_verified": False,
             "import_shim_approved": False, "runtime_qualified": False}
-        require(provenance and license_members and all(r["status"] == "QUERIED"
+        require(provenance and license_members and all(license_matches.values())
+                and all(r["status"] == "QUERIED"
                 and not r["advisory_ids"] for r in checks), "MeteorJSON provenance or advisory review blocked")
         for scope, graph in graphs.items():
             compiler = closure.MATCHED if scope == "torch_matched" else closure.HISTORICAL
             require_json_migration(closure.root_requirements(source, compiler), graph, row, env)
+        try:
+            report["native_source_review"] = meteor_native_source_review(catalog)
+        except ERRORS as exc:
+            report["native_source_review"] = {"status": "NATIVE_SOURCE_REVIEW_BLOCKED",
+                                              "error_kind": type(exc).__name__}
         meteor = row
         report["status"] = "SOURCE_MIGRATION_AND_WHEEL_IDENTITY_RESEARCH_PASS"
     except ERRORS as exc:

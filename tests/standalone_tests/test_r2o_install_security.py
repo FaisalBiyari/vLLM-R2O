@@ -592,5 +592,4 @@ if __name__ == "__main__":
 
 
 def test_security_json_migration_rejects_vulnerable_or_compat_distributions():
-    import r2o_install_lock
-    assert {"orjson", "meteorjson-orjson"} <= r2o_install_lock.FORBIDDEN
+    assert {"orjson", "meteorjson-orjson"} <= lock.FORBIDDEN

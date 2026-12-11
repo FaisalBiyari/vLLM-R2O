@@ -554,3 +554,33 @@ def test_stage1_migrated_runtime_has_no_direct_orjson_or_fastapi_shim():
                            for alias in node.names)
             if isinstance(node, ast.ImportFrom):
                 assert (node.module or "").split(".")[0] != "orjson"
+
+
+def test_stage1_meteor_crate_inventory_checks_exact_registry_and_checksum():
+    cargo = b'''version = 4
+[[package]]
+name = "meteorjson"
+version = "3.13.0"
+[[package]]
+name = "simdutf8"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+'''
+    result = stage1_followup.meteor_crate_queries(cargo)
+    assert list(result) == [("simdutf8", "0.1.5")]
+    with pytest.raises(ValueError, match="unreviewed Cargo"):
+        stage1_followup.meteor_crate_queries(cargo.replace(
+            b"registry+https://github.com/rust-lang/crates.io-index", b"git+https://example.invalid"))
+
+
+def test_stage1_rust_screen_uses_only_public_crate_identities():
+    from r2o_dependency_screen import screen
+    def request(payload):
+        assert payload == [{"package": {"ecosystem": "crates.io", "name": "simdutf8"},
+                            "version": "0.1.5"}]
+        return {"results": [{}]}
+    assert screen({("simdutf8", "0.1.5"): []}, request,
+                  ecosystem="crates.io")[0]["status"] == "QUERIED"
+    with pytest.raises(ValueError, match="invalid Rust crate identity"):
+        screen({("/private/path", "0.1.5"): []}, request, ecosystem="crates.io")
