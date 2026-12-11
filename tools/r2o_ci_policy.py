@@ -555,8 +555,31 @@ jobs:
   verify:
     if: github.ref == 'refs/heads/main' && github.event.repository.private == true
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
+      - name: Reclaim unused Android NDK capacity on disposable hosted image only
+        run: |
+          set -eu
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          test "$GITHUB_REF" = refs/heads/main
+          before="$(df -B1 --output=avail "$RUNNER_TEMP" | tail -n 1 | tr -d ' ')"
+          # The official ubuntu-24.04 image includes Android NDK toolchains.
+          # R2O's CPU/HIP guest never uses them. Only reclaim this fixed
+          # preinstalled directory, before checkout or candidate execution.
+          # Never prune Docker indiscriminately or remove user/host data.
+          if [ "$before" -lt 25769803776 ] &&
+             [ "${ANDROID_HOME:-}" = /usr/local/lib/android/sdk ] &&
+             [ -d /usr/local/lib/android/sdk/ndk ] &&
+             [ "$(realpath -e -- /usr/local/lib/android/sdk/ndk)" = /usr/local/lib/android/sdk/ndk ] &&
+             [ "$(stat -c %d -- /usr/local/lib/android/sdk/ndk)" = "$(stat -c %d -- "$RUNNER_TEMP")" ]; then
+            mounts="$(findmnt -rn -o TARGET)"
+            if ! printf '%s\n' "$mounts" | grep -Eq '^/usr/local/lib/android/sdk/ndk(/|$)'; then
+              sudo rm -rf --one-file-system -- /usr/local/lib/android/sdk/ndk
+            fi
+          fi
+          after="$(df -B1 --output=avail "$RUNNER_TEMP" | tail -n 1 | tr -d ' ')"
+          printf 'hosted_storage_before_bytes=%s\nhosted_storage_after_bytes=%s\n' "$before" "$after"
       - name: Select a private hosted-runner scratch volume
         run: |
           set -eu

@@ -719,3 +719,50 @@ native source/binary reproducibility or release qualification.
 Monitor the MeteorJSON security maintenance deadline of 2027-05-31.
 All other production requirements, tuned kernels and the absent
 approved production lock remain unchanged.
+
+
+## 16. Stage 1: actual setup and JSON CPU follow-up (2026-12-11)
+
+Hosted run 48820714236 at c93cd218037d07b491f4c530766800c8db7f5f5b
+passed 472 CPU regressions, exact tree reproduction and evidence export.
+Research run 48820714192 at that same revision completed; all 213 frozen
+archives were hash/sidecar verified, with 212 passing strict wheel policy.
+The malformed publisher DLPack wheel remains rejected.
+
+Both actual vLLM setup trials (setuptools 79.0.1 and 84.1.0) reached
+METADATA_WRITTEN after the source-only environment policy fix. The host
+reader rejected the output directory layout. The exact upstream
+setuptools v79.0.1 and v84.1.0 build_meta.py implementations explicitly
+invoke dist_info --keep-egg-info, then return the dist-info basename.
+The next reader verifies that backend receipt, the exact vLLM research
+identity, and at most the matching independently checked egg-info
+sibling. Unexpected outputs, path traversal and symlinks remain rejected.
+The earlier run did not complete the paired metadata comparison.
+
+MeteorJSON's exact 19-distribution isolated installation passed and all
+five behavioural checks passed, covering parsing, NumPy/numeric-key
+encoding, actual API and batch response functions, and HF3FS HTTP.
+The 28 Rust crate queries and exact yyjson upstream commit query completed
+without observed matches. The vendored yyjson.c/h match the orjson
+vendoring update 6a2d7a7d66dc3c5698625a7b334c40db459e46ae and orjson
+3.13.0 bd00937c5c46ab20eb5d7fe1cfc034b906c4578f; the upstream revision
+is 1ea2fb0710ceb2198c1044ab885483f228f76761 (not the 0.12.0 release
+tag). The exact upstream-versus-vendored comparison observed 4 additions
+and 199 removals in yyjson.c, and 72 removals in yyjson.h. The embedded
+MIT notice is present. Native source/binary equivalence, downstream
+patch security and the full serving stack remain unqualified.
+
+Both remediated research graphs still contain 227 distributions with
+226 wheel identities; DLPack is unresolved. All 234 PyPI identity and
+public comparator queries completed without observed matches; the
+research OS scan returned 2187 distinct IDs across 66/200 source versions
+and is not a deployment security approval. The native attempt was
+blocked by a 1170746321-byte disk shortfall. The hosted workflow now
+permits fixed-path, guarded reclamation of the unused preinstalled
+Android NDK directory, on the disposable runner before source checkout,
+as described in R2O_STAGE1_NATIVE_BUILD.md. This is a deliberate narrow
+exception to the previous no-preinstalled-toolchain-cleanup approach;
+it never applies on a user or self-hosted system. Native capacity,
+paired build and regenerated closures still require observed results.
+No dependency pin, release lock or runtime qualification has been
+approved by this follow-up.

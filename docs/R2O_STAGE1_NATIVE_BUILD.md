@@ -75,3 +75,29 @@ physical qualification still require later testing.
    dependency graphs are rebuilt with actual metadata, advisory/ABI
    review is complete and physical tests pass. Do not publish this
    wheel or change production pins based on this procedure.
+
+
+## Hosted CPU runner capacity (December 11, 2026)
+
+Run 48820714192 verified the same 21 native input archives but reached only
+12560457728 available bytes after acquisition, against the unchanged
+13731204049-byte requirement. The measured deficit was 1170746321 bytes.
+No native compiler ran. The earlier private scratch cleanup recovered
+substantial space but cannot guarantee a sufficiently large runner.
+
+The private main-only hosted workflow may now reclaim the preinstalled,
+unused Android NDK directory before checkout, only on the disposable
+GitHub-hosted ubuntu-24.04 image, when the runner's primary filesystem
+has less than 24 GiB available. It checks the documented Android SDK
+location, canonical path, filesystem identity and absence of mounts at
+or below the exact NDK path. It does not delete unrelated preinstalled
+tools, Docker images, repository files, or user data. This is not a
+command for a user workstation or self-hosted runner. The earlier
+private /mnt scratch selection remains available. The research process
+must still satisfy the measured per-arm disk budget after downloading
+the exact wheels and after provisioning the pinned OCI build image.
+A 60-minute workflow ceiling allows the two bounded sequential native
+trials without weakening individual subprocess timeouts. If capacity
+is still insufficient, use an authorized disposable CPU build guest
+with at least 24 GiB free before input acquisition and independently
+verify the actual free space. Do not lower the fail-closed budget.

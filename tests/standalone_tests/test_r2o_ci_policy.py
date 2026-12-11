@@ -263,6 +263,12 @@ class PolicyTests(unittest.TestCase):
             ("sha256sum --check --status", "true"),
             ("artifacts/16382421032/zip", "artifacts/1/zip"),
             ("retention-days: 30", "retention-days: 90"),
+            ('test "$RUNNER_ENVIRONMENT" = github-hosted', "true"),
+            ('test "$GITHUB_REF" = refs/heads/main', "true"),
+            ("--one-file-system -- /usr/local/lib/android/sdk/ndk",
+             "--one-file-system -- /usr/local/lib/android/sdk"),
+            ("realpath -e -- /usr/local/lib/android/sdk/ndk", "echo /usr/local/lib/android/sdk/ndk"),
+            ("timeout-minutes: 60", "timeout-minutes: 360"),
         ):
             with self.subTest(old=old):
                 self.assertIn(old, RESEARCH_ARCHIVES_WORKFLOW)
