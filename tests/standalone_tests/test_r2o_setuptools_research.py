@@ -615,3 +615,17 @@ def test_stage1_json_install_diagnostic_only_fixed_categories(tmp_path):
     path.write_text(json.dumps({"categories": ["/private/path"],
                                 "python_version": "/private/path"}))
     assert stage1_followup.read_json_install_diagnostic(tmp_path) == {}
+
+
+def test_stage1_json_exact_expected_identity_parser():
+    ns = {"__name__": "fixture"}
+    exec(stage1_followup.JSON_INSTALL, ns)
+    parse = ns["expected_identities"]
+    suffix = " --hash=sha256:" + "a" * 64
+    assert parse(["fixture[extra,other-extra]==1.2" + suffix,
+                  "meteorjson==3.13.0" + suffix]) == {
+        "fixture": "1.2", "meteorjson": "3.13.0"}
+    with pytest.raises(AssertionError):
+        parse(["fixture==1.2" + suffix, "fixture==2.0" + suffix])
+    with pytest.raises(AssertionError):
+        parse(["fixture==1.2"])

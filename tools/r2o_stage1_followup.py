@@ -1316,6 +1316,17 @@ def classify_failure(text):
     return [name for name, pattern in checks if re.search(pattern, text, re.I)] or ["OTHER"]
 
 
+def expected_identities(lines):
+    expected = {}
+    for line in lines:
+        match = re.fullmatch(r"([a-z0-9-]+)(?:\[[a-z0-9_.,-]+\])?=="
+                             r"([^ ]+) --hash=sha256:[0-9a-f]{64}", line)
+        assert match is not None
+        assert match[1] not in expected
+        expected[match[1]] = match[2]
+    return expected
+
+
 def main():
     assert os.getuid() != 0
     assert os.readlink("/proc/self/ns/net") != sys.argv[1]
@@ -1338,13 +1349,8 @@ def main():
             "utf-8", errors="replace")
         report["categories"] = classify_failure(text)
     else:
-        expected = {}
-        for line in Path("/inputs/requirements.txt").read_text().splitlines():
-            match = re.fullmatch(r"([a-z0-9-]+)(?:\\[[a-z0-9_.,-]+\\])?=="
-                                 r"([^ ]+) --hash=sha256:[0-9a-f]{64}", line)
-            assert match is not None
-            assert match[1] not in expected
-            expected[match[1]] = match[2]
+        expected = expected_identities(
+            Path("/inputs/requirements.txt").read_text().splitlines())
         observed = {}
         for dist in md.distributions(path=["/work/site"]):
             name = re.sub(r"[-_.]+", "-", dist.metadata["Name"]).lower()
@@ -1374,7 +1380,7 @@ def read_json_install_diagnostic(writable):
             if type(raw.get(flag)) is bool:
                 result[flag] = raw[flag]
         if isinstance(raw.get("python_version"), str) and re.fullmatch(
-                r"3\\.12\\.[0-9]{1,3}", raw["python_version"]):
+                r"3\.12\.[0-9]{1,3}", raw["python_version"]):
             result["python_version"] = raw["python_version"]
         if isinstance(raw.get("categories"), list) and all(
                 category in JSON_INSTALL_CATEGORIES for category in raw["categories"]):

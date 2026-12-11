@@ -12,6 +12,15 @@ on:
       - 'tools/r2o_stage1_cpu.py'
       - 'tools/r2o_stage1_native.py'
       - 'tools/r2o_stage1_followup.py'
+      - 'setup.py'
+      - 'pyproject.toml'
+      - 'vllm/envs.py'
+      - 'vllm/r2o_env.py'
+      - 'requirements/common.txt'
+      - 'requirements/rocm.txt'
+      - 'vllm/entrypoints/serve/utils/api_utils.py'
+      - 'vllm/entrypoints/launchers/run_batch.py'
+      - 'vllm/distributed/kv_transfer/kv_connector/v1/hf3fs/hf3fs_metadata_server.py'
 
 permissions:
   contents: read
