@@ -320,7 +320,10 @@ except BaseException as exc:
 phase("ACTUAL_SETUP_METADATA")
 try:
     result = build_meta.prepare_metadata_for_build_wheel("/work/out")
-    assert (Path("/work/out") / result / "METADATA").is_file()
+    assert result == "vllm-0.0.0+r2o.metadata.research.dist-info"
+    metadata = Path("/work/out") / result / "METADATA"
+    assert metadata.is_file() and not metadata.is_symlink()
+    Path("/work/backend-result.json").write_text(json.dumps({"dist_info": result}))
 except BaseException as exc:
     capture_failure(exc)
     raise
@@ -383,25 +386,52 @@ def read_import_diagnostic(writable):
         return {}
 
 
-def read_metadata_output(writable):
-    out = writable / "out"
-    require(out.is_dir() and not out.is_symlink(), "invalid metadata output directory")
-    dirs = list(out.iterdir())
-    require(len(dirs) == 1 and dirs[0].is_dir() and not dirs[0].is_symlink()
-            and dirs[0].name.endswith(".dist-info"), "ambiguous metadata output")
-    path = dirs[0] / "METADATA"
+def read_metadata_message(path):
     require(path.is_file() and not path.is_symlink() and
             0 < path.stat().st_size <= inventory.MAX_METADATA, "invalid build metadata")
     raw = path.read_bytes()
     message = BytesParser().parsebytes(raw)
     require(not message.defects and message.get_all("Name") == ["vllm"] and
             message.get_all("Version") == [METADATA_VERSION], "unexpected actual metadata identity")
+    return raw, message
+
+
+def read_metadata_output(writable):
+    """Use the backend's exact PEP 517 return value, not a directory count.
+
+    Both reviewed setuptools backends use dist_info --keep-egg-info and
+    intentionally retain an egg-info sibling. Permit only that reviewed
+    layout, independently validate its identity, and reject aliases,
+    symlinks, unexpected entries or multiple dist-info directories.
+    """
+    out = writable / "out"
+    require(out.is_dir() and not out.is_symlink(), "invalid metadata output directory")
+    expected = "vllm-" + METADATA_VERSION + ".dist-info"
+    receipt = writable / "backend-result.json"
+    require(receipt.is_file() and not receipt.is_symlink() and
+            0 < receipt.stat().st_size <= 1024, "invalid metadata backend receipt")
+    data = json.loads(receipt.read_text(), object_pairs_hook=closure.lock.unique_object)
+    require(data == {"dist_info": expected}, "invalid metadata backend receipt")
+    siblings = {"vllm.egg-info", "vllm-" + METADATA_VERSION + ".egg-info"}
+    entries = list(out.iterdir())
+    require(1 <= len(entries) <= 2 and all(
+        p.is_dir() and not p.is_symlink() and
+        (p.name == expected or p.name in siblings) for p in entries)
+        and any(p.name == expected for p in entries), "ambiguous metadata output")
+    for p in entries:
+        if p.name in siblings:
+            read_metadata_message(p / "PKG-INFO")
+    raw, message = read_metadata_message(out / expected / "METADATA")
+    require(len(message.get_all("Requires-Python", [])) <= 1,
+            "invalid build metadata")
     return {"name": "vllm", "version": METADATA_VERSION,
             "requires_dist": inventory.metadata_requirements(message),
             "provides_extra": sorted(canonicalize_name(v)
                                      for v in message.get_all("Provides-Extra", [])),
             "requires_python": message.get("Requires-Python"),
-            "raw_metadata_sha256": hashlib.sha256(raw).hexdigest()}
+            "raw_metadata_sha256": hashlib.sha256(raw).hexdigest(),
+            "backend_return_verified": True,
+            "retained_egg_info_observed": len(entries) == 2}
 
 
 def disk_requirement(expanded, largest, sdk_expansion=0):
@@ -582,6 +612,7 @@ def safe_build_error(exc):
         "metadata build input expansion limit", "wheel identity mismatch",
         "strict wheel or sidecar validation failed", "wheel metadata differs from graph",
         "ambiguous metadata output", "invalid metadata output directory",
+        "invalid metadata backend receipt",
         "invalid build metadata", "unexpected actual metadata identity",
         "native recipe plan changed", "native build input budget",
         "native build archive identity changed", "native build archive expansion limit",

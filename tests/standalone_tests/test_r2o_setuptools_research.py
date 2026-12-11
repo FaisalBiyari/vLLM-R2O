@@ -706,3 +706,60 @@ def test_stage1_native_disk_rechecked_after_guest_provisioning(tmp_path, monkeyp
     assert row is None
     assert report["status"] == "NATIVE_BUILD_DISK_BUDGET_BLOCKED"
     assert report["additional_free_bytes_required"] == 10
+
+
+def stage1_metadata_fixture(tmp_path, egg_info=True):
+    import json
+    version = stage1_followup.METADATA_VERSION
+    out = tmp_path / "out"
+    out.mkdir()
+    dist = out / ("vllm-" + version + ".dist-info")
+    dist.mkdir()
+    metadata = ("Metadata-Version: 2.1\nName: vllm\nVersion: " + version +
+                "\nRequires-Python: >=3.12\nRequires-Dist: packaging>=24.2\n\n")
+    (dist / "METADATA").write_text(metadata)
+    (tmp_path / "backend-result.json").write_text(json.dumps({"dist_info": dist.name}))
+    if egg_info:
+        egg = out / "vllm.egg-info"
+        egg.mkdir()
+        (egg / "PKG-INFO").write_text(metadata)
+    return out, dist
+
+
+@pytest.mark.parametrize("egg_info", [True, False])
+def test_stage1_metadata_accepts_backend_receipt_and_reviewed_egg_sibling(tmp_path, egg_info):
+    stage1_metadata_fixture(tmp_path, egg_info)
+    report = stage1_followup.read_metadata_output(tmp_path)
+    assert report["backend_return_verified"]
+    assert report["retained_egg_info_observed"] is egg_info
+    assert report["name"] == "vllm" and report["version"] == stage1_followup.METADATA_VERSION
+    assert report["requires_python"] == ">=3.12"
+
+
+@pytest.mark.parametrize("unexpected", ["other.egg-info", "other-1.dist-info", "private"])
+def test_stage1_metadata_rejects_unexpected_siblings(tmp_path, unexpected):
+    out, _ = stage1_metadata_fixture(tmp_path, False)
+    (out / unexpected).mkdir()
+    with pytest.raises(ValueError, match="ambiguous metadata output"):
+        stage1_followup.read_metadata_output(tmp_path)
+
+
+def test_stage1_metadata_rejects_backend_path_traversal_and_symlink(tmp_path):
+    import json
+    out, dist = stage1_metadata_fixture(tmp_path, False)
+    receipt = tmp_path / "backend-result.json"
+    receipt.write_text(json.dumps({"dist_info": "../" + dist.name}))
+    with pytest.raises(ValueError, match="invalid metadata backend receipt"):
+        stage1_followup.read_metadata_output(tmp_path)
+    receipt.write_text(json.dumps({"dist_info": dist.name}))
+    (out / "vllm.egg-info").symlink_to(dist, target_is_directory=True)
+    with pytest.raises(ValueError, match="ambiguous metadata output"):
+        stage1_followup.read_metadata_output(tmp_path)
+
+
+def test_stage1_metadata_rejects_mismatched_egg_info(tmp_path):
+    out, _ = stage1_metadata_fixture(tmp_path)
+    pkg = out / "vllm.egg-info" / "PKG-INFO"
+    pkg.write_text(pkg.read_text().replace("Name: vllm", "Name: other"))
+    with pytest.raises(ValueError, match="unexpected actual metadata identity"):
+        stage1_followup.read_metadata_output(tmp_path)
