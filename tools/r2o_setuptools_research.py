@@ -178,7 +178,7 @@ def candidate(catalog, graphs, version, source, env, work):
     for scope, original in graphs.items():
         graph = {**original, "setuptools": row}
         compiler = closure.MATCHED if scope == "torch_matched" else closure.HISTORICAL
-        roots = closure.root_requirements(source, compiler)
+        roots = closure.frozen_root_requirements(source, compiler)
         scenarios[scope] = validate_substitution(graph, roots, version,
                                                  scope != "torch_matched", env)
     return {"version": version, "status": "RESEARCH_ONLY", "file": row["file"],

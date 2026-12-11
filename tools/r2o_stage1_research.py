@@ -175,7 +175,7 @@ def ext_candidate(row, frozen, graphs, source, catalog, env, work):
         for scope, graph in graphs.items():
             compiler = closure.MATCHED if scope == "torch_matched" else closure.HISTORICAL
             report["scenarios"][scope] = graph_check(
-                {**graph, EXT: enriched}, closure.root_requirements(source, compiler), scope)
+                {**graph, EXT: enriched}, closure.frozen_root_requirements(source, compiler), scope)
         report["status"] = ("CUDA_LINKAGE_BLOCKER"
                             if report["native_links"]["cuda_needed"]
                             else "REVIEW_REQUIRED_NOT_APPROVED")
@@ -198,7 +198,7 @@ def tile_candidate(row, graphs, source, catalog, env):
         result["scenarios"] = {}
         for scope, graph in graphs.items():
             compiler = closure.MATCHED if scope == "torch_matched" else closure.HISTORICAL
-            roots = substitute_tile_root(closure.root_requirements(source, compiler),
+            roots = substitute_tile_root(closure.frozen_root_requirements(source, compiler),
                                          row["version"])
             updated = {**graph, TILE: candidate}
             result["scenarios"][scope] = {

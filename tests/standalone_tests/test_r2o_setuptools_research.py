@@ -479,3 +479,34 @@ def test_stage1_disk_budget_uses_one_arm_and_measured_sdk_scratch():
     assert stage1_followup.disk_requirement(4 * gib, 2 * gib, 3 * gib) == 8 * gib
     with pytest.raises(ValueError, match="invalid storage budget"):
         stage1_followup.disk_requirement(1, 2)
+
+
+def test_stage1_frozen_json_root_is_distinct_from_current_migration(monkeypatch):
+    reqs = [Requirement("meteorjson>=3.13.0,<4"), Requirement("torch")]
+    monkeypatch.setattr(mod.closure, "root_requirements", lambda *_: reqs)
+    actual = mod.closure.frozen_root_requirements(None, None)
+    assert [str(r) for r in actual] == ["orjson>=3.11.6", "torch"]
+    assert str(reqs[0]) == "meteorjson<4,>=3.13.0"
+    monkeypatch.setattr(mod.closure, "root_requirements",
+                        lambda *_: [Requirement("meteorjson[orjson]>=3.13.0,<4")])
+    with pytest.raises(ValueError, match="unexpected migrated JSON root"):
+        mod.closure.frozen_root_requirements(None, None)
+
+
+def test_stage1_json_migration_does_not_allow_transitive_shim():
+    env = mod.closure.default_environment()
+    old = {"name": "orjson", "selected_extras": [], "requires_dist": []}
+    meteor = {"name": "meteorjson", "version": stage1_followup.METEOR_VERSION,
+              "artifact_sha256": stage1_followup.METEOR_SHA,
+              "selected_extras": [], "requires_dist": []}
+    roots = [Requirement("meteorjson>=3.13.0,<4")]
+    stage1_followup.require_json_migration(roots, {"orjson": old}, meteor, env)
+    with pytest.raises(ValueError, match="unexpected current JSON requirement"):
+        stage1_followup.require_json_migration(
+            [Requirement("meteorjson[orjson]>=3.13.0,<4")], {"orjson": old}, meteor, env)
+    transitive = {"name": "parent", "selected_extras": [],
+                  "requires_dist": [{"name": "orjson", "specifier": ">=3.11.6",
+                                     "extras": [], "marker": None}]}
+    with pytest.raises(ValueError, match="unresolved transitive JSON migration"):
+        stage1_followup.require_json_migration(
+            roots, {"orjson": old, "parent": transitive}, meteor, env)

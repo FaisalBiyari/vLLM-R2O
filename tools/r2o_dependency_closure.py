@@ -475,6 +475,22 @@ def root_requirements(source, compiler):
     return roots
 
 
+def frozen_root_requirements(source, compiler):
+    """Recreate only the historical JSON root for the pinned pre-migration graph.
+
+    The publisher resolver and final research graph must use current roots.
+    """
+    roots = root_requirements(source, compiler)
+    selected = [r for r in roots if identifier(r)[0] == "meteorjson"]
+    if not selected:
+        return roots
+    if (len(selected) != 1 or str(selected[0].specifier) != "<4,>=3.13.0"
+            or selected[0].url or selected[0].extras or selected[0].marker
+            or any(identifier(r)[0] == "orjson" for r in roots)):
+        raise ValueError("unexpected migrated JSON root")
+    return [Requirement("orjson>=3.11.6") if r is selected[0] else r for r in roots]
+
+
 def resolve(catalog, fixed, roots, simulate):
     provider = Provider(catalog, fixed, simulate)
     roots = [r for r in roots if not r.marker or r.marker.evaluate(

@@ -28,6 +28,11 @@ import r2o_stage1_research as stage1
 require = stage1.require
 ERRORS = stage1.ERRORS + (AttributeError,)
 FFI_SHA = native.FFI_SHA
+METEOR_VERSION = "3.13.0"
+METEOR_SHA = "2cebda4463266ab9fa4cb7d6131412c4d3f3e99575a324b26e14648a8c7f196d"
+METEOR_COMMIT = "bdfa9aea7d3fc5b83f776465f6f19f447631c641"
+METEOR_BLOBS = {"meteorjson/__init__.py": "e083f7e3e0483429630706554d67f30015eccd11",
+                "meteorjson/__init__.pyi": "9804cee53a5248f62bba23d7c3d07a151c701ff4"}
 MAX_INPUT_BYTES = 4 * 1024**3
 MAX_EXPANDED = 10 * 1024**3
 METADATA_VERSION = "0.0.0+r2o.metadata.research"
@@ -78,7 +83,8 @@ def selector_row(original, wheel):
     return result
 
 
-def research_graphs(graphs, source, env, replacements, selector=None, dlpack=None):
+def research_graphs(graphs, source, env, replacements, selector=None, dlpack=None,
+                    meteor=None):
     """Retain unresolved items explicitly, never manufacture wheel identity."""
     selected = {}
     reports = {}
@@ -94,7 +100,15 @@ def research_graphs(graphs, source, env, replacements, selector=None, dlpack=Non
         else:
             graph[stage1.EXT] = dlpack
         compiler = closure.MATCHED if scope == "torch_matched" else closure.HISTORICAL
-        roots = patched_roots(closure.root_requirements(source, compiler), env)
+        if meteor is not None:
+            roots = patched_roots(closure.root_requirements(source, compiler), env)
+            require_json_migration(roots, graph, meteor, env)
+            graph.pop("orjson")
+            graph["meteorjson"] = meteor
+        else:
+            roots = patched_roots(closure.frozen_root_requirements(source, compiler), env)
+            if "orjson" in graph:
+                unresolved["orjson"] = "DISCLOSED_UNPATCHED_PACKAGE_EXCLUDED"
         if dlpack is not None:
             roots.append(Requirement(stage1.EXT + "==" + native.VERSION))
         # If unresolved, check the known source/original metadata solely as
@@ -117,10 +131,27 @@ def research_graphs(graphs, source, env, replacements, selector=None, dlpack=Non
             "simulated_torch_triton_exception": scope != "torch_matched",
             "research_root_requirements": [str(r) for r in roots],
             "production_requirements_changed": False,
+            "current_json_root_compared": meteor is not None,
+            "json_migration_research_only": meteor is not None,
             "known_security_blockers": ["orjson_unpatched_disclosure_2026_12_10"]
             if "orjson" in graph else []}
         selected[scope] = graph
     return selected, reports
+
+
+def require_json_migration(roots, graph, meteor, env):
+    selected = [r for r in roots if closure.identifier(r)[0] == "meteorjson"]
+    require(len(selected) == 1 and str(selected[0].specifier) == "<4,>=3.13.0"
+            and not selected[0].url and not selected[0].extras and not selected[0].marker
+            and not any(closure.identifier(r)[0] == "orjson" for r in roots),
+            "unexpected current JSON requirement")
+    require("orjson" in graph and "meteorjson" not in graph and
+            "meteorjson-orjson" not in graph and not stage1.incoming(graph, "orjson", env),
+            "unresolved transitive JSON migration")
+    require(meteor["name"] == "meteorjson" and meteor["version"] == METEOR_VERSION
+            and meteor["artifact_sha256"] == METEOR_SHA and not meteor["selected_extras"]
+            and not closure.active_requirements(meteor["requires_dist"], [], env),
+            "unexpected MeteorJSON candidate")
 
 
 def build_input_rows(graph, roots, env):
@@ -992,8 +1023,8 @@ def orjson_source_inventory(source, revision):
 
     require(re.fullmatch(r"[0-9a-f]{40}", revision), "invalid source revision")
     proc = subprocess.run(
-        ["git", "-C", str(source), "grep", "-I", "-l", "-w", "orjson",
-         revision, "--", "vllm", "tests", "requirements", "pyproject.toml", "setup.py"],
+        ["git", "-C", str(source), "grep", "-I", "-l", "-w", "-e", "orjson",
+         "-e", "ORJSONResponse", revision, "--", "vllm", "tests", "requirements", "pyproject.toml", "setup.py"],
         capture_output=True, timeout=60, check=False)
     require(proc.returncode in (0, 1) and len(proc.stdout) <= 1024**2,
             "orjson source inventory blocked")
@@ -1018,8 +1049,16 @@ def orjson_source_inventory(source, revision):
                     for alias in node.names):
                 lines.add(node.lineno)
             elif isinstance(node, ast.ImportFrom) and node.module and (
-                    node.module == "orjson" or node.module.startswith("orjson.")):
+                    node.module == "orjson" or node.module.startswith("orjson.")
+                    or any(alias.name == "ORJSONResponse" for alias in node.names)):
                 lines.add(node.lineno)
+            elif isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant):
+                first = node.args[0].value
+                if isinstance(first, str) and first.split(".")[0] == "orjson":
+                    fn = node.func
+                    if ((isinstance(fn, ast.Name) and fn.id == "__import__")
+                            or (isinstance(fn, ast.Attribute) and fn.attr == "import_module")):
+                        lines.add(node.lineno)
         if lines:
             imports.append({"path": path, "import_lines": sorted(lines)})
     require(len(paths) <= 1024, "orjson source inventory over budget")
@@ -1030,47 +1069,73 @@ def orjson_source_inventory(source, revision):
 
 
 def orjson_research(graphs, source, revision, catalog, env, work):
-    """Investigate the newly disclosed unpatched package, never execute it."""
-    report = {"status": "ORJSON_RELEASE_BLOCKER", "approval": "NOT_APPROVED",
+    """Inspect the replacement without installing the rejected original."""
+    report = {"status": "ORJSON_MIGRATION_REVIEW_REQUIRED", "approval": "NOT_APPROVED",
               "disclosure_date": "2026-12-10",
               "observed_advisories": ["PYSEC-2026-4403", "PYSEC-2026-4404",
                                       "PYSEC-2026-4405", "PYSEC-2026-4406"],
-              "upstream_patch_verified": False, "downgrade_approved": False,
-              "known_affected_versions_present": True, "arms": {}}
+              "known_affected_frozen_version": True, "arms": {}}
+    meteor = None
     for scope, graph in graphs.items():
         compiler = closure.MATCHED if scope == "torch_matched" else closure.HISTORICAL
         roots = closure.root_requirements(source, compiler)
         report["arms"][scope] = {
-            "orjson_version": graph["orjson"]["version"],
-            "root_requirements": [str(r) for r in roots if closure.identifier(r)[0] == "orjson"],
+            "frozen_orjson_version": graph["orjson"]["version"],
+            "current_json_roots": [str(r) for r in roots
+                                  if closure.identifier(r)[0] in ("orjson", "meteorjson")],
             "active_incoming_requirements": stage1.incoming(graph, "orjson", env)}
     try:
         report["source_inventory"] = orjson_source_inventory(source, revision)
-    except ERRORS as exc:
-        report["source_inventory"] = {"status": "SOURCE_INVENTORY_BLOCKED",
-                                      "error_kind": type(exc).__name__}
-    try:
-        row = cpu.exact_candidate(catalog, "meteorjson", "3.13.0")
+        require(report["source_inventory"]["runtime_import_file_count"] == 0,
+                "unresolved active orjson runtime imports")
+        row = cpu.exact_candidate(catalog, "meteorjson", METEOR_VERSION)
+        require(row["artifact_sha256"] == METEOR_SHA, "MeteorJSON publisher digest changed")
         path = setuptools_research.get_archive(row, work)
         try:
             cpu.verify_wheel(row, path)
             links = stage1.native_links(path, work)
+            with zipfile.ZipFile(path) as z:
+                _, members = closure.lock.archive_inventory(z)
+                comparisons = {name: stage1.git_blob(z.read(members[name])) == expected
+                               for name, expected in METEOR_BLOBS.items()
+                               if name in members and members[name].file_size <= 1024**2}
+                license_members = [name for name in members
+                                   if ".dist-info/licenses/" in name]
+            require(len(links["needed"]) > 0 and links["elf_count"] == 1
+                    and not links["cuda_needed"], "unexpected MeteorJSON ELF inventory")
         finally:
             path.unlink(missing_ok=True)
-        checks = screen.screen({("meteorjson", "3.13.0"): [
-            {"basis": "public_migration_comparator_only"}]})
+        checks = screen.screen({("meteorjson", METEOR_VERSION): [
+            {"basis": "exact_public_migration_candidate"}]})
+        provenance = len(comparisons) == len(METEOR_BLOBS) and all(comparisons.values())
         report["migration_candidate"] = {
             "name": row["name"], "version": row["version"], "file": row["file"],
             "artifact_sha256": row["artifact_sha256"], "strict_wheel_verified": True,
             "requires_dist": row["requires_dist"], "provides_extra": row["provides_extra"],
             "native_links": links, "advisories": checks,
-            "upstream_source_provenance_reviewed": False,
-            "satisfies_orjson_distribution_requirement": False,
+            "upstream_source_commit": METEOR_COMMIT,
+            "python_source_comparison": comparisons,
+            "python_source_matched": provenance,
+            "license_file_count": len(license_members),
+            "native_source_binary_equivalence_verified": False,
             "import_shim_approved": False, "runtime_qualified": False}
+        require(provenance and license_members and all(r["status"] == "QUERIED"
+                and not r["advisory_ids"] for r in checks), "MeteorJSON provenance or advisory review blocked")
+        for scope, graph in graphs.items():
+            compiler = closure.MATCHED if scope == "torch_matched" else closure.HISTORICAL
+            require_json_migration(closure.root_requirements(source, compiler), graph, row, env)
+        meteor = row
+        report["status"] = "SOURCE_MIGRATION_AND_WHEEL_IDENTITY_RESEARCH_PASS"
     except ERRORS as exc:
-        report["migration_candidate"] = {"status": "MIGRATION_RESEARCH_BLOCKED",
-                                         "error_kind": type(exc).__name__}
-    return report
+        report["error_kind"] = type(exc).__name__
+        if str(exc) in ("unresolved active orjson runtime imports",
+                        "MeteorJSON publisher digest changed",
+                        "unexpected MeteorJSON ELF inventory",
+                        "MeteorJSON provenance or advisory review blocked",
+                        "unexpected current JSON requirement", "unresolved transitive JSON migration",
+                        "unexpected MeteorJSON candidate"):
+            report["reason"] = str(exc)
+    return report, meteor
 
 
 def run_followup(graphs, source, revision, catalog, env, work, selector_path=None):
@@ -1085,14 +1150,17 @@ def run_followup(graphs, source, revision, catalog, env, work, selector_path=Non
     patched = verify_alternative(catalog, "setuptools", cpu.PATCHED, cpu.PATCHED_SHA, work)
     ffi = verify_alternative(catalog, stage1.FFI, native.FFI, FFI_SHA, work)
     built = selector_row(graphs["torch_matched"]["rocm"], selector_path) if selector_path else None
-    selected, reports = research_graphs(graphs, source, env,
-                                        {"setuptools": patched, stage1.FFI: ffi}, built)
-    result["closures"] = reports
+    meteor = None
     try:
-        result["orjson_remediation"] = orjson_research(graphs, source, revision, catalog, env, work)
+        result["orjson_remediation"], meteor = orjson_research(
+            graphs, source, revision, catalog, env, work)
     except ERRORS as exc:
-        result["orjson_remediation"] = {"status": "ORJSON_RELEASE_BLOCKER",
+        result["orjson_remediation"] = {"status": "ORJSON_MIGRATION_REVIEW_REQUIRED",
                                         "error_kind": type(exc).__name__}
+    selected, reports = research_graphs(graphs, source, env,
+                                        {"setuptools": patched, stage1.FFI: ffi}, built,
+                                        meteor=meteor)
+    result["closures"] = reports
     try:
         result["full_vllm_build_inputs"] = native_build_manifest(
             selected["torch_matched"], env, built is not None, full=True)
@@ -1114,7 +1182,7 @@ def run_followup(graphs, source, revision, catalog, env, work, selector_path=Non
             result["native_build_inputs"], result["native_source_recipe"], selector_path, work)
         if derivative is not None:
             selected, reports = research_graphs(graphs, source, env,
-                {"setuptools": patched, stage1.FFI: ffi}, built, derivative)
+                {"setuptools": patched, stage1.FFI: ffi}, built, derivative, meteor=meteor)
             result["closures"] = reports
     except ERRORS as exc:
         result["native_compile"] = {"status": "NATIVE_BUILD_REVIEW_BLOCKED",

@@ -211,7 +211,7 @@ def ffi_matrix(graphs, source, catalog, env, work):
             checks = {}
             for scope, graph in graphs.items():
                 compiler = closure.MATCHED if scope == "torch_matched" else closure.HISTORICAL
-                roots = closure.root_requirements(source, compiler)
+                roots = closure.frozen_root_requirements(source, compiler)
                 roots = substitute_root(roots, TILE, "0.1.10", tile_version)
                 roots = substitute_root(roots, FFI, "0.1.11", ffi_version)
                 selected = {**graph, TILE: tile, FFI: row}
@@ -781,7 +781,7 @@ def selector_research(graphs, source, catalog, env, work, retain=None):
         for scope, original in graphs.items():
             compiler = closure.MATCHED if scope == "torch_matched" else closure.HISTORICAL
             checks[scope] = stage1.graph_check({**original, "rocm": built},
-                                               closure.root_requirements(source, compiler), scope)
+                                               closure.frozen_root_requirements(source, compiler), scope)
         builds.append({**evidence, "status": "SELECTOR_RESEARCH_WHEEL_BUILT",
                        "wheel_sha256": archives.sha(wheel), "filename": wheel.name,
                        "metadata_equal_to_source": all(details[k] == row[k] for k in archives.FIELDS),
