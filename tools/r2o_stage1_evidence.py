@@ -256,6 +256,39 @@ def check_graphs(report, frozen, source, env):
     return result
 
 
+def check_actual_metadata_edges(metadata, graph, env):
+    """Validate the real vLLM output, not only the simulated source roots.
+
+    The current source has exactly two active setuptools caps and the
+    old FFI pin in its runtime metadata. Report them explicitly rather
+    than assuming a metadata-generation pass permits the new versions.
+    Optional vLLM extras are outside this default-serving comparison.
+    """
+    from collections import Counter
+
+    blockers = Counter()
+    for req in closure.active_requirements(metadata["requires_dist"], [], env):
+        name, extras = closure.identifier(req)
+        require(name in graph and set(extras) <= set(graph[name]["provides_extra"])
+                and set(extras) <= set(graph[name]["selected_extras"]),
+                "actual metadata dependency or extra absent from graph")
+        version = graph[name]["version"]
+        if not req.specifier.contains(version, prereleases=True):
+            blockers[(name, str(req.specifier), version)] += 1
+    expected = Counter({
+        ("setuptools", "<80.0.0,>=78.1.1", cpu.PATCHED): 1,
+        ("setuptools", "<81.0.0,>=78.1.1", cpu.PATCHED): 1,
+        (stage1.FFI, "==0.1.11", native.FFI): 1,
+    })
+    require(blockers == expected, "unexpected actual metadata conflict")
+    return {"status": "EXACT_RUNTIME_PIN_MIGRATIONS_REQUIRED",
+            "current_metadata_compatible": False,
+            "default_runtime_edges_checked": True, "optional_extras_qualified": False,
+            "conflicts": [{"name": name, "requirement": spec, "candidate_version": version,
+                           "occurrences": count}
+                          for (name, spec, version), count in sorted(blockers.items())]}
+
+
 def check_advisories(report, graphs, frozen):
     # A private local derivative is never sent to a public service. The
     # upstream extension version remains an explicitly limited comparator.
@@ -296,14 +329,22 @@ def evaluate(reports, frozen, frozen_sha, source, env):
     gate("native_pair", lambda: check_native(f))
     gate("json_behavior_and_source", lambda: check_json(f, source))
     graphs = gate("independent_graph_walk", lambda: check_graphs(f, frozen, source, env))
+    migrations = None
     if graphs is None:
         gates["advisory_inventory"] = "BLOCKED"
+        gates["actual_metadata_edges"] = "BLOCKED"
     else:
         gate("advisory_inventory", lambda: check_advisories(f, graphs, frozen))
+        if gates["setuptools_metadata_pair"] == "CONSISTENT":
+            migrations = gate("actual_metadata_edges", lambda: check_actual_metadata_edges(
+                f["actual_vllm_metadata"]["results"][0]["metadata"], graphs[SCOPES[0]], env))
+        else:
+            gates["actual_metadata_edges"] = "BLOCKED"
     passed = all(v == "CONSISTENT" for v in gates.values())
     return {"schema": 1, "status": "STAGE1_REPORT_CONSISTENCY_PASS_NOT_APPROVED" if passed
             else "STAGE1_REPORT_CONSISTENCY_BLOCKED", "approval": "NOT_APPROVED",
-            "gates": gates, "wheel_bytes_reverified": False,
+            "gates": gates, "required_runtime_pin_migrations": migrations,
+            "wheel_bytes_reverified": False,
             "production_lock_created": False, "production_pins_changed": False,
             "native_abi_qualified": False, "gpu_qualified": False,
             "deployment_security_qualified": False}

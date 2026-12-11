@@ -648,6 +648,75 @@ jobs:
 '''
 
 
+STAGE1_EVIDENCE_CONTRACT = r'''name: R2O Stage 1 independent evidence review
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/r2o-stage1-evidence.yml'
+      - 'tools/r2o_stage1_evidence.py'
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    if: github.ref == 'refs/heads/main' && github.event.repository.private == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Retrieve authenticated frozen research evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          umask 077
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          mkdir "$RUNNER_TEMP/r2o-stage1-input"
+          cd "$RUNNER_TEMP/r2o-stage1-input"
+          gh api --method GET "repos/$GITHUB_REPOSITORY/actions/artifacts/16546346827/zip" > research.zip
+          printf '%s\n' 'f1ad1716cd7353cb2752924182344829efb7b97e5bf8e7bd71310cb878687d01  research.zip' | sha256sum --check --status
+          gh api --method GET "repos/$GITHUB_REPOSITORY/actions/artifacts/16382421032/zip" > frozen.zip
+          printf '%s\n' '9a3692914aaba6693b023977dfa699a177fd2d22a97172a2cb4c8ddb71b2cb3e  frozen.zip' | sha256sum --check --status
+      - name: Install trusted parser from signed Ubuntu archive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-packaging python3-pip
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify historical source and independently review reports
+        id: evidence
+        run: |
+          set -eu
+          umask 077
+          test "$(id -u)" != 0
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          revision=c3124fcfcb0c542491ee261dfa46c76403833245
+          test "$(git rev-parse "$revision^{tree}")" = 4d088f36b02aec5425efc759e2b1982d8f5fd939
+          git worktree add --detach "$RUNNER_TEMP/r2o-stage1-source" "$revision" >/dev/null
+          /usr/bin/python3 -I -B tools/r2o_stage1_evidence.py --artifact "$RUNNER_TEMP/r2o-stage1-input/research.zip" --artifact-sha256 f1ad1716cd7353cb2752924182344829efb7b97e5bf8e7bd71310cb878687d01 --frozen-input "$RUNNER_TEMP/r2o-stage1-input/frozen.zip" --source "$RUNNER_TEMP/r2o-stage1-source" --revision "$revision" --output "$RUNNER_TEMP/r2o-stage1-review.json"
+      - name: Upload only independent consistency report
+        if: always() && steps.evidence.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: r2o-stage1-evidence-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/r2o-stage1-review.json
+          if-no-files-found: error
+          retention-days: 30
+          include-hidden-files: false
+          overwrite: false
+'''
+
+
 def validate_workflows(root):
     """Fail closed on changes to the supported hosted CI workflows."""
     import yaml
@@ -670,7 +739,8 @@ def validate_workflows(root):
                  "r2o-dependency-inventory.yml": DEPENDENCY_WORKFLOW_CONTRACT,
                  "r2o-source-catalog.yml": SOURCE_CATALOG_CONTRACT,
                  "r2o-historical-assets.yml": HISTORICAL_ASSETS_CONTRACT,
-                 "r2o-research-archives.yml": RESEARCH_ARCHIVES_CONTRACT}
+                 "r2o-research-archives.yml": RESEARCH_ARCHIVES_CONTRACT,
+                 "r2o-stage1-evidence.yml": STAGE1_EVIDENCE_CONTRACT}
     require([p.name for p in active] == sorted(contracts),
             "unreviewed or missing active CI workflow")
     for path in active:

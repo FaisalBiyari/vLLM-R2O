@@ -856,3 +856,31 @@ def test_stage1_evidence_incomplete_reports_never_create_lock(tmp_path):
     assert set(review["gates"].values()) == {"BLOCKED"}
     assert review["approval"] == "NOT_APPROVED"
     assert not review["production_lock_created"] and not review["wheel_bytes_reverified"]
+
+
+
+def test_stage1_actual_metadata_edges_identify_only_reviewed_pin_changes():
+    import r2o_stage1_evidence as evidence
+    env = mod.closure.default_environment()
+    rows = [
+        {"name": "setuptools", "specifier": "<80.0.0,>=78.1.1", "extras": [], "marker": None},
+        {"name": "setuptools", "specifier": "<81.0.0,>=78.1.1", "extras": [],
+         "marker": 'python_version > "3.11"'},
+        {"name": "apache-tvm-ffi", "specifier": "==0.1.11", "extras": [], "marker": None},
+        {"name": "fixture", "specifier": ">=1", "extras": ["feature"], "marker": None},
+        {"name": "optional-fixture", "specifier": "", "extras": [], "marker": 'extra == "audio"'},
+    ]
+    graph = {name: {"version": version, "selected_extras": extras, "provides_extra": extras}
+             for name, version, extras in (("setuptools", stage1_cpu.PATCHED, []),
+                                            ("apache-tvm-ffi", evidence.native.FFI, []),
+                                            ("fixture", "1.0", ["feature"]))}
+    result = evidence.check_actual_metadata_edges({"requires_dist": rows}, graph, env)
+    assert result["status"] == "EXACT_RUNTIME_PIN_MIGRATIONS_REQUIRED"
+    assert len(result["conflicts"]) == 3 and not result["current_metadata_compatible"]
+    rows[3]["specifier"] = ">=2"
+    with pytest.raises(ValueError, match="unexpected actual metadata conflict"):
+        evidence.check_actual_metadata_edges({"requires_dist": rows}, graph, env)
+    rows[3]["specifier"] = ">=1"
+    graph["fixture"]["selected_extras"] = []
+    with pytest.raises(ValueError, match="dependency or extra absent"):
+        evidence.check_actual_metadata_edges({"requires_dist": rows}, graph, env)
