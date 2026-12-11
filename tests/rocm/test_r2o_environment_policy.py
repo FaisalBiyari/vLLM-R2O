@@ -8,7 +8,6 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
@@ -24,13 +23,10 @@ def _load_source(name, filename):
     return module
 
 
-# Import the exact registry and parser without vLLM's Torch-dependent package
-# initialization. No policy function is mocked. The registry consults its
-# own module identity, so keep the uniquely named source module registered.
+# Import the exact registry and parser through the source-only build route.
+# No package installation, vLLM initializer or policy-function mock is needed.
 _parser = _load_source("_r2o_test_env_parser", "r2o_env.py")
-with patch.dict(sys.modules, {"vllm.r2o_env": _parser}):
-    _registry = _load_source("_r2o_test_env_registry", "envs.py")
-sys.modules[_registry.__name__] = _registry
+_registry = _load_source("_r2o_test_env_registry", "envs.py")
 envs = _registry
 read_bool = _parser.read_bool
 
@@ -459,3 +455,66 @@ def test_rccl_normalization_copy_budget(transport, layout, copies):
         assert submitted[0] is not original
         assert allocations == ["clone"]
     assert original.layout == layout
+
+
+def test_setup_source_loader_without_installed_vllm(tmp_path):
+    """Reproduce setup.py's real direct loader in a clean isolated interpreter."""
+    code = r"""
+import ast
+import importlib.util
+import os
+import pathlib
+import sys
+
+root = pathlib.Path(sys.argv[1])
+assert importlib.util.find_spec("vllm") is None
+tree = ast.parse((root / "setup.py").read_bytes())
+loader = [n for n in tree.body if isinstance(n, ast.FunctionDef)
+          and n.name == "load_module_from_path"]
+assert len(loader) == 1
+exec(compile(ast.Module(body=loader, type_ignores=[]), "setup.py", "exec"))
+envs = load_module_from_path("envs", root / "vllm" / "envs.py")
+assert "vllm" not in sys.modules
+assert "vllm.r2o_env" not in sys.modules
+assert "torch" not in sys.modules
+os.environ["VLLM_TARGET_DEVICE"] = "rocm"
+assert envs.VLLM_TARGET_DEVICE == "rocm"
+os.environ["VLLM_ROCM_GFX1030_GDN_ALU"] = "2"
+assert envs.VLLM_ROCM_GFX1030_GDN_ALU == 2
+os.environ["VLLM_ROCM_GFX1030_WIDE_UA"] = "maybe"
+try:
+    envs.VLLM_ROCM_GFX1030_WIDE_UA
+except ValueError:
+    pass
+else:
+    raise AssertionError("invalid boolean accepted")
+"""
+    subprocess.run(
+        [sys.executable, "-I", "-S", "-B", "-c", code, str(ROOT)],
+        cwd=tmp_path, check=True, timeout=20,
+    )
+
+
+def test_runtime_package_import_keeps_normal_policy(tmp_path):
+    code = r"""
+import importlib
+import pathlib
+import sys
+import types
+
+root = pathlib.Path(sys.argv[1])
+# Do not execute the heavyweight package initializer in this CPU-only test.
+pkg = types.ModuleType("vllm")
+pkg.__path__ = [str(root / "vllm")]
+sys.modules["vllm"] = pkg
+registry = importlib.import_module("vllm.envs")
+policy = importlib.import_module("vllm.r2o_env")
+assert registry.read_bool is policy.read_bool
+assert registry.read_bounded_int is policy.read_bounded_int
+assert registry.read_gdn_decode_mode is policy.read_gdn_decode_mode
+assert "_r2o_build_env_policy" not in sys.modules
+"""
+    subprocess.run(
+        [sys.executable, "-I", "-S", "-B", "-c", code, str(ROOT)],
+        cwd=tmp_path, check=True, timeout=20,
+    )

@@ -11,7 +11,31 @@ import uuid
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal
 
-from vllm.r2o_env import read_alu_bool, read_bool, read_bounded_int, read_gdn_decode_mode
+# setup.py deliberately loads this file directly, before vllm is installed.
+# Resolve the same stdlib-only parser from the source tree in that mode.
+# Never import the package initializer or an installed copy during a build.
+if __package__:
+    from vllm.r2o_env import (
+        read_alu_bool,
+        read_bool,
+        read_bounded_int,
+        read_gdn_decode_mode,
+    )
+else:
+    from importlib.util import module_from_spec, spec_from_file_location
+    from pathlib import Path
+
+    _policy_spec = spec_from_file_location(
+        "_r2o_build_env_policy", Path(__file__).with_name("r2o_env.py")
+    )
+    if _policy_spec is None or _policy_spec.loader is None:
+        raise ImportError("Cannot load the R2O environment policy from source")
+    _policy = module_from_spec(_policy_spec)
+    _policy_spec.loader.exec_module(_policy)
+    read_alu_bool = _policy.read_alu_bool
+    read_bool = _policy.read_bool
+    read_bounded_int = _policy.read_bounded_int
+    read_gdn_decode_mode = _policy.read_gdn_decode_mode
 
 if TYPE_CHECKING:
     VLLM_HOST_IP: str = ""
