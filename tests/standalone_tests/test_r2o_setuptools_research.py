@@ -956,3 +956,71 @@ def test_stage1_evidence_binds_native_cpu_runtime_to_verified_derivative():
         with pytest.raises(ValueError, match="native CPU runtime evidence"):
             evidence.check_native_cpu(report)
         runtime[key] = original
+
+
+
+def test_stage1_candidate_source_overlays_are_exact_and_do_not_touch_checkout():
+    import r2o_stage1_candidate as candidate
+    for name, edits in candidate.SOURCE_EDITS.items():
+        raw = (ROOT / name).read_bytes()
+        patched = candidate.overlay_file(name, raw)
+        assert patched != raw and (ROOT / name).read_bytes() == raw
+        for old, new in edits:
+            assert old not in patched and patched.count(new) == 1
+        with pytest.raises(ValueError, match="candidate source anchor changed"):
+            candidate.overlay_file(name, raw + edits[0][0])
+    with pytest.raises(ValueError, match="unreviewed candidate source path"):
+        candidate.overlay_file("setup.py", b"fixture")
+
+
+def test_stage1_candidate_expected_metadata_changes_only_three_edges():
+    import r2o_stage1_candidate as candidate
+    rows = [{"name": n, "specifier": spec, "extras": [], "marker": marker}
+            for n, spec, marker in (
+                ("setuptools", "<80.0.0,>=78.1.1", None),
+                ("setuptools", "<81.0.0,>=78.1.1", 'python_version > "3.11"'),
+                ("apache-tvm-ffi", "==0.1.11", None), ("fixture", ">=1", None))]
+    baseline = {"requires_dist": rows, "provides_extra": ["audio"], "requires_python": ">=3.11"}
+    result = candidate.expected_metadata(baseline)
+    assert sum(r["specifier"] == "==84.1.0" for r in result["requires_dist"]) == 2
+    assert any(r["name"] == "apache-tvm-ffi" and r["specifier"] == "==0.1.16"
+               for r in result["requires_dist"])
+    assert rows[-1] in result["requires_dist"] and rows[0]["specifier"].startswith("<80")
+    with pytest.raises(ValueError, match="incomplete runtime pin migration"):
+        candidate.expected_metadata({**baseline, "requires_dist": rows[1:]})
+
+
+def test_stage1_candidate_offline_install_uses_hashes_origins_and_resolver():
+    import r2o_stage1_candidate as candidate
+    compile(candidate.INSTALL, "candidate-install.py", "exec")
+    for token in ('"--require-hashes"', '"--no-index"', '"--only-binary=:all:"',
+                  '"--without-pip"', 'archive["hashes"]["sha256"]', '"direct_url.json"',
+                  '"check"', 'assert len(expected) == 227', 'TVM_FFI_DISABLE_TORCH_C_DLPACK="1"'):
+        assert token in candidate.INSTALL
+    assert '"--no-deps"' not in candidate.INSTALL
+    row = {"name": "fixture", "file": "fixture-1.0+local-py3-none-any.whl",
+           "version": "1.0+local", "artifact_sha256": "a" * 64, "size": 100,
+           "selected_extras": ["feature"]}
+    line = candidate.requirements_text([row])
+    assert line == ("fixture[feature] @ file:///inputs/wheels/fixture-1.0%2Blocal-py3-none-any.whl"
+                    " --hash=sha256:" + "a" * 64 + "\n")
+    report = candidate.research_manifest([row])
+    assert report["kind"] == "candidate_acquisition_manifest_not_install_lock"
+    assert report["approval"] == "NOT_APPROVED"
+    assert not report["torch_triton_exception_permitted"]
+
+
+def test_stage1_candidate_requires_all_installed_identities_and_valid_receipt(tmp_path):
+    import json
+    import r2o_stage1_candidate as candidate
+    path = tmp_path / "full-install-receipt.json"
+    receipt = {"phase": "METADATA_WRITTEN", "installed_count": 227,
+               "origin_count": 227, "pip_check": True}
+    path.write_text(json.dumps(receipt))
+    assert candidate.read_receipt(tmp_path) == receipt
+    for key, invalid in (("phase", "/private/path"), ("installed_count", 228),
+                         ("origin_count", True), ("pip_check", 1)):
+        path.write_text(json.dumps({**receipt, key: invalid}))
+        assert candidate.read_receipt(tmp_path) == {}
+    with pytest.raises(ValueError, match="candidate graph is incomplete"):
+        candidate.candidate_rows({})

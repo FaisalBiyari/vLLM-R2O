@@ -878,7 +878,9 @@ def main():
             json.dump(followup, stream, indent=2, sort_keys=True)
             stream.write("\n")
         print(json.dumps({"stage1_followup": {**{k: v for k, v in followup.items()
-                                                if k not in ("closures", "advisories", "native_build_inputs", "full_vllm_build_inputs", "os_advisory_screen", "native_compile", "orjson_remediation")},
+                                                if k not in ("closures", "advisories", "native_build_inputs", "full_vllm_build_inputs", "os_advisory_screen", "native_compile", "orjson_remediation", "candidate_install")},
+                          "candidate_install": {k: v for k, v in followup.get("candidate_install", {}).items()
+                                                if k not in ("wheel_manifest", "actual_metadata")},
                           "orjson_remediation": {**{k: v for k, v in followup.get("orjson_remediation", {}).items()
                                                     if k != "source_inventory"},
                                                  "source_inventory": {k: v for k, v in followup.get("orjson_remediation", {}).get("source_inventory", {}).items()

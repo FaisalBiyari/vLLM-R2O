@@ -976,11 +976,23 @@ def _native_compile_trial(manifest, recipe_report, selector, work, inputs, writa
     same = native_reproducible(first, second) and row == repeat
     runtime = native_cpu_probe(inputs, writable, second["candidate"], common) if same else {
         "status": "BLOCKED_PAIRED_NATIVE_BUILD_REQUIRED", "approval": "NOT_APPROVED"}
+    retained = False
+    if same and runtime.get("status") == "NATIVE_CPU_RUNTIME_PASS_NOT_GPU_QUALIFICATION":
+        try:
+            candidate = second["candidate"]
+            target_dir = work / "retained-native-candidate"
+            target_dir.mkdir(mode=0o700)
+            target = target_dir / candidate["file"]
+            shutil.copyfile(writable / "native-out" / candidate["file"], target)
+            require(archives.sha(target) == candidate["artifact_sha256"], "retained derivative changed")
+            retained = True
+        except ERRORS:
+            retained = False
     return {**common, "status": "PAIRED_NATIVE_WHEEL_REPRODUCED_NOT_APPROVED" if same
             else "NATIVE_REPRODUCIBILITY_REVIEW_REQUIRED",
             "builds": [first, second], "reproducible": same,
             "candidate": first["candidate"] if same else None,
-            "cpu_runtime": runtime}, row if same else None
+            "cpu_runtime": runtime, "private_candidate_retained": retained}, row if same else None
 
 
 # The paired compilation result is independently verified on the host
@@ -2030,4 +2042,19 @@ def run_followup(graphs, source, revision, catalog, env, work, selector_path=Non
         result["actual_vllm_metadata"] = {"status": "ACTUAL_METADATA_RESEARCH_BLOCKED",
                                           "error_kind": type(exc).__name__,
                                           "reason": safe_build_error(exc)}
+    result["candidate_install"] = {"status": "BLOCKED_PRIOR_RESEARCH_EVIDENCE_REQUIRED",
+                                   "approval": "NOT_APPROVED", "production_lock_created": False}
+    if (complete_research_graphs(reports)
+            and result.get("native_compile", {}).get("private_candidate_retained") is True
+            and result.get("actual_vllm_metadata", {}).get("status")
+            == "PAIRED_ACTUAL_METADATA_PASS_NOT_NATIVE_BUILD"
+            and result.get("meteorjson_cpu", {}).get("status")
+            == "JSON_CPU_BEHAVIOR_PASS_NOT_RELEASE_QUALIFICATION"
+            and result["advisory_summary"]["completed"] == result["advisory_summary"]["queries"]
+            and not result["advisory_summary"]["matches"]):
+        from r2o_stage1_candidate import run_candidate
+        result["candidate_install"] = run_candidate(
+            selected["torch_matched"], source, revision, env, work, selector_path,
+            work / "retained-native-candidate" / result["native_compile"]["candidate"]["file"],
+            result["actual_vllm_metadata"]["results"][1]["metadata"])
     return result

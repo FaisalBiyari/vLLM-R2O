@@ -533,6 +533,7 @@ on:
       - 'tools/r2o_stage1_cpu.py'
       - 'tools/r2o_stage1_native.py'
       - 'tools/r2o_stage1_followup.py'
+      - 'tools/r2o_stage1_candidate.py'
       - 'setup.py'
       - 'pyproject.toml'
       - 'vllm/envs.py'

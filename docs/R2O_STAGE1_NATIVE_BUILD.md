@@ -150,3 +150,35 @@ after releasing the source. It restores the original attributes. No GPU
 is exposed; no ROCm device stream, GPU allocator, full vLLM build, serving
 or deployment ABI is qualified. A failure blocks runtime qualification
 without changing the independently observed paired build result.
+
+
+## Full isolated Torch-matched candidate installation
+
+The private research workflow now tries the exact 227-distribution
+Torch-matched graph after paired native reproduction, native CPU
+runtime success, actual paired metadata and the public-identity advisory
+checks. It retains the independently verified derived wheel only in
+private temporary storage, not an Actions upload. It derives an exact
+source archive overlay from the tracked revision (only common/ROCm
+requirements and pyproject build pins); the real tracked tree remains
+unchanged. The upstream pyproject Torch 2.14.0 build root is changed to
+the exact ROCm Torch 2.13.0 candidate in that private archive only. This
+is a ROCm-only research overlay, not a general upgrade of all vLLM
+platforms. The report records exact before/after source digests,
+candidate acquisition manifest, and the planned installer policy.
+Production installer/lock policy migration is deliberately deferred.
+
+The full trial reacquires the 225 publisher wheels and copies the two
+verified source-built wheels, independently rechecks wheel bytes,
+metadata and RECORD, measures expansion and checks storage before
+installation and again after isolated OCI provisioning. It uses a new
+non-root network-disabled venv, direct file URLs and exact hashes,
+full pip dependency resolution (no --no-deps), distribution inventory
+and installed origin hashes, pip check, and the actual setup metadata
+backend against the derived snapshot. Exactly three active runtime
+metadata specifiers may change; other requirements and optional extra
+metadata must remain identical. A storage or resolver failure is
+reported without relaxing the budget or dependency policy. No historical
+Triton exception, approved lock, GPU test or full native vLLM build
+is implied. Only reports are uploaded. The fresh guest's dependencies
+are not retained for deployment.
