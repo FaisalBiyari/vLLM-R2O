@@ -101,3 +101,32 @@ trials without weakening individual subprocess timeouts. If capacity
 is still insufficient, use an authorized disposable CPU build guest
 with at least 24 GiB free before input acquisition and independently
 verify the actual free space. Do not lower the fail-closed budget.
+
+
+## Independent Stage 1 evidence review
+
+After both research and CPU workflows complete, obtain the private research
+artifact ZIP and its exact SHA-256 from the authenticated GitHub Actions
+artifact metadata, along with the original frozen input ZIP and the
+research workflow's exact source revision. From a clean checkout of that
+source revision, run the independently versioned evidence reviewer:
+
+```bash
+python3 -I /absolute/reviewed/tools/r2o_stage1_evidence.py \
+    --artifact "$RESEARCH_ZIP" --artifact-sha256 "$RESEARCH_SHA256" \
+    --frozen-input "$FROZEN_ZIP" --source "$EXACT_SOURCE_CHECKOUT" \
+    --revision "$RESEARCH_REVISION" --output "$NEW_PRIVATE_REPORT"
+```
+
+Use Linux x86_64 CPython 3.12 with the reviewed packaging/pip tooling.
+The command rechecks the frozen evidence identity, both actual setuptools
+metadata records, selector/native paired evidence, actual JSON source
+digests, complete graph identities and dependency walks, and exact
+advisory-query coverage. It treats an empty unresolved list plus a failed
+metadata walk as blocked. A nonzero exit means one or more gates remain
+blocked; the JSON report identifies the gates without exporting raw paths
+or exception text. A passing verdict is only report consistency, not
+independent wheel-byte verification, ABI or GPU qualification, native
+vulnerability clearance, owner approval or permission to produce an
+install lock. The historical Triton graph retains its simulated exception
+and must not be selected as a production dependency graph by this tool.

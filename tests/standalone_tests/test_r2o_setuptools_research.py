@@ -763,3 +763,96 @@ def test_stage1_metadata_rejects_mismatched_egg_info(tmp_path):
     pkg.write_text(pkg.read_text().replace("Name: vllm", "Name: other"))
     with pytest.raises(ValueError, match="unexpected actual metadata identity"):
         stage1_followup.read_metadata_output(tmp_path)
+
+
+
+def test_stage1_evidence_rejects_empty_unresolved_with_failed_metadata():
+    import r2o_stage1_evidence as evidence
+    row = {"status": "ARTIFACT_IDENTITY_GRAPH_RESEARCH_ONLY",
+           "approval": "NOT_APPROVED", "unresolved": [], "known_security_blockers": [],
+           "metadata_comparator_pass": False}
+    with pytest.raises(ValueError, match="graph unresolved or metadata verification failed"):
+        evidence.complete_rows(row, {}, "torch_matched")
+
+
+def test_stage1_evidence_rejects_wrong_strict_compiler_verdict():
+    import r2o_stage1_evidence as evidence
+    row = {"status": "ARTIFACT_IDENTITY_GRAPH_RESEARCH_ONLY",
+           "approval": "NOT_APPROVED", "unresolved": [], "known_security_blockers": [],
+           "metadata_comparator_pass": True, "metadata_comparator_includes_unresolved_rows": False,
+           "current_json_root_compared": True,
+           "metadata_without_torch_triton_exception_pass": True,
+           "simulated_torch_triton_exception": True}
+    with pytest.raises(ValueError, match="graph unresolved or metadata verification failed"):
+        evidence.complete_rows(row, {}, "historical_simulated_exception")
+
+
+def test_stage1_evidence_checks_actual_metadata_not_just_report_boolean():
+    import copy
+    import r2o_stage1_evidence as evidence
+    metadata = {"name": "vllm", "version": stage1_followup.METADATA_VERSION,
+                "backend_return_verified": True, "raw_metadata_sha256": "a" * 64,
+                "requires_dist": [], "provides_extra": [], "requires_python": ">=3.12"}
+    rows = [{"setuptools_version": v,
+             "status": "ACTUAL_VLLM_METADATA_PASS_NOT_NATIVE_BUILD",
+             "network_isolated": True, "oci_image": stage1_cpu.BUILD_IMAGE,
+             "metadata": copy.deepcopy(metadata)} for v in ("79.0.1", stage1_cpu.PATCHED)]
+    report = {"status": "PAIRED_ACTUAL_METADATA_PASS_NOT_NATIVE_BUILD",
+              "actual_metadata_equal": True, "native_build_performed": False,
+              "source_snapshot_sha256": "b" * 64, "results": rows}
+    evidence.check_metadata_pair(report)
+    rows[1]["metadata"]["requires_python"] = ">=3.13"
+    with pytest.raises(ValueError, match="actual metadata differs"):
+        evidence.check_metadata_pair(report)
+
+
+def test_stage1_evidence_requires_exact_advisory_coverage(monkeypatch):
+    import r2o_stage1_evidence as evidence
+    from unittest.mock import Mock
+    query = {("public-fixture", "1.0"): [{"basis": "exact_reported_version"}]}
+    monkeypatch.setattr(evidence.screen, "query_inventory", Mock(return_value=query))
+    scopes = {s: {stage1_followup.stage1.EXT: {}} for s in evidence.SCOPES}
+    record = {"name": "public-fixture", "query_version": "1.0",
+              "observations": query[("public-fixture", "1.0")],
+              "status": "QUERIED", "advisory_ids": []}
+    report = {"advisories": [record], "advisory_summary": {"queries": 1,
+              "completed": 1, "matches": []}}
+    evidence.check_advisories(report, scopes, scopes)
+    report["advisories"] = []
+    with pytest.raises(ValueError, match="missing advisory identities"):
+        evidence.check_advisories(report, scopes, scopes)
+    report["advisories"] = [record]
+    record["status"] = "INCOMPLETE"
+    with pytest.raises(ValueError, match="advisory coverage"):
+        evidence.check_advisories(report, scopes, scopes)
+
+
+def test_stage1_evidence_artifact_digest_and_member_inventory(tmp_path):
+    import json
+    import r2o_stage1_evidence as evidence
+    path = tmp_path / "artifact.zip"
+    revision = "a" * 40
+    report = {"schema": 1, "revision": revision, "approval": "NOT_APPROVED"}
+    with zipfile.ZipFile(path, "w") as z:
+        for name in sorted(evidence.MEMBERS):
+            z.writestr(name, json.dumps(report))
+    digest = evidence.archives.sha(path)
+    assert set(evidence.read_reports(path, digest, revision)) == evidence.MEMBERS
+    with pytest.raises(ValueError, match="digest or size mismatch"):
+        evidence.read_reports(path, "b" * 64, revision)
+    with pytest.raises(ValueError, match="revision mismatch"):
+        evidence.read_reports(path, digest, "c" * 40)
+    with zipfile.ZipFile(path, "a") as z:
+        z.writestr("unexpected.json", "{}")
+    with pytest.raises(ValueError, match="unexpected research artifact inventory"):
+        evidence.read_reports(path, evidence.archives.sha(path), revision)
+
+
+def test_stage1_evidence_incomplete_reports_never_create_lock(tmp_path):
+    import r2o_stage1_evidence as evidence
+    reports = {"stage1-followup.json": {}, "stage1-cpu.json": {}}
+    review = evidence.evaluate(reports, {}, "a" * 64, tmp_path, {})
+    assert review["status"] == "STAGE1_REPORT_CONSISTENCY_BLOCKED"
+    assert set(review["gates"].values()) == {"BLOCKED"}
+    assert review["approval"] == "NOT_APPROVED"
+    assert not review["production_lock_created"] and not review["wheel_bytes_reverified"]
