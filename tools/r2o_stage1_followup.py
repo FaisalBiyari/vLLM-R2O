@@ -1165,6 +1165,116 @@ def meteor_crate_queries(raw):
     return queries
 
 
+# orjson's 2026-08-14 vendor update explicitly identifies upstream 1ea2fb0.
+# The raw files below are separately pinned; the version macro alone is not
+# evidence of the actual source revision or the downstream patch set.
+YYJSON_UPSTREAM_COMMIT = "1ea2fb0710ceb2198c1044ab885483f228f76761"
+YYJSON_VENDOR_COMMIT = "6a2d7a7d66dc3c5698625a7b334c40db459e46ae"
+YYJSON_ORJSON_COMMIT = "bd00937c5c46ab20eb5d7fe1cfc034b906c4578f"
+YYJSON_UPSTREAM_BLOBS = {
+    "src/yyjson.c": "6973996bdc7b4bb71b72a34aa5e4abf34d41cbde",
+    "src/yyjson.h": "58960375b8c4e3e40bf7af2dbebc25d210846857",
+    "LICENSE": "a09bff355348932f9a1bd8c2e7417afb1ec0c943",
+}
+
+
+def yyjson_commit_screen(request=screen.post):
+    """Only the explicitly pinned public upstream commit is queried."""
+    ids, seen, token = set(), set(), None
+    status = "INCOMPLETE"
+    for _ in range(screen.MAX_PAGES):
+        query = {"commit": YYJSON_UPSTREAM_COMMIT}
+        if token is not None:
+            query["page_token"] = token
+        try:
+            response = request([query])
+            results = response["results"]
+            require(isinstance(results, list) and len(results) == 1,
+                    "invalid commit advisory response")
+            row = results[0]
+            require(isinstance(row, dict) and set(row) <= {"vulns", "next_page_token"},
+                    "invalid commit advisory result")
+            vulns = row.get("vulns", [])
+            require(isinstance(vulns, list), "invalid commit advisory records")
+            for vuln in vulns:
+                ident = vuln["id"]
+                require(isinstance(ident, str) and screen.ADVISORY.fullmatch(ident),
+                        "invalid commit advisory identity")
+                ids.add(ident)
+            token = row.get("next_page_token")
+            if token is None:
+                status = "QUERIED"
+                break
+            require(isinstance(token, str) and 0 < len(token) <= 8192 and token not in seen,
+                    "invalid commit advisory pagination")
+            seen.add(token)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            break
+    return {"status": status, "public_upstream_commit": YYJSON_UPSTREAM_COMMIT,
+            "advisory_ids": sorted(ids),
+            "coverage": "upstream Git commit only; not the patched vendor binary"}
+
+
+def yyjson_patch_summary(upstream, vendored):
+    """Deterministic line-diff evidence; never export raw source or hunks."""
+    import difflib
+    require(len(upstream) <= 1024**2 and len(vendored) <= 1024**2,
+            "yyjson source exceeds review budget")
+    a = upstream.decode("utf-8").splitlines(keepends=True)
+    b = vendored.decode("utf-8").splitlines(keepends=True)
+    diff = list(difflib.unified_diff(a, b, fromfile="upstream", tofile="vendored", n=3))
+    return {"upstream_sha256": hashlib.sha256(upstream).hexdigest(),
+            "vendored_sha256": hashlib.sha256(vendored).hexdigest(),
+            "identical": upstream == vendored,
+            "added_lines": sum(line.startswith("+") for line in diff[2:]),
+            "removed_lines": sum(line.startswith("-") for line in diff[2:]),
+            "diff_sha256": hashlib.sha256("".join(diff).encode("utf-8")).hexdigest()}
+
+
+def yyjson_source_review(files, catalog):
+    def fetch(repo, commit, path, expected):
+        raw = catalog.request("https://raw.githubusercontent.com/" + repo + "/" +
+                              commit + "/" + path, {"raw.githubusercontent.com"},
+                              1024**2, "yyjson", "application/octet-stream")
+        require(raw is not None and stage1.git_blob(raw) == expected,
+                "yyjson exact source identity changed")
+        return raw
+
+    license_raw = fetch("ibireme/yyjson", YYJSON_UPSTREAM_COMMIT, "LICENSE",
+                        YYJSON_UPSTREAM_BLOBS["LICENSE"])
+    evidence = {}
+    for name in ("yyjson.c", "yyjson.h"):
+        path = "include/yyjson/" + name
+        source_path = "src/" + name
+        expected = METEOR_NATIVE_SOURCE_BLOBS[path]
+        vendored = files[path]
+        require(stage1.git_blob(vendored) == expected, "unexpected yyjson vendor blob")
+        upstream = fetch("ibireme/yyjson", YYJSON_UPSTREAM_COMMIT, source_path,
+                         YYJSON_UPSTREAM_BLOBS[source_path])
+        origin = fetch("ijl/orjson", YYJSON_VENDOR_COMMIT, path, expected)
+        tag_source = fetch("ijl/orjson", YYJSON_ORJSON_COMMIT, path, expected)
+        require(origin == vendored == tag_source, "yyjson vendor source lineage differs")
+        # The upstream MIT copyright/permission text remains embedded
+        # in each reviewed source file. This is not a wheel license verdict.
+        require(b"Copyright (c) 2020 YaoYuan" in vendored[:4096]
+                and b"Permission is hereby granted" in vendored[:4096],
+                "yyjson embedded notice missing")
+        evidence[name] = {**yyjson_patch_summary(upstream, vendored),
+                          "upstream_blob": YYJSON_UPSTREAM_BLOBS[source_path],
+                          "vendored_blob": expected}
+    require(all(not row["identical"] for row in evidence.values()),
+            "unexpected unmodified yyjson source")
+    return {"status": "EXACT_UPSTREAM_AND_DOWNSTREAM_LINEAGE_REVIEW_ONLY",
+            "upstream_commit": YYJSON_UPSTREAM_COMMIT,
+            "vendor_update_commit": YYJSON_VENDOR_COMMIT,
+            "orjson_3_13_0_commit": YYJSON_ORJSON_COMMIT,
+            "upstream_license_sha256": hashlib.sha256(license_raw).hexdigest(),
+            "embedded_notice_present": True,
+            "files": evidence, "upstream_advisories": yyjson_commit_screen(),
+            "vendor_patch_semantics_qualified": False,
+            "native_binary_equivalence_verified": False}
+
+
 def meteor_native_source_review(catalog):
     files = {}
     for name, expected in METEOR_NATIVE_SOURCE_BLOBS.items():
@@ -1178,6 +1288,11 @@ def meteor_native_source_review(catalog):
     results = screen.screen(queries, ecosystem="crates.io")
     require(b'#define YYJSON_VERSION_STRING "0.12.0"' in files["include/yyjson/yyjson.h"],
             "unexpected embedded yyjson version")
+    try:
+        yyjson = yyjson_source_review(files, catalog)
+    except ERRORS as exc:
+        yyjson = {"status": "YYJSON_LINEAGE_REVIEW_BLOCKED",
+                  "error_kind": type(exc).__name__}
     return {"status": "PINNED_NATIVE_SOURCE_INVENTORY_RESEARCH_ONLY",
             "source_commit": METEOR_COMMIT, "source_git_blobs": METEOR_NATIVE_SOURCE_BLOBS,
             "crate_queries": len(results),
@@ -1186,6 +1301,7 @@ def meteor_native_source_review(catalog):
             "matches": [{"name": r["name"], "version": r["query_version"],
                          "ids": r["advisory_ids"]} for r in results if r["advisory_ids"]],
             "yyjson_declared_version": "0.12.0",
+            "yyjson_source_lineage": yyjson,
             "yyjson_matches_orjson_3_13_0_vendored_source": True,
             "yyjson_exact_upstream_release_match": False,
             "yyjson_upstream_tag_commit": "8b4a38dc994a110abaec8a400615567bd996105f",

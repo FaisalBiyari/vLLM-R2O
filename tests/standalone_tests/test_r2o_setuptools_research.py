@@ -629,3 +629,36 @@ def test_stage1_json_exact_expected_identity_parser():
         parse(["fixture==1.2" + suffix, "fixture==2.0" + suffix])
     with pytest.raises(AssertionError):
         parse(["fixture==1.2"])
+
+
+def test_stage1_yyjson_commit_screen_sends_only_pinned_public_commit():
+    calls = []
+    def request(payload):
+        calls.append(payload)
+        if len(calls) == 1:
+            return {"results": [{"vulns": [{"id": "OSV-FIXTURE"}],
+                                 "next_page_token": "page2"}]}
+        return {"results": [{}]}
+    report = stage1_followup.yyjson_commit_screen(request)
+    sha = stage1_followup.YYJSON_UPSTREAM_COMMIT
+    assert calls == [[{"commit": sha}], [{"commit": sha, "page_token": "page2"}]]
+    assert report["status"] == "QUERIED" and report["advisory_ids"] == ["OSV-FIXTURE"]
+    assert "not the patched vendor binary" in report["coverage"]
+
+
+def test_stage1_yyjson_commit_screen_does_not_approve_incomplete_response():
+    def request(_payload):
+        return {"results": [{"vulns": [{"id": "/private/path"}]}]}
+    report = stage1_followup.yyjson_commit_screen(request)
+    assert report["status"] == "INCOMPLETE"
+    assert not report["advisory_ids"]
+
+
+def test_stage1_yyjson_patch_summary_keeps_only_counts_and_digests():
+    before = b"line1\nold\nline3\n"
+    after = b"line1\nnew\nline3\n"
+    evidence = stage1_followup.yyjson_patch_summary(before, after)
+    assert not evidence["identical"]
+    assert evidence["added_lines"] == evidence["removed_lines"] == 1
+    assert len(evidence["diff_sha256"]) == 64
+    assert "new" not in evidence and "old" not in evidence
