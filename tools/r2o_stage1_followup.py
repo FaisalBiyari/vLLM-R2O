@@ -880,6 +880,8 @@ def _native_compile_trial(manifest, recipe_report, selector, work, inputs, writa
     rows = manifest["artifacts"]
     require(0 < len(rows) <= 100 and sum(r["size"] for r in rows) <= MAX_INPUT_BYTES,
             "native build input budget")
+    initial_free = shutil.disk_usage(work).free
+    archive_bytes = sum(r["size"] for r in rows)
     expanded = 0
     largest = 0
     sdk_expansion = 0
@@ -915,7 +917,11 @@ def _native_compile_trial(manifest, recipe_report, selector, work, inputs, writa
     free = shutil.disk_usage(work).free
     storage = {"expanded_bytes": expanded, "largest_wheel_expanded_bytes": largest,
                "sdk_nested_expansion_bytes": sdk_expansion,
-               "required_free_bytes": required, "observed_free_bytes": free}
+               "input_archive_bytes": archive_bytes,
+               "initial_free_bytes": initial_free,
+               "minimum_initial_free_bytes": required + archive_bytes,
+               "required_free_bytes": required, "observed_free_bytes": free,
+               "additional_free_bytes_required": max(0, required - free)}
     if free < required:
         return {"status": "NATIVE_BUILD_DISK_BUDGET_BLOCKED", "verified_input_count": len(rows),
                 **storage, "approval": "NOT_APPROVED", "elf_inventory": elf_inventory}, None
@@ -959,6 +965,15 @@ def native_build_attempt(inputs, writable, work, plan, recipe_report, common):
     report = {**evidence, "approval": "NOT_APPROVED"}
     if run is None:
         return report, None
+    # Provisioning the isolated OCI image can consume disk space too. Recheck
+    # the private filesystem after provisioning, for each independent build.
+    free = shutil.disk_usage(writable).free
+    report["prelaunch_free_bytes"] = free
+    if free < common["required_free_bytes"]:
+        return {**report, "status": "NATIVE_BUILD_DISK_BUDGET_BLOCKED",
+                "required_free_bytes": common["required_free_bytes"],
+                "observed_free_bytes": free,
+                "additional_free_bytes_required": common["required_free_bytes"] - free}, None
     try:
         rc = run(["-I", "-S", "/inputs/launch.py", os.readlink("/proc/self/ns/net")], 1200)
         report.update(native_diagnostic(writable))

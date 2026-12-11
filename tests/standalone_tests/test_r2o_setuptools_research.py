@@ -662,3 +662,47 @@ def test_stage1_yyjson_patch_summary_keeps_only_counts_and_digests():
     assert evidence["added_lines"] == evidence["removed_lines"] == 1
     assert len(evidence["diff_sha256"]) == 64
     assert "new" not in evidence and "old" not in evidence
+
+
+def test_stage1_completed_cpu_scratch_is_discarded(tmp_path, monkeypatch):
+    seen = []
+    def fixture(graph, catalog, env, work):
+        seen.append(work)
+        (work / "temporary-file").write_text("fixture")
+        return [{"status": "fixture"}]
+    monkeypatch.setattr(stage1_cpu, "_cpu_research", fixture)
+    assert stage1_cpu.cpu_research({}, None, {}, tmp_path) == [{"status": "fixture"}]
+    assert len(seen) == 1 and not seen[0].exists()
+    assert tmp_path.is_dir()
+
+
+def test_stage1_selector_private_build_cleanup_preserves_retained_candidate(tmp_path, monkeypatch):
+    retained = tmp_path / "retained"
+    seen = []
+    def fixture(graphs, source, catalog, env, work, retain):
+        seen.append(work)
+        (work / "temporary-file").write_text("fixture")
+        retain.mkdir()
+        (retain / "fixture.whl").write_bytes(b"fixture")
+        return {"status": "fixture"}
+    monkeypatch.setattr(stage1_cpu, "_selector_research", fixture)
+    assert stage1_cpu.selector_research({}, None, None, {}, tmp_path, retained) == {
+        "status": "fixture"}
+    assert not seen[0].exists()
+    assert (retained / "fixture.whl").read_bytes() == b"fixture"
+
+
+def test_stage1_native_disk_rechecked_after_guest_provisioning(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    def runner(*args, **kwargs):
+        def run(*args):
+            pytest.fail("native build must not launch without sufficient disk")
+        return run, {}
+    monkeypatch.setattr(stage1_followup.cpu, "isolated_runner", runner)
+    monkeypatch.setattr(stage1_followup.shutil, "disk_usage",
+                        lambda path: SimpleNamespace(free=10))
+    report, row = stage1_followup.native_build_attempt(
+        tmp_path, tmp_path, tmp_path, None, {}, {"required_free_bytes": 20})
+    assert row is None
+    assert report["status"] == "NATIVE_BUILD_DISK_BUDGET_BLOCKED"
+    assert report["additional_free_bytes_required"] == 10

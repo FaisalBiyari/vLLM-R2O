@@ -458,6 +458,13 @@ def run_sandbox(inputs, writable, version):
 
 
 def cpu_research(graph, catalog, env, work):
+    # These CPU-only installations are not inputs to the later native build.
+    # Discard only this invocation's private tree once its report is captured.
+    with tempfile.TemporaryDirectory(prefix="cpu-subset-", dir=work) as tmp:
+        return _cpu_research(graph, catalog, env, Path(tmp))
+
+
+def _cpu_research(graph, catalog, env, work):
     patched = exact_candidate(catalog, "setuptools", PATCHED)
     require(patched["artifact_sha256"] == PATCHED_SHA, "patched setuptools digest changed")
     result = []
@@ -713,6 +720,14 @@ build_meta.build_wheel("/work/out")
 
 
 def selector_research(graphs, source, catalog, env, work, retain=None):
+    # The paired selector hash and the explicitly retained verified wheel are
+    # the only outputs needed by the next stage. Remove the private build
+    # trees, extracted copies and installed CPU packages before native work.
+    with tempfile.TemporaryDirectory(prefix="selector-research-", dir=work) as tmp:
+        return _selector_research(graphs, source, catalog, env, Path(tmp), retain)
+
+
+def _selector_research(graphs, source, catalog, env, work, retain=None):
     row = graphs["torch_matched"]["rocm"]
     path = work / row["file"]
     try:
