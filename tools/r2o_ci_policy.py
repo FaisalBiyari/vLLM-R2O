@@ -548,6 +548,25 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
+      - name: Select a private hosted-runner scratch volume
+        run: |
+          set -eu
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          umask 077
+          scratch="$(mktemp -d "$RUNNER_TEMP/r2o-scratch.XXXXXXXX")"
+          if [ -d /mnt ] && [ ! -L /mnt ] && [ "$(findmnt -n -o TARGET --target /mnt)" = /mnt ]; then
+            root_free="$(df -B1 --output=avail "$scratch" | tail -n 1 | tr -d ' ')"
+            mount_free="$(df -B1 --output=avail /mnt | tail -n 1 | tr -d ' ')"
+            if [ "$mount_free" -gt "$root_free" ]; then
+              rmdir -- "$scratch"
+              scratch="$(sudo mktemp -d /mnt/r2o-scratch.XXXXXXXX)"
+              sudo chown "$(id -u):$(id -g)" "$scratch"
+              test -d "$scratch" && test ! -L "$scratch" && test -O "$scratch"
+            fi
+          fi
+          printf 'TMPDIR=%s\n' "$scratch" >> "$GITHUB_ENV"
+          printf 'research_scratch_free_bytes=%s\n' "$(df -B1 --output=avail "$scratch" | tail -n 1 | tr -d ' ')"
       - name: Retrieve exact previously reviewed metadata artifact
         env:
           GH_TOKEN: ${{ github.token }}

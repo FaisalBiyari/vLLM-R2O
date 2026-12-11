@@ -462,11 +462,16 @@ def verify_candidate(path, work, plan=None, plan_sha=None, build_identity=None):
                               "build_input_manifest_sha256", "generator_sha256",
                               "library_sha256")), "invalid native build digest")
         require(isinstance(manifest["hip_version"], str) and
-                re.fullmatch(r"10\.1(?:\.[A-Za-z0-9.+_-]+)?", manifest["hip_version"]),
+                re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,3}(?:[A-Za-z0-9.+_-]{0,80})?",
+                             manifest["hip_version"]),
                 "unexpected native HIP version")
         if build_identity is not None:
             require(manifest["compiler_sha256"] == build_identity["compiler_sha256"] and
-                    manifest["build_input_manifest_sha256"] == build_identity["manifest_sha256"],
+                    manifest["build_input_manifest_sha256"] == build_identity["manifest_sha256"]
+                    and (build_identity.get("hip_version") is None or
+                         manifest["hip_version"] == build_identity["hip_version"])
+                    and (build_identity.get("cxx11abi") is None or
+                         manifest["cxx11abi"] == build_identity["cxx11abi"]),
                     "native compiler or input manifest identity mismatch")
         with z.open(files[lib]) as stream:
             header = stream.read(64)

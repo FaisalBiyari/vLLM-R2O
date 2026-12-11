@@ -510,3 +510,25 @@ def test_stage1_json_migration_does_not_allow_transitive_shim():
     with pytest.raises(ValueError, match="unresolved transitive JSON migration"):
         stage1_followup.require_json_migration(
             roots, {"orjson": old, "parent": transitive}, meteor, env)
+
+
+def test_stage1_metadata_records_setup_failures_without_private_tracebacks(tmp_path):
+    import json
+    data = {"kind": "SystemExit", "source_frames": [{"file": "setup.py", "line": 1711}],
+            "categories": ["SCM_VERSION"], "private": "/secret/path"}
+    (tmp_path / "diagnostic.json").write_text(json.dumps(data))
+    assert stage1_followup.read_import_diagnostic(tmp_path) == {
+        "kind": "SystemExit", "source_frames": [{"file": "setup.py", "line": 1711}],
+        "categories": ["SCM_VERSION"]}
+    data["source_frames"] = [{"file": "/secret/path", "line": 1}]
+    (tmp_path / "diagnostic.json").write_text(json.dumps(data))
+    assert "source_frames" not in stage1_followup.read_import_diagnostic(tmp_path)
+    compile(stage1_followup.METADATA_PROBE, "actual-metadata.py", "exec")
+
+
+def test_stage1_native_records_actual_hip_version_separately_from_rocm_sdk():
+    launch = stage1_followup.NATIVE_LAUNCH
+    compile(launch, "native-launch.py", "exec")
+    assert "torch.version.hip" in launch
+    assert "torch.compiled_with_cxx11_abi()" in launch
+    assert "hip_version" in launch

@@ -243,6 +243,7 @@ import json
 import os
 import sys
 import tarfile
+import traceback
 from pathlib import Path
 
 assert os.getuid() != 0
@@ -258,12 +259,7 @@ assert md.version("triton") == "3.8.0+git669b31ac.rocm10.1.0"
 assert md.version("rocm") == "10.1.0"
 def phase(value):
     Path("/work/phase.json").write_text(json.dumps({"phase": value}))
-phase("IMPORT_TORCH")
-try:
-    import torch
-    assert torch.__version__ == "2.13.0+rocm10.1.0"
-    assert torch.version.hip is not None and torch.version.cuda is None
-except Exception as exc:
+def capture_failure(exc):
     diagnostic = {"kind": type(exc).__name__}
     module = getattr(exc, "name", None)
     if isinstance(module, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]{0,127}", module):
@@ -273,10 +269,38 @@ except Exception as exc:
     diagnostic["libraries"] = sorted(set(sonames))[:16]
     diagnostic["missing_shared_object"] = "cannot open shared object file" in text
     diagnostic["undefined_symbol"] = "undefined symbol" in text
+    diagnostic["source_frames"] = [
+        {"file": frame.filename.removeprefix("/work/source/"), "line": frame.lineno}
+        for frame in traceback.extract_tb(exc.__traceback__)
+        if frame.filename in ("/work/source/setup.py", "/work/source/tools/build_rust.py",
+                              "/work/source/vllm/envs.py")][-12:]
+    diagnostic["categories"] = [name for name, pattern in (
+        ("SCM_VERSION", r"setuptools.scm|unable to detect version|version control"),
+        ("DISTUTILS", r"distutils|_distutils_hack"),
+        ("MISSING_SDK", r"rocm_sdk_devel|ROCM_HOME|ROCm SDK"),
+        ("METADATA_CONFIG", r"pyproject.toml|invalid config|license.files"),
+        ("MISSING_FILE", r"No such file or directory"),
+        ("PACKAGE_DISCOVERY", r"multiple top.level packages|package discovery"),
+        ("INVALID_COMMAND", r"invalid command|error in .* setup command"),
+        ("PKG_RESOURCES", r"pkg_resources")) if re.search(pattern, text, re.I)]
     Path("/work/diagnostic.json").write_text(json.dumps(diagnostic))
+
+phase("IMPORT_TORCH")
+try:
+    import torch
+    assert torch.__version__ == "2.13.0+rocm10.1.0"
+    assert torch.version.hip is not None and torch.version.cuda is None
+except BaseException as exc:
+    capture_failure(exc)
     raise
 phase("IMPORT_BUILD_BACKEND")
-from setuptools import build_meta
+try:
+    from setuptools import build_meta
+    import setuptools_scm
+    import setuptools_rust
+except BaseException as exc:
+    capture_failure(exc)
+    raise
 root = Path("/work/source")
 root.mkdir()
 with tarfile.open("/inputs/source.tar", "r:") as archive:
@@ -287,9 +311,19 @@ os.environ.update(VLLM_TARGET_DEVICE="rocm", PYTORCH_ROCM_ARCH="gfx1030",
                   VLLM_VERSION_OVERRIDE="0.0.0+r2o.metadata.research",
                   VLLM_USE_PRECOMPILED="0", VLLM_USE_PRECOMPILED_RUST="0",
                   VLLM_REQUIRE_RUST_FRONTEND="0")
+phase("IMPORT_CPP_EXTENSION")
+try:
+    from torch.utils import cpp_extension
+except BaseException as exc:
+    capture_failure(exc)
+    raise
 phase("ACTUAL_SETUP_METADATA")
-result = build_meta.prepare_metadata_for_build_wheel("/work/out")
-assert (Path("/work/out") / result / "METADATA").is_file()
+try:
+    result = build_meta.prepare_metadata_for_build_wheel("/work/out")
+    assert (Path("/work/out") / result / "METADATA").is_file()
+except BaseException as exc:
+    capture_failure(exc)
+    raise
 phase("METADATA_WRITTEN")
 '''
 
@@ -299,7 +333,7 @@ def safe_phase(writable):
     if path.is_file() and not path.is_symlink() and path.stat().st_size <= 1024:
         try:
             phase = json.loads(path.read_text())["phase"]
-            if phase in ("IMPORT_TORCH", "IMPORT_BUILD_BACKEND",
+            if phase in ("IMPORT_TORCH", "IMPORT_BUILD_BACKEND", "IMPORT_CPP_EXTENSION",
                          "ACTUAL_SETUP_METADATA", "METADATA_WRITTEN"):
                 return phase
         except (ValueError, KeyError, TypeError, OSError):
@@ -316,7 +350,9 @@ def read_import_diagnostic(writable):
         result = {}
         if data.get("kind") in ("ImportError", "ModuleNotFoundError", "OSError",
                                 "FileNotFoundError", "RuntimeError", "AssertionError",
-                                "AttributeError", "ValueError"):
+                                "AttributeError", "ValueError", "TypeError", "LookupError",
+                                "SystemExit", "DistutilsError", "InvalidConfigError",
+                                "PackageDiscoveryError", "SyntaxError"):
             result["kind"] = data["kind"]
         if isinstance(data.get("module"), str) and re.fullmatch(
                 r"[A-Za-z_][A-Za-z0-9_.]{0,127}", data["module"]):
@@ -329,8 +365,21 @@ def read_import_diagnostic(writable):
         for flag in ("missing_shared_object", "undefined_symbol"):
             if type(data.get(flag)) is bool:
                 result[flag] = data[flag]
+        frames = data.get("source_frames")
+        if isinstance(frames, list) and len(frames) <= 12 and all(
+                isinstance(frame, dict) and set(frame) == {"file", "line"}
+                and frame["file"] in ("setup.py", "tools/build_rust.py", "vllm/envs.py")
+                and type(frame["line"]) is int and 0 < frame["line"] < 10000
+                for frame in frames):
+            result["source_frames"] = frames
+        categories = data.get("categories")
+        if isinstance(categories, list) and len(categories) <= 8 and all(
+                name in ("SCM_VERSION", "DISTUTILS", "MISSING_SDK", "METADATA_CONFIG",
+                         "MISSING_FILE", "PACKAGE_DISCOVERY", "INVALID_COMMAND", "PKG_RESOURCES")
+                for name in categories):
+            result["categories"] = categories
         return result
-    except (ValueError, TypeError, OSError):
+    except (ValueError, TypeError, OSError, AttributeError):
         return {}
 
 
@@ -482,10 +531,12 @@ def vllm_metadata_probe(graph, patched, selector, source, revision, env, work):
         r.get("status") == "ACTUAL_VLLM_METADATA_PASS_NOT_NATIVE_BUILD" for r in results)
     equal = passed and all(results[0]["metadata"][k] == results[1]["metadata"][k]
                            for k in archives.FIELDS)
+    snapshot_sha = archives.sha(inputs / "source.tar")
+    shutil.rmtree(inputs)
     return {"status": "PAIRED_ACTUAL_METADATA_PASS_NOT_NATIVE_BUILD" if equal
             else "ACTUAL_METADATA_REVIEW_REQUIRED", "results": results,
             "actual_metadata_equal": equal, "native_build_performed": False,
-            "source_snapshot_sha256": archives.sha(inputs / "source.tar"),
+            "source_snapshot_sha256": snapshot_sha,
             "site_initialization": "verified_target_site_addsitedir",
             "explicit_target_before_import": "gfx1030"}
 
@@ -615,12 +666,15 @@ def main():
          "from rocm_sdk._devel import get_devel_root; "
          "root=pathlib.Path(get_devel_root()).resolve(strict=True); "
          "assert root.is_relative_to(pathlib.Path('/work/venv')); "
-         "pathlib.Path('/work/sdk-root.json').write_text(json.dumps(str(root)))"],
+         "pathlib.Path('/work/sdk-root.json').write_text(json.dumps({'root':str(root),"
+         "'hip_version':torch.version.hip,'cxx11abi':bool(torch.compiled_with_cxx11_abi())}))"],
         "IMPORT_TORCH_AND_RESOLVE_SDK", 180)
-    rocm = Path(json.loads(Path("/work/sdk-root.json").read_text()))
+    sdk = json.loads(Path("/work/sdk-root.json").read_text())
+    rocm = Path(sdk["root"])
     assert rocm.is_dir() and rocm.resolve().is_relative_to(Path("/work/venv"))
     identity = {"compiler_sha256": sha(compiler), "compiler_version": tool_version,
-                "manifest_sha256": sha(manifest), "source_plan_sha256": sha(plan)}
+                "manifest_sha256": sha(manifest), "source_plan_sha256": sha(plan),
+                "hip_version": sdk["hip_version"], "cxx11abi": sdk["cxx11abi"]}
     Path("/work/toolchain.json").write_text(json.dumps(identity))
     run([str(venv), "-I", str(recipe / "build_rocm.py"),
          "--compiler", str(compiler), "--compiler-sha256", identity["compiler_sha256"],
@@ -656,9 +710,13 @@ def native_diagnostic(writable):
                 if all(isinstance(d.get(x), str) and re.fullmatch(r"[0-9a-f]{64}", d[x]) for x in
                        ("compiler_sha256", "manifest_sha256", "source_plan_sha256")) and isinstance(
                            d.get("compiler_version"), str) and re.fullmatch(
-                        r"[0-9]+(?:\.[0-9]+){0,3}", d["compiler_version"]):
+                        r"[0-9]+(?:\.[0-9]+){0,3}", d["compiler_version"]) and isinstance(
+                            d.get("hip_version"), str) and re.fullmatch(
+                        r"[0-9]+(?:\.[0-9]+){1,3}(?:[A-Za-z0-9.+_-]{0,80})?", d["hip_version"]
+                        ) and type(d.get("cxx11abi")) is bool:
                     result[key] = {x: d[x] for x in ("compiler_sha256", "manifest_sha256",
-                                                   "source_plan_sha256", "compiler_version")}
+                                                   "source_plan_sha256", "compiler_version",
+                                                   "hip_version", "cxx11abi")}
             else:
                 safe = {}
                 if type(d.get("exit")) is int and -255 <= d["exit"] <= 255:
@@ -913,7 +971,8 @@ def native_build_attempt(inputs, writable, work, plan, recipe_report, common):
                 "native output inventory invalid")
         identity = report.get("toolchain", {})
         require(identity.get("manifest_sha256") == common["manifest_sha256"] and
-                identity.get("source_plan_sha256") == recipe_report["source_plan_sha256"],
+                identity.get("source_plan_sha256") == recipe_report["source_plan_sha256"]
+                and "hip_version" in identity and type(identity.get("cxx11abi")) is bool,
                 "native output build manifest mismatch")
         result = native.verify_candidate(entries[0], work, json.loads(plan.read_text()),
                                          recipe_report["source_plan_sha256"], identity)
