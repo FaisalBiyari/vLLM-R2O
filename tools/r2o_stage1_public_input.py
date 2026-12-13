@@ -24,6 +24,26 @@ HISTORICAL = "3.8.0+git669b31ac.rocm10.0.0"
 NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 FIELDS = ("requires_dist", "provides_extra", "requires_python")
 
+# Disclosed affected orjson is an inert historical comparator only. Its exact
+# public publisher metadata row is preserved from the hash-verified baseline;
+# do not download its wheel, install it, or relax general yanked-wheel policy.
+ORJSON_METADATA_SHA = "d806facfed9eb250aadc0004abbbd54aeec788237f93f3fb866764e75af38afa"
+ORJSON_METADATA = {
+    "artifact_hash_basis": "publisher_index_not_downloaded",
+    "artifact_sha256": "bceadfd314bd238f584fc229a4bbaf0e573597e7a026dec5429fbf29fd66c641",
+    "file": "orjson-3.13.0-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+    "metadata_basis": "pypi_hash_checked_sidecar",
+    "metadata_sha256": "4b64a33cb3c47299ae9afe9919c67fb5159e89d086857a4fe74c727044c98612",
+    "name": "orjson",
+    "provides_extra": [],
+    "requires_dist": [],
+    "requires_python": ">=3.10",
+    "selected_extras": [],
+    "size": 130612,
+    "url": "https://files.pythonhosted.org/packages/ea/8c/bb07c368abbf4021c4cd01c12edb526e00090f7f750ff1b88da6e6b6c7a6/orjson-3.13.0-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+    "version": "3.13.0"
+}
+
 
 def require(ok, message):
     if not ok:
@@ -56,6 +76,13 @@ def load_pins(path):
 
 def graph_digest(graph):
     return sha((json.dumps(graph, sort_keys=True, separators=(",", ":")) + "\n").encode())
+
+
+def historical_orjson(version, extras):
+    require(version == "3.13.0" and extras == [] and
+            graph_digest(ORJSON_METADATA) == ORJSON_METADATA_SHA,
+            "historical orjson comparator differs")
+    return json.loads(json.dumps(ORJSON_METADATA))
 
 
 def graph_row(name, version, extras, row, details):
@@ -103,6 +130,11 @@ def reconstruct(pins, source, revision, work, progress):
     catalog = closure.Catalog(work, env, list(sys_tags()))
     matched = {}
     for name, (version, extras) in pins.items():
+        if name == "orjson":
+            matched[name] = historical_orjson(version, extras)
+            progress["historical_orjson_metadata_only"] = True
+            progress["reconstructed_count"] = len(matched)
+            continue
         if name in fixed:
             row = fixed[name]
             details = row["metadata"]
@@ -145,6 +177,7 @@ def main():
                "status": "PUBLIC_BASELINE_REVIEW_REQUIRED", "phase": "PUBLIC_SOURCE_VERIFICATION",
                "reconstructed_count": 0, "pin_sha256": PINS_SHA,
                "private_artifact_ingested": False, "candidate_execution_performed": False,
+               "historical_orjson_metadata_only": False,
                "production_lock_created": False, "native_abi_qualified": False,
                "gpu_qualified": False}
     try:

@@ -57,3 +57,18 @@ def test_graph_fingerprints_fail_closed(monkeypatch):
     b["triton"]["version"] = "3"
     with pytest.raises(ValueError, match="fingerprint"):
         mod.verify_graphs(graphs, a)
+
+
+
+def test_historical_orjson_is_exact_inert_metadata(monkeypatch):
+    row = mod.historical_orjson("3.13.0", [])
+    assert mod.graph_digest(row) == mod.ORJSON_METADATA_SHA
+    row["size"] += 1
+    assert mod.historical_orjson("3.13.0", [])["size"] != row["size"]
+    with pytest.raises(ValueError):
+        mod.historical_orjson("3.12.0", [])
+    with pytest.raises(ValueError):
+        mod.historical_orjson("3.13.0", ["extra"])
+    monkeypatch.setitem(mod.ORJSON_METADATA, "size", row["size"])
+    with pytest.raises(ValueError):
+        mod.historical_orjson("3.13.0", [])
