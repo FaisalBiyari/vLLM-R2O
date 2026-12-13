@@ -33,10 +33,39 @@ A TRIAGE_REQUIRED report needs authorized private reproduction and review;
 a NO_MATCHES_OBSERVED report still requires all the steps below.
 Do not copy raw scan findings into a public issue or CI artifact.
 
+## Public-repository continuation policy (2026-12-13)
+
+The repository remains public while qualification continues. Visibility is
+not release approval. Current main is a qualification candidate; keep
+unqualified release binaries unpublished and do not weaken installation,
+signing, CI or hardware qualification gates to accommodate the schedule.
+
+- Treat public-repository Actions logs, summaries, artifacts and attachments
+  as potentially public, including retained artifacts from earlier private
+  runs. Never publish private locator reports, catalogs, raw scanner output,
+  package archives or local infrastructure information.
+- Review retained historical artifacts and logs with the authorized owner
+  account. Preserve necessary evidence in access-controlled storage, verify
+  its digest, inspect it offline, and remove inappropriate hosted copies
+  only after owner disposition and verified preservation. Do not delete
+  source refs, releases or history as a substitute for this review. Revoke
+  or rotate any exposed credentials promptly and assess prior exposure.
+- Private-only research, independent evidence and historical-asset jobs
+  remain fail-closed while the repository is public. Do not simply remove
+  their visibility guards or publish their existing raw reports. Continue
+  them in an isolated authorized CPU environment with private evidence
+  storage. New public research workflows must validate inputs, avoid private
+  artifact ingestion and export only explicitly allowlisted sanitized
+  results. Public CPU regression and counts-only source checks can continue
+  under their existing reviewed policies.
+- Preserve full-history, provenance, exact binary, SBOM, governance and
+  physical qualification gates. Review new commits and public outputs
+  before sharing them; release approval remains a separate decision.
+
 ## 1. Pin the candidate and inventory all accessible refs
 
 Obtain the reviewed source commit/tree from the maintainer, independently
-of the clone. Scan a fresh authenticated full mirror of the private
+of the clone. Scan a fresh authenticated full mirror of the
 repository (not a shallow/partial/shared checkout). Use the existing
 authorized CLI login without printing its token.
 
@@ -256,8 +285,9 @@ remaining blockers, and PASS/FAIL/NOT RUN per gate. Keep underlying reports,
 private pattern file, old asset copies and raw evidence securely offline.
 Review again after every source/ref/asset change and run on the final
 immutable candidate; passing a previous commit is not publication approval.
-Do not make the repository public or release anything until the owner has
-accepted all Correction 12–15 gates.
+The repository remains public by owner decision. Do not publish new
+qualified release artifacts or claim release readiness until the owner
+has accepted all Correction 12–15 gates.
 
 ### Targeted preliminary review (Phase 18)
 
