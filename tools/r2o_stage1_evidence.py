@@ -358,10 +358,30 @@ def evaluate(reports, frozen, frozen_sha, source, env):
                 f["actual_vllm_metadata"]["results"][0]["metadata"], graphs[SCOPES[0]], env))
         else:
             gates["actual_metadata_edges"] = "BLOCKED"
+    candidate_review = {"status": "NOT_RUN_IN_HISTORICAL_REPORT", "full_install_pass": False}
+    if "candidate_install" in f:
+        def review_candidate():
+            from r2o_stage1_candidate import SOURCE_EDITS, overlay_file
+            from r2o_stage1_candidate_receipt import check_candidate_install
+
+            require(graphs is not None and gates["setuptools_metadata_pair"] == "CONSISTENT",
+                    "candidate graph or metadata baseline not verified")
+            edits = {}
+            for path in SOURCE_EDITS:
+                raw = (source / path).read_bytes()
+                edits[path] = {"before_sha256": hashlib.sha256(raw).hexdigest(),
+                               "after_sha256": hashlib.sha256(overlay_file(path, raw)).hexdigest()}
+            return check_candidate_install(f["candidate_install"], graphs[SCOPES[0]],
+                                           f["actual_vllm_metadata"], c["revision"], edits,
+                                           cpu.BUILD_IMAGE)
+
+        candidate_review = gate("candidate_install_receipt", review_candidate) or {
+            "status": "CANDIDATE_INSTALL_RECEIPT_BLOCKED", "full_install_pass": False}
     passed = all(v == "CONSISTENT" for v in gates.values())
     return {"schema": 1, "status": "STAGE1_REPORT_CONSISTENCY_PASS_NOT_APPROVED" if passed
             else "STAGE1_REPORT_CONSISTENCY_BLOCKED", "approval": "NOT_APPROVED",
             "gates": gates, "required_runtime_pin_migrations": migrations,
+            "candidate_install_evidence": candidate_review,
             "wheel_bytes_reverified": False,
             "production_lock_created": False, "production_pins_changed": False,
             "native_abi_qualified": False, "gpu_qualified": False,
