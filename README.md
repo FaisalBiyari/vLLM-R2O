@@ -10,7 +10,8 @@ parts; this fork fixes the workstation/pro RDNA2 path.
 See [release integrity](docs/R2O_RELEASE_INTEGRITY.md) and
 [final qualification](docs/R2O_FINAL_QUALIFICATION.md) for the ordered maintainer/lab execution plan, physical matrix and outstanding gates.
 The evidence checker is not a release authorization; no device or binary
-is qualified by source-level CI alone.
+is qualified by source-level CI alone. The repository remains public while
+qualification continues; see the [public continuation policy](docs/R2O_PUBLIC_RELEASE_AUDIT.md#public-repository-continuation-policy-2026-12-13).
 
 ## Quick start (one command with an approved dependency bundle)
 
