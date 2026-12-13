@@ -20,8 +20,9 @@ SOURCE_CATALOG_WORKFLOW = (ROOT / ".github/workflows/r2o-source-catalog.yml").re
 HISTORICAL_ASSETS_WORKFLOW = (ROOT / ".github/workflows/r2o-historical-assets.yml").read_text()
 RESEARCH_ARCHIVES_WORKFLOW = (ROOT / ".github/workflows/r2o-research-archives.yml").read_text()
 STAGE1_EVIDENCE_WORKFLOW = (ROOT / ".github/workflows/r2o-stage1-evidence.yml").read_text()
+PUBLIC_INPUT_WORKFLOW = (ROOT / ".github/workflows/r2o-stage1-public-input.yml").read_text()
 WORKFLOW_NAMES = ["r2o-cpu.yml", "r2o-dependency-inventory.yml", "r2o-historical-assets.yml", "r2o-research-archives.yml", "r2o-source-audit.yml",
-                  "r2o-source-catalog.yml", "r2o-stage1-evidence.yml"]
+                  "r2o-source-catalog.yml", "r2o-stage1-evidence.yml", "r2o-stage1-public-input.yml"]
 
 
 class PolicyTests(unittest.TestCase):
@@ -38,6 +39,7 @@ class PolicyTests(unittest.TestCase):
         (self.workflows / "r2o-historical-assets.yml").write_text(HISTORICAL_ASSETS_WORKFLOW)
         (self.workflows / "r2o-research-archives.yml").write_text(RESEARCH_ARCHIVES_WORKFLOW)
         (self.workflows / "r2o-stage1-evidence.yml").write_text(STAGE1_EVIDENCE_WORKFLOW)
+        (self.workflows / "r2o-stage1-public-input.yml").write_text(PUBLIC_INPUT_WORKFLOW)
 
     def report(self, cases, profile="offline", suite="installer", summary=""):
         self.xml.write_text(f"<testsuites><testsuite {summary}>{cases}</testsuite></testsuites>")
@@ -293,6 +295,23 @@ class PolicyTests(unittest.TestCase):
             with self.subTest(old=old):
                 self.assertIn(old, STAGE1_EVIDENCE_WORKFLOW)
                 path.write_text(STAGE1_EVIDENCE_WORKFLOW.replace(old, new))
+                with self.assertRaises(ValueError):
+                    policy.validate_workflows(self.root)
+
+    def test_public_stage1_input_boundary(self):
+        path = self.workflows / "r2o-stage1-public-input.yml"
+        for old, new in (
+            ("contents: read", "contents: write"),
+            ("github.event.repository.private == false", "true"),
+            ("persist-credentials: false", "persist-credentials: true"),
+            ("workflow_dispatch:", "pull_request:"),
+            ('> "$scratch/private.log" 2>&1', ""),
+            ("path: ${{ runner.temp }}/r2o-public-baseline-summary.json", "path: ${{ runner.temp }}"),
+            ("retention-days: 30", "retention-days: 90"),
+        ):
+            with self.subTest(old=old):
+                self.assertIn(old, PUBLIC_INPUT_WORKFLOW)
+                path.write_text(PUBLIC_INPUT_WORKFLOW.replace(old, new))
                 with self.assertRaises(ValueError):
                     policy.validate_workflows(self.root)
 

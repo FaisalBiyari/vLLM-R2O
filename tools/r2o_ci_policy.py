@@ -26,7 +26,8 @@ OFFLINE = (
                    "tests/standalone_tests/test_r2o_governance.py",
                    "tests/standalone_tests/test_r2o_research_archives.py",
                    "tests/standalone_tests/test_r2o_setuptools_research.py",
-                   "tests/standalone_tests/test_r2o_stage1_candidate_receipt.py"), ""),
+                   "tests/standalone_tests/test_r2o_stage1_candidate_receipt.py",
+                   "tests/standalone_tests/test_r2o_stage1_public_input.py"), ""),
     ("installer", ("tests/standalone_tests/test_r2o_install_security.py",), ""),
     ("serving", ("tests/standalone_tests/test_r2o_serving_security.py",), ""),
     ("launcher", ("tests/rocm/test_r2o_launch_environment.py",), ""),
@@ -719,6 +720,75 @@ jobs:
 '''
 
 
+PUBLIC_INPUT_CONTRACT = r'''
+name: R2O public Stage 1 baseline reconstruction
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/r2o-stage1-public-input.yml'
+      - 'tools/r2o_stage1_public_input.py'
+      - 'tools/r2o_stage1_public_pins.txt'
+      - 'tools/r2o_dependency_inventory.py'
+      - 'tools/r2o_dependency_closure.py'
+      - 'tools/r2o_stage1_research.py'
+      - 'tools/r2o_install_lock.py'
+      - 'tools/r2o_check_environment.py'
+      - 'requirements/common.txt'
+      - 'requirements/rocm.txt'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  reconstruct:
+    if: github.repository == 'FaisalBiyari/vLLM-R2O' && github.ref == 'refs/heads/main' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Install trusted parser from signed Ubuntu archive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-packaging python3-pip binutils
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Reconstruct only the exact public publisher graphs
+        id: reconstruct
+        run: |
+          set -eu
+          umask 077
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          test "$GITHUB_REF" = refs/heads/main
+          test "$(id -u)" != 0
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          scratch="$(mktemp -d "$RUNNER_TEMP/r2o-public-baseline.XXXXXXXX")"
+          export TMPDIR="$scratch"
+          rc=0
+          /usr/bin/python3 -I -B tools/r2o_stage1_public_input.py --source "$GITHUB_WORKSPACE" --revision "$GITHUB_SHA" --output "$RUNNER_TEMP/r2o-public-baseline-summary.json" > "$scratch/private.log" 2>&1 || rc=$?
+          printf 'public_baseline_exit=%s\n' "$rc"
+          exit "$rc"
+      - name: Upload only the allowlisted unapproved summary
+        if: always() && steps.reconstruct.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: r2o-public-baseline-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/r2o-public-baseline-summary.json
+          if-no-files-found: error
+          retention-days: 30
+          include-hidden-files: false
+          overwrite: false
+'''
+
+
 def validate_workflows(root):
     """Fail closed on changes to the supported hosted CI workflows."""
     import yaml
@@ -742,7 +812,8 @@ def validate_workflows(root):
                  "r2o-source-catalog.yml": SOURCE_CATALOG_CONTRACT,
                  "r2o-historical-assets.yml": HISTORICAL_ASSETS_CONTRACT,
                  "r2o-research-archives.yml": RESEARCH_ARCHIVES_CONTRACT,
-                 "r2o-stage1-evidence.yml": STAGE1_EVIDENCE_CONTRACT}
+                 "r2o-stage1-evidence.yml": STAGE1_EVIDENCE_CONTRACT,
+                 "r2o-stage1-public-input.yml": PUBLIC_INPUT_CONTRACT}
     require([p.name for p in active] == sorted(contracts),
             "unreviewed or missing active CI workflow")
     for path in active:
