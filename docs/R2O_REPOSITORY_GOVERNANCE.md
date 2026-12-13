@@ -7,15 +7,14 @@ reviewers or security contacts. The inherited upstream funding configuration
 is retained as historical reference only; R2O does not solicit funding on
 behalf of upstream.
 
-Before publication, the repository owner must inspect actual collaborators,
+While the repository remains public, the owner must inspect actual collaborators,
 outside collaborators and deploy keys; verify that only intended identities
 have write/admin access; enable private vulnerability reporting; and review
 external fork approval, read-only tokens and secret restrictions. Protect
 main and release tags from unauthorized force pushes or deletion, require
 the CPU check for ordinary changes and preserve an explicitly authorized
 owner direct-commit path. CODEOWNERS is review routing, not access control.
-The connector cannot make or independently verify these administrative
-settings. Do not reduce protections to enable CI.
+The connector cannot change administrative settings or verify every owner-side endpoint. Do not reduce protections to enable CI.
 
 
 ## Current configuration and unresolved owner checks
@@ -30,7 +29,8 @@ All eight issue forms route fork-specific reports to R2O and require
 sanitized evidence, not unpinned diagnostic downloads or raw logs.
 The active workflow definitions are the reviewed CPU, source audit,
 source catalog, dependency inventory, private historical artifact review,
-and frozen research archive verification workflows. All use GitHub-hosted
+frozen research archive verification, independent evidence review, and public
+baseline and offline candidate workflows. All use GitHub-hosted
 runners, full action SHA pins and read-only contents permissions. The
 frozen archive workflow also has read-only actions permission to retrieve
 the exact digest-verified prior research artifact before source checkout. External
@@ -54,10 +54,11 @@ Use GitHub Settings and, where authorized, the GitHub CLI API. Keep raw
 responses in a private audit directory. Verify pagination, errors and
 permissions; an unavailable endpoint is NOT RUN, not an empty result.
 
-- General: private until approved; owner-controlled direct commits; no
+- General: public by owner decision; release approval remains separate;
+  owner-controlled direct commits; no
   unexpected collaborator/team/admin/write access, pending invitations,
   deploy keys with write permission, installed apps or OAuth access.
-- Code security: private vulnerability reporting enabled before publication;
+- Code security: private vulnerability reporting enabled;
   owner-approved vulnerability reporting route; secret scanning and push
   protection where available; reviewed dependency alerts.
 - Actions: read-only default token, no approval of PRs by Actions,
@@ -88,7 +89,7 @@ gh api "repos/$REPO/rulesets"
 gh api "repos/$REPO/actions/permissions"
 gh api "repos/$REPO/actions/permissions/selected-actions"
 gh api "repos/$REPO/actions/permissions/workflow"
-gh api "repos/$REPO/actions/permissions/fork-pr-workflows-private-repos"
+gh api "repos/$REPO/actions/permissions/fork-pr-contributor-approval"
 gh api "repos/$REPO/private-vulnerability-reporting"
 gh api --paginate "repos/$REPO/actions/runners" --jq '{total_count}'
 ```
@@ -102,7 +103,7 @@ maintainer return report and final publication criteria.
 
 ## December 10, 2026 read-only recheck and owner evidence helper
 
-The repository remains private with main as its default branch,
+At that historical observation the repository was private with main as its default branch,
 automatic merging disabled, wiki and Pages disabled. Main remains
 unprotected; the seven historical Dependabot branches also report
 unprotected. Branch-protection administration returned HTTP 403
@@ -118,7 +119,7 @@ The owner can now collect a sanitized candidate-bound read-only report:
 ~~~bash
 gh auth status --hostname github.com
 python3 -I -B tools/r2o_governance.py \
-  --repo FaisalBiyari/vLLM-R2O \
+  --repo FaisalBiyari/vLLM-R2O --visibility public \
   --revision "$REVIEWED_R2O_COMMIT" --tree "$REVIEWED_R2O_TREE" \
   --output "$PRIVATE_AUDIT/governance-observation.json"
 ~~~
@@ -135,3 +136,29 @@ API response bodies are included in its output. Review the actual
 Settings pages for all nonpassing/unavailable/manual checks and
 document any owner-approved bypass policy. Retain this report as part
 of the private owner-settings gate; it is not itself owner approval.
+
+
+## December 13, 2026 public continuation and verified rulesets
+
+The owner directs the repository to remain public. A source release
+candidate is not an approved release. The active Main ruleset covers all
+branches with the authenticated owner as its sole always-bypass actor.
+The separate active R2O branch history integrity ruleset covers all
+branches without bypass actors and prohibits deletion, non-fast-forward
+updates and nonlinear history. These were read back after the owner
+applied the changes and direct fast-forward commits succeeded.
+
+The schema-2 governance collector defaults to the public policy and
+checks the public fork-contributor approval setting, rather than requiring
+the private-repository endpoint. It independently checks the exact two
+active branch rulesets and refuses to infer an empty bypass list from an
+unavailable response. A different or missing ruleset, additional bypass
+actor, excluded branch or lost history rule cannot establish a passing
+owner-access or history-protection check. The separate private mode
+remains available for a deliberately selected private repository policy.
+
+This is a read-only observation and not authorization. Actual collaborators,
+deploy keys, installed applications, Actions settings, tag protection,
+historical hosted content and private vulnerability reporting still require
+independent owner evidence. Do not weaken the branch rulesets or publish
+raw audit findings to resolve an unavailable read.
