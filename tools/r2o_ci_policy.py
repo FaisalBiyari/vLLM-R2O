@@ -27,7 +27,8 @@ OFFLINE = (
                    "tests/standalone_tests/test_r2o_research_archives.py",
                    "tests/standalone_tests/test_r2o_setuptools_research.py",
                    "tests/standalone_tests/test_r2o_stage1_candidate_receipt.py",
-                   "tests/standalone_tests/test_r2o_stage1_public_input.py"), ""),
+                   "tests/standalone_tests/test_r2o_stage1_public_input.py",
+                   "tests/standalone_tests/test_r2o_stage1_public_candidate.py"), ""),
     ("installer", ("tests/standalone_tests/test_r2o_install_security.py",), ""),
     ("serving", ("tests/standalone_tests/test_r2o_serving_security.py",), ""),
     ("launcher", ("tests/rocm/test_r2o_launch_environment.py",), ""),
@@ -789,6 +790,120 @@ jobs:
 '''
 
 
+PUBLIC_CANDIDATE_CONTRACT = r'''
+name: R2O public Stage 1 offline candidate
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/r2o-stage1-public-candidate.yml'
+      - 'tools/r2o_stage1_*.py'
+      - 'tools/r2o_stage1_public_pins.txt'
+      - 'tools/r2o_research_archives.py'
+      - 'tools/r2o_setuptools_research.py'
+      - 'tools/r2o_dependency_*.py'
+      - 'tools/r2o_install_lock.py'
+      - 'tools/r2o_check_environment.py'
+      - 'setup.py'
+      - 'pyproject.toml'
+      - 'requirements/common.txt'
+      - 'requirements/rocm.txt'
+      - 'vllm/envs.py'
+      - 'vllm/r2o_env.py'
+      - 'vllm/entrypoints/serve/utils/api_utils.py'
+      - 'vllm/entrypoints/launchers/run_batch.py'
+      - 'vllm/distributed/kv_transfer/kv_connector/v1/hf3fs/hf3fs_metadata_server.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  candidate:
+    if: github.repository == 'FaisalBiyari/vLLM-R2O' && github.ref == 'refs/heads/main' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    steps:
+      - name: Recover capacity from unused preinstalled toolchains only
+        run: |
+          set -eu
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          test "$GITHUB_REF" = refs/heads/main
+          before="$(df -B1 --output=avail "$RUNNER_TEMP" | tail -n 1 | tr -d ' ')"
+          free="$before"
+          # Fixed SDK subdirectories on this disposable image; never prune
+          # Docker, system runtimes, user data or the whole Android SDK.
+          for target in /usr/local/lib/android/sdk/ndk /usr/local/lib/android/sdk/platforms /usr/local/lib/android/sdk/build-tools /usr/local/lib/android/sdk/system-images /usr/share/dotnet/sdk; do
+            test "$free" -lt 27917287424 || break
+            case "$target" in
+              /usr/local/lib/android/sdk/*) test "${ANDROID_HOME:-}" = /usr/local/lib/android/sdk || continue ;;
+              /usr/share/dotnet/sdk) ;;
+              *) exit 1 ;;
+            esac
+            test -d "$target" && test ! -L "$target" || continue
+            test "$(realpath -e -- "$target")" = "$target" || continue
+            test "$(stat -c %d -- "$target")" = "$(stat -c %d -- "$RUNNER_TEMP")" || continue
+            mounts="$(findmnt -rn -o TARGET)"
+            if printf '%s\n' "$mounts" | awk -v p="$target" '$0 == p || index($0, p "/") == 1 {found=1} END {exit !found}'; then
+              continue
+            fi
+            sudo rm -rf --one-file-system -- "$target"
+            free="$(df -B1 --output=avail "$RUNNER_TEMP" | tail -n 1 | tr -d ' ')"
+          done
+          printf 'hosted_storage_before_bytes=%s\nhosted_storage_after_bytes=%s\n' "$before" "$free"
+      - name: Install trusted parser from signed Ubuntu archive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-packaging python3-pip binutils bubblewrap
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Select private scratch and execute only the reviewed candidate
+        id: candidate
+        run: |
+          set -eu
+          umask 077
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          test "$GITHUB_REF" = refs/heads/main
+          test "$(id -u)" != 0
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          scratch="$(mktemp -d "$RUNNER_TEMP/r2o-public-candidate.XXXXXXXX")"
+          if [ -d /mnt ] && [ ! -L /mnt ] && [ "$(findmnt -n -o TARGET --target /mnt)" = /mnt ]; then
+            root_free="$(df -B1 --output=avail "$scratch" | tail -n 1 | tr -d ' ')"
+            mount_free="$(df -B1 --output=avail /mnt | tail -n 1 | tr -d ' ')"
+            if [ "$mount_free" -gt "$root_free" ]; then
+              rmdir -- "$scratch"
+              scratch="$(sudo mktemp -d /mnt/r2o-public-candidate.XXXXXXXX)"
+              sudo chown "$(id -u):$(id -g)" "$scratch"
+              test -d "$scratch" && test ! -L "$scratch" && test -O "$scratch"
+            fi
+          fi
+          export TMPDIR="$scratch"
+          rc=0
+          /usr/bin/python3 -I -B tools/r2o_stage1_public_candidate.py --source "$GITHUB_WORKSPACE" --revision "$GITHUB_SHA" --output "$RUNNER_TEMP/r2o-public-candidate-summary.json" > "$scratch/private.log" 2>&1 || rc=$?
+          printf 'public_candidate_exit=%s\n' "$rc"
+          exit "$rc"
+      - name: Upload only the allowlisted unapproved summary
+        if: always() && steps.candidate.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: r2o-public-candidate-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/r2o-public-candidate-summary.json
+          if-no-files-found: error
+          retention-days: 30
+          include-hidden-files: false
+          overwrite: false
+'''
+
+
 def validate_workflows(root):
     """Fail closed on changes to the supported hosted CI workflows."""
     import yaml
@@ -813,7 +928,8 @@ def validate_workflows(root):
                  "r2o-historical-assets.yml": HISTORICAL_ASSETS_CONTRACT,
                  "r2o-research-archives.yml": RESEARCH_ARCHIVES_CONTRACT,
                  "r2o-stage1-evidence.yml": STAGE1_EVIDENCE_CONTRACT,
-                 "r2o-stage1-public-input.yml": PUBLIC_INPUT_CONTRACT}
+                 "r2o-stage1-public-input.yml": PUBLIC_INPUT_CONTRACT,
+                 "r2o-stage1-public-candidate.yml": PUBLIC_CANDIDATE_CONTRACT}
     require([p.name for p in active] == sorted(contracts),
             "unreviewed or missing active CI workflow")
     for path in active:
