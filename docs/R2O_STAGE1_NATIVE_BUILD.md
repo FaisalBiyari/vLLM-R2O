@@ -182,3 +182,60 @@ reported without relaxing the budget or dependency policy. No historical
 Triton exception, approved lock, GPU test or full native vLLM build
 is implied. Only reports are uploaded. The fresh guest's dependencies
 are not retained for deployment.
+
+
+## Public-repository continuation and full native source inputs
+
+The repository remains public. The public baseline reconstruction has
+matched both original compiler-arm graph fingerprints using public
+publisher inputs, with the affected historical orjson metadata retained
+solely for inert comparison. The separate public Stage 1 offline-candidate
+workflow reconstructs this baseline again, reproduces the selector and
+DLPack candidates, and invokes the existing restricted offline install
+trial. Only an allowlisted unapproved summary is uploaded. Private
+historical research and evidence workflows keep their visibility guards.
+Neither a successful public baseline nor a consistent installation receipt
+is release approval.
+
+In parallel, prepare the CPU-hosted full native build without executing it:
+
+```bash
+REV=$(git rev-parse HEAD)
+python3 -I -B tools/r2o_native_inputs.py --source "$PWD" \
+    --revision "$REV" --output "$PRIVATE_AUDIT/native-source-inputs.json"
+```
+
+The planner reads the exact committed Cargo.lock and Triton tree. At the
+reviewed revision the Rust workspace has 606 registry archive identities
+with SHA-256 checksums, three exact Git-sourced package identities and
+15 workspace packages. All 47 vendored Triton Python files and the
+license match the reviewed path/blob/mode inventory. The Rust toolchain
+channel 1.95 does not identify a patch release; an exact independently
+reviewed toolchain and verified distribution bytes are required.
+
+Before a full CPU-hosted native build:
+
+1. Acquire every selected crate and Git source separately from execution.
+   Verify archive checksums, exact Git commits and applicable submodule
+   content; review licenses and advisories. Verify the Cargo vendor
+   inventory and source-replacement configuration; do not infer acquired
+   source from Cargo.lock alone. Preserve the full immutable lock.
+2. Supply the exact Rust toolchain and local verified vendor input.
+   Require Cargo locked/offline behavior and unchanged Cargo.lock; verify
+   the source-built vllm-rs binary, with no upstream precompiled fallback.
+3. Use the verified committed Triton source tree as TRITON_KERNELS_SRC_DIR
+   in a fresh isolated source snapshot, not a mutable development checkout.
+   For the ROCm configuration, disable FetchContent downloads and enforce
+   the network-disabled sandbox. Audit CMake configure and build traces
+   for unexpected external input, and retain the native target inventory.
+4. Set an explicit gfx1030 HIP target and exact ROCm/Torch identities.
+   Include csrc and generated-source inputs for full native compilation;
+   the metadata-only source snapshot is deliberately insufficient.
+5. Only proceed after the complete Stage 1 candidate install and metadata
+   evidence pass. Independently review the full build input closure,
+   toolchain, CPU resource/disk budget and output ELF/code objects.
+   Qualify gfx90a separately; never infer device runtime or performance
+   correctness from a CPU-hosted compilation.
+
+No production dependency pins, toolchain versions or release approval
+are changed by this source-input inventory.
